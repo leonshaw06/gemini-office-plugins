@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   Check,
   ChevronDown,
   ChevronRight,
@@ -117,6 +118,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   }));
   const [browsingProviderId, setBrowsingProviderId] = useState(config.activeProviderId);
   const [hoveredModelId, setHoveredModelId] = useState<string | null>(null);
+  const [detailModelId, setDetailModelId] = useState<string | null>(null);
   const [submenuTop, setSubmenuTop] = useState(0);
   const [modelsByProvider, setModelsByProvider] = useState<Record<string, ModelInfo[]>>(() =>
     loadCachedModels(),
@@ -128,8 +130,10 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   const popoverWrapperRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const searchQueryRef = useRef('');
+  const detailModelIdRef = useRef<string | null>(null);
   const hideSubmenuTimerRef = useRef<number | null>(null);
   searchQueryRef.current = searchQuery;
+  detailModelIdRef.current = detailModelId;
 
   const activeProvider = useMemo(
     () =>
@@ -165,6 +169,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   const closePopover = useCallback(() => {
     cancelHideSubmenu();
     setHoveredModelId(null);
+    setDetailModelId(null);
     setSearchQuery('');
     setOpen(false);
   }, [cancelHideSubmenu]);
@@ -188,7 +193,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
     return () => window.cancelAnimationFrame(id);
   }, [open]);
 
-  // Close on click outside or Escape (clearing non-empty search first), and adapt layout on resize
+  // Close on click outside or Escape (stepping back from sub-view / clearing search first), and adapt layout on resize
   useEffect(() => {
     if (!open) return;
     const onDocMouseDown = (e: MouseEvent) => {
@@ -198,7 +203,9 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.isComposing) {
-        if (searchQueryRef.current) {
+        if (detailModelIdRef.current) {
+          setDetailModelId(null);
+        } else if (searchQueryRef.current) {
           setSearchQuery('');
           cancelHideSubmenu();
           setHoveredModelId(null);
@@ -209,8 +216,12 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
       }
     };
     const onResize = () => {
-      setLayout(computePopoverLayout(containerRef.current));
+      const nextLayout = computePopoverLayout(containerRef.current);
+      setLayout(nextLayout);
       setHoveredModelId(null);
+      if (nextLayout.useFlyout) {
+        setDetailModelId(null);
+      }
     };
     document.addEventListener('mousedown', onDocMouseDown);
     document.addEventListener('keydown', onKeyDown);
@@ -230,6 +241,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
       setSearchQuery('');
       cancelHideSubmenu();
       setHoveredModelId(null);
+      setDetailModelId(null);
       setErrorMsg(null);
       setOpen(true);
       const cached = modelsByProvider[config.activeProviderId];
@@ -248,12 +260,13 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
     rowEl: HTMLElement,
   ) => {
     cancelHideSubmenu();
-    if (!supportsThinking) {
+    // In narrow sidebars, thinking levels open via the explicit button instead of hover
+    if (!layout.useFlyout || !supportsThinking) {
       setHoveredModelId(null);
       return;
     }
     setHoveredModelId(modelId);
-    if (layout.useFlyout && popoverWrapperRef.current) {
+    if (popoverWrapperRef.current) {
       const wrapperRect = popoverWrapperRef.current.getBoundingClientRect();
       const rowRect = rowEl.getBoundingClientRect();
       const estimatedHeight = 32 + levelCount * 30 + 8;
@@ -337,7 +350,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   };
 
   const hoveredEntry = useMemo(() => {
-    if (!browsingProvider || !hoveredModelId) return null;
+    if (!layout.useFlyout || !browsingProvider || !hoveredModelId) return null;
     const model = filteredModels.find((m) => m.id === hoveredModelId);
     if (!model) return null;
     const cap = getModelThinkingCapability(browsingProvider.kind, model.id);
@@ -345,7 +358,32 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
     const isSelectedModel =
       browsingProvider.id === config.activeProviderId && model.id === activeModelId;
     return { model, cap, isSelectedModel };
-  }, [browsingProvider, hoveredModelId, filteredModels, config.activeProviderId, activeModelId]);
+  }, [
+    layout.useFlyout,
+    browsingProvider,
+    hoveredModelId,
+    filteredModels,
+    config.activeProviderId,
+    activeModelId,
+  ]);
+
+  const detailEntry = useMemo(() => {
+    if (layout.useFlyout || !browsingProvider || !detailModelId) return null;
+    const model = displayedModels.find((m) => m.id === detailModelId);
+    if (!model) return null;
+    const cap = getModelThinkingCapability(browsingProvider.kind, model.id);
+    if (!cap.supported) return null;
+    const isSelectedModel =
+      browsingProvider.id === config.activeProviderId && model.id === activeModelId;
+    return { model, cap, isSelectedModel };
+  }, [
+    layout.useFlyout,
+    browsingProvider,
+    detailModelId,
+    displayedModels,
+    config.activeProviderId,
+    activeModelId,
+  ]);
 
   return (
     <div ref={containerRef} className="relative min-w-0 max-w-full flex justify-end">
@@ -391,272 +429,370 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
           } z-40 text-black`}
         >
           <div className="bg-white rounded-xl border border-slate-300 shadow-2xl flex flex-col overflow-hidden max-h-[calc(100vh-64px)]">
-            {/* Header */}
-            <div className="px-2.5 py-1.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2 shrink-0">
-              <span className="text-[12.5px] font-semibold text-black">模型</span>
-              <div className="flex items-center gap-0.5">
-                <button
-                  type="button"
-                  onClick={() => void handleRefreshModels(browsingProvider.id)}
-                  disabled={loading}
-                  title="从 API 刷新可用模型列表"
-                  className="p-1 rounded-md hover:bg-slate-200 text-black cursor-pointer disabled:opacity-50"
-                >
-                  {loading ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <RefreshCw className="w-3.5 h-3.5" />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    closePopover();
-                    onOpenSettings();
-                  }}
-                  title="管理 API Key 与接口"
-                  className="p-1 rounded-md hover:bg-slate-200 text-black cursor-pointer"
-                >
-                  <Settings className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-
-            {/* Provider tabs when user has multiple providers configured */}
-            {config.providers.length > 1 && (
-              <div className="px-2 py-1.5 border-b border-slate-200 flex gap-1 overflow-x-auto bg-white shrink-0">
-                {config.providers.map((p) => {
-                  const selected = p.id === browsingProvider.id;
-                  const shortName =
-                    p.kind === 'gemini'
-                      ? 'Gemini'
-                      : p.kind === 'anthropic-compatible'
-                        ? 'Anthropic'
-                        : p.kind === 'openai-compatible' &&
-                            (p.name.startsWith('OpenAI 兼容接口') || !p.name.trim())
-                          ? 'OpenAI'
-                          : p.name.trim();
-                  return (
-                    <button
-                      key={p.id}
-                      type="button"
-                      title={p.name}
-                      onClick={() => {
-                        setBrowsingProviderId(p.id);
-                        setSearchQuery('');
-                        cancelHideSubmenu();
-                        setHoveredModelId(null);
-                        setErrorMsg(null);
-                        if (!modelsByProvider[p.id]?.length && p.hasApiKey) {
-                          void handleRefreshModels(p.id);
-                        }
-                      }}
-                      className={`shrink-0 max-w-[120px] truncate px-2 py-0.5 rounded-md text-[12px] font-medium cursor-pointer border transition-colors ${
-                        selected
-                          ? 'bg-blue-50 border-blue-400 text-black'
-                          : 'bg-white border-slate-200 text-black hover:bg-slate-100'
-                      }`}
-                    >
-                      {shortName}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            {/* Fuzzy model search */}
-            {displayedModels.length > 1 && (
-              <div className="px-2 py-1.5 border-b border-slate-200 flex items-center gap-1.5 bg-slate-50/70 shrink-0">
-                <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                <input
-                  ref={searchInputRef}
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => {
-                    setSearchQuery(e.target.value);
-                    cancelHideSubmenu();
-                    setHoveredModelId(null);
-                  }}
-                  onKeyDown={(e) => {
-                    if (
-                      e.key === 'Enter' &&
-                      !e.nativeEvent.isComposing &&
-                      filteredModels.length > 0
-                    ) {
-                      e.preventDefault();
-                      const first = filteredModels[0];
-                      if (!first) return;
-                      const isSelected =
-                        browsingProvider.id === config.activeProviderId &&
-                        first.id === activeModelId;
-                      const cap = getModelThinkingCapability(browsingProvider.kind, first.id);
-                      void applySelection(
-                        browsingProvider.id,
-                        browsingProvider.kind,
-                        first.id,
-                        isSelected ? effectiveActiveLevel : cap.defaultLevel,
-                      );
-                    }
-                  }}
-                  placeholder={`搜索 ${displayedModels.length} 个模型…`}
-                  aria-label="搜索模型"
-                  className="flex-1 min-w-0 bg-transparent text-[12px] text-black placeholder:text-slate-400 focus:outline-none"
-                />
-                {searchQuery && (
+            {detailEntry ? (
+              <>
+                {/* Narrow-sidebar drill-down header for thinking effort */}
+                <div className="px-2 py-1.5 border-b border-slate-200 bg-slate-50 flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
-                    onClick={() => {
-                      setSearchQuery('');
-                      cancelHideSubmenu();
-                      setHoveredModelId(null);
-                      searchInputRef.current?.focus({ preventScroll: true });
-                    }}
-                    title="清空搜索"
-                    aria-label="清空搜索"
-                    className="p-0.5 rounded text-slate-400 hover:text-black cursor-pointer shrink-0"
+                    onClick={() => setDetailModelId(null)}
+                    title="返回模型列表"
+                    aria-label="返回模型列表"
+                    className="p-1 rounded-md hover:bg-slate-200 text-black cursor-pointer shrink-0"
                   >
-                    <X className="w-3 h-3" />
+                    <ArrowLeft className="w-3.5 h-3.5" />
                   </button>
-                )}
-              </div>
-            )}
-
-            {errorMsg && (
-              <div className="mx-2 mt-2 px-2 py-1.5 rounded-md bg-rose-50 border border-rose-300 text-[12px] text-black shrink-0">
-                {errorMsg}
-              </div>
-            )}
-
-            {/* Model List */}
-            <div
-              onScroll={() => {
-                if (layout.useFlyout) setHoveredModelId(null);
-              }}
-              className="flex-1 min-h-0 max-h-[min(360px,calc(100vh-140px))] overflow-y-auto p-1.5 space-y-0.5"
-            >
-              {displayedModels.length === 0 ? (
-                <div className="py-6 text-center text-[12.5px] text-slate-600">
-                  点击右上角刷新按钮拉取模型列表
+                  <span className="text-[12.5px] font-semibold text-black shrink-0">
+                    思考深度
+                  </span>
                 </div>
-              ) : filteredModels.length === 0 ? (
-                <div className="py-6 text-center text-[12.5px] text-slate-500">
-                  未找到匹配模型
+                <div className="px-2.5 py-1.5 border-b border-slate-200 bg-slate-50/70 flex items-center gap-1.5 shrink-0">
+                  <ProviderModelIcon
+                    kind={browsingProvider.kind}
+                    modelId={detailEntry.model.id}
+                    className="w-3.5 h-3.5"
+                  />
+                  <span className="text-[12px] font-medium text-black truncate">
+                    {detailEntry.model.id}
+                  </span>
                 </div>
-              ) : (
-                filteredModels.map((m) => {
-                  const isSelectedModel =
-                    browsingProvider.id === config.activeProviderId && m.id === activeModelId;
-                  const cap = getModelThinkingCapability(browsingProvider.kind, m.id);
-                  const isHovered = hoveredModelId === m.id;
-                  const modelCurrentLevel = isSelectedModel
-                    ? effectiveActiveLevel
-                    : cap.defaultLevel;
-
-                  return (
-                    <div
-                      key={m.id}
-                      onMouseEnter={(e) =>
-                        handleRowHoverEnter(m.id, cap.supported, cap.levels.length, e.currentTarget)
-                      }
-                      onMouseLeave={scheduleHideSubmenu}
-                      className={`rounded-lg transition-colors ${
-                        isHovered
-                          ? 'bg-slate-100'
-                          : isSelectedModel
-                            ? 'bg-blue-50/50'
-                            : 'hover:bg-slate-100'
-                      }`}
-                    >
+                <div className="p-1.5 space-y-0.5 overflow-y-auto max-h-[min(320px,calc(100vh-140px))]">
+                  {detailEntry.cap.levels.map((lvl) => {
+                    const activeLevel =
+                      detailEntry.isSelectedModel && effectiveActiveLevel === lvl;
+                    return (
                       <button
+                        key={lvl}
                         type="button"
-                        title={m.id}
-                        onFocus={(e) =>
-                          handleRowHoverEnter(
-                            m.id,
-                            cap.supported,
-                            cap.levels.length,
-                            e.currentTarget,
-                          )
-                        }
                         onClick={() =>
                           void applySelection(
                             browsingProvider.id,
                             browsingProvider.kind,
-                            m.id,
-                            modelCurrentLevel,
+                            detailEntry.model.id,
+                            lvl,
                           )
                         }
-                        className="w-full px-2 py-1.5 flex items-center justify-between gap-1.5 text-left cursor-pointer"
+                        className={`w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left text-[12.5px] cursor-pointer transition-colors ${
+                          activeLevel
+                            ? 'bg-blue-50 font-medium text-black'
+                            : 'text-black hover:bg-slate-100'
+                        }`}
                       >
-                        <div className="flex items-center gap-2 min-w-0 flex-1">
-                          <ProviderModelIcon
-                            kind={browsingProvider.kind}
-                            modelId={m.id}
-                            className="w-3.5 h-3.5"
-                          />
-                          <div className="min-w-0 flex-1">
-                            <div className="text-[12.5px] font-medium text-black leading-snug truncate">
-                              {m.id}
-                            </div>
-                            {cap.supported && (
-                              <div
-                                className={`text-[11px] leading-tight mt-0.5 ${
-                                  isSelectedModel ? 'text-black/75' : 'text-slate-500'
+                        <span>{SHORT_LEVEL_LABELS[lvl]}</span>
+                        {activeLevel && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            ) : (
+              <>
+                {/* Header */}
+                <div className="px-2.5 py-1.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2 shrink-0">
+                  <span className="text-[12.5px] font-semibold text-black">模型</span>
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleRefreshModels(browsingProvider.id)}
+                      disabled={loading}
+                      title="从 API 刷新可用模型列表"
+                      className="p-1 rounded-md hover:bg-slate-200 text-black cursor-pointer disabled:opacity-50"
+                    >
+                      {loading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        closePopover();
+                        onOpenSettings();
+                      }}
+                      title="管理 API Key 与接口"
+                      className="p-1 rounded-md hover:bg-slate-200 text-black cursor-pointer"
+                    >
+                      <Settings className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Provider tabs when user has multiple providers configured */}
+                {config.providers.length > 1 && (
+                  <div className="px-2 py-1.5 border-b border-slate-200 flex gap-1 overflow-x-auto bg-white shrink-0">
+                    {config.providers.map((p) => {
+                      const selected = p.id === browsingProvider.id;
+                      const shortName =
+                        p.kind === 'gemini'
+                          ? 'Gemini'
+                          : p.kind === 'anthropic-compatible'
+                            ? 'Anthropic'
+                            : p.kind === 'openai-compatible' &&
+                                (p.name.startsWith('OpenAI 兼容接口') || !p.name.trim())
+                              ? 'OpenAI'
+                              : p.name.trim();
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          title={p.name}
+                          onClick={() => {
+                            setBrowsingProviderId(p.id);
+                            setSearchQuery('');
+                            cancelHideSubmenu();
+                            setHoveredModelId(null);
+                            setDetailModelId(null);
+                            setErrorMsg(null);
+                            if (!modelsByProvider[p.id]?.length && p.hasApiKey) {
+                              void handleRefreshModels(p.id);
+                            }
+                          }}
+                          className={`shrink-0 max-w-[120px] truncate px-2 py-0.5 rounded-md text-[12px] font-medium cursor-pointer border transition-colors ${
+                            selected
+                              ? 'bg-blue-50 border-blue-400 text-black'
+                              : 'bg-white border-slate-200 text-black hover:bg-slate-100'
+                          }`}
+                        >
+                          {shortName}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Fuzzy model search */}
+                {displayedModels.length > 1 && (
+                  <div className="px-2 py-1.5 border-b border-slate-200 flex items-center gap-1.5 bg-slate-50/70 shrink-0">
+                    <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <input
+                      ref={searchInputRef}
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => {
+                        setSearchQuery(e.target.value);
+                        cancelHideSubmenu();
+                        setHoveredModelId(null);
+                        setDetailModelId(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (
+                          e.key === 'Enter' &&
+                          !e.nativeEvent.isComposing &&
+                          filteredModels.length > 0
+                        ) {
+                          e.preventDefault();
+                          const first = filteredModels[0];
+                          if (!first) return;
+                          const isSelected =
+                            browsingProvider.id === config.activeProviderId &&
+                            first.id === activeModelId;
+                          const cap = getModelThinkingCapability(browsingProvider.kind, first.id);
+                          void applySelection(
+                            browsingProvider.id,
+                            browsingProvider.kind,
+                            first.id,
+                            isSelected ? effectiveActiveLevel : cap.defaultLevel,
+                          );
+                        }
+                      }}
+                      placeholder={`搜索 ${displayedModels.length} 个模型…`}
+                      aria-label="搜索模型"
+                      className="flex-1 min-w-0 bg-transparent text-[12px] text-black placeholder:text-slate-400 focus:outline-none"
+                    />
+                    {searchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearchQuery('');
+                          cancelHideSubmenu();
+                          setHoveredModelId(null);
+                          setDetailModelId(null);
+                          searchInputRef.current?.focus({ preventScroll: true });
+                        }}
+                        title="清空搜索"
+                        aria-label="清空搜索"
+                        className="p-0.5 rounded text-slate-400 hover:text-black cursor-pointer shrink-0"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {errorMsg && (
+                  <div className="mx-2 mt-2 px-2 py-1.5 rounded-md bg-rose-50 border border-rose-300 text-[12px] text-black shrink-0">
+                    {errorMsg}
+                  </div>
+                )}
+
+                {/* Model List */}
+                <div
+                  onScroll={() => {
+                    if (layout.useFlyout) setHoveredModelId(null);
+                  }}
+                  className="flex-1 min-h-0 max-h-[min(360px,calc(100vh-140px))] overflow-y-auto p-1.5 space-y-0.5"
+                >
+                  {displayedModels.length === 0 ? (
+                    <div className="py-6 text-center text-[12.5px] text-slate-600">
+                      点击右上角刷新按钮拉取模型列表
+                    </div>
+                  ) : filteredModels.length === 0 ? (
+                    <div className="py-6 text-center text-[12.5px] text-slate-500">
+                      未找到匹配模型
+                    </div>
+                  ) : (
+                    filteredModels.map((m) => {
+                      const isSelectedModel =
+                        browsingProvider.id === config.activeProviderId && m.id === activeModelId;
+                      const cap = getModelThinkingCapability(browsingProvider.kind, m.id);
+                      const isHovered = layout.useFlyout && hoveredModelId === m.id;
+                      const modelCurrentLevel = isSelectedModel
+                        ? effectiveActiveLevel
+                        : cap.defaultLevel;
+
+                      if (!layout.useFlyout) {
+                        return (
+                          <div
+                            key={m.id}
+                            className={`rounded-lg flex items-center gap-1 pr-1.5 transition-colors ${
+                              isSelectedModel
+                                ? 'bg-blue-50/60 hover:bg-blue-50'
+                                : 'hover:bg-slate-100'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              title={m.id}
+                              onClick={() =>
+                                void applySelection(
+                                  browsingProvider.id,
+                                  browsingProvider.kind,
+                                  m.id,
+                                  modelCurrentLevel,
+                                )
+                              }
+                              className="flex-1 min-w-0 px-2 py-1.5 flex items-center gap-2 text-left cursor-pointer"
+                            >
+                              <ProviderModelIcon
+                                kind={browsingProvider.kind}
+                                modelId={m.id}
+                                className="w-3.5 h-3.5"
+                              />
+                              <span className="text-[12.5px] font-medium text-black leading-snug truncate">
+                                {m.id}
+                              </span>
+                            </button>
+
+                            {cap.supported ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setDetailModelId(m.id);
+                                }}
+                                title={`调整 ${m.id} 的思考深度`}
+                                aria-label={`调整 ${m.id} 的思考深度`}
+                                className={`shrink-0 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md border bg-white text-[11px] leading-tight text-black cursor-pointer transition-colors ${
+                                  isSelectedModel
+                                    ? 'border-blue-300 hover:bg-blue-50'
+                                    : 'border-slate-200 hover:bg-slate-200/70'
                                 }`}
                               >
-                                {SHORT_LEVEL_LABELS[modelCurrentLevel]}
-                              </div>
+                                <span>{SHORT_LEVEL_LABELS[modelCurrentLevel]}</span>
+                                <ChevronRight className="w-3 h-3 text-slate-500 shrink-0" />
+                              </button>
+                            ) : (
+                              isSelectedModel && (
+                                <Check className="w-3.5 h-3.5 text-blue-600 shrink-0 mr-0.5" />
+                              )
                             )}
                           </div>
-                        </div>
+                        );
+                      }
 
-                        <div className="flex items-center shrink-0">
-                          {cap.supported ? (
-                            <ChevronRight
-                              className={`w-3.5 h-3.5 transition-colors ${
-                                isHovered ? 'text-black' : 'text-slate-400'
-                              }`}
-                            />
-                          ) : (
-                            isSelectedModel && <Check className="w-3.5 h-3.5 text-blue-600" />
-                          )}
-                        </div>
-                      </button>
+                      return (
+                        <div
+                          key={m.id}
+                          onMouseEnter={(e) =>
+                            handleRowHoverEnter(
+                              m.id,
+                              cap.supported,
+                              cap.levels.length,
+                              e.currentTarget,
+                            )
+                          }
+                          onMouseLeave={scheduleHideSubmenu}
+                          className={`rounded-lg transition-colors ${
+                            isHovered
+                              ? 'bg-slate-100'
+                              : isSelectedModel
+                                ? 'bg-blue-50/50'
+                                : 'hover:bg-slate-100'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            title={m.id}
+                            onFocus={(e) =>
+                              handleRowHoverEnter(
+                                m.id,
+                                cap.supported,
+                                cap.levels.length,
+                                e.currentTarget,
+                              )
+                            }
+                            onClick={() =>
+                              void applySelection(
+                                browsingProvider.id,
+                                browsingProvider.kind,
+                                m.id,
+                                modelCurrentLevel,
+                              )
+                            }
+                            className="w-full px-2 py-1.5 flex items-center justify-between gap-1.5 text-left cursor-pointer"
+                          >
+                            <div className="flex items-center gap-2 min-w-0 flex-1">
+                              <ProviderModelIcon
+                                kind={browsingProvider.kind}
+                                modelId={m.id}
+                                className="w-3.5 h-3.5"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="text-[12.5px] font-medium text-black leading-snug truncate">
+                                  {m.id}
+                                </div>
+                                {cap.supported && (
+                                  <div
+                                    className={`text-[11px] leading-tight mt-0.5 ${
+                                      isSelectedModel ? 'text-black/75' : 'text-slate-500'
+                                    }`}
+                                  >
+                                    {SHORT_LEVEL_LABELS[modelCurrentLevel]}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
 
-                      {/* Fallback inline hover list only for ultra-narrow sidebars (< 350px) */}
-                      {!layout.useFlyout && cap.supported && isHovered && (
-                        <div className="mx-1.5 mb-1.5 border-t border-slate-200/80 pt-1 bg-white rounded-md">
-                          <div className="px-2 py-1 text-[11px] font-medium text-slate-500">
-                            思考深度
-                          </div>
-                          {cap.levels.map((lvl) => {
-                            const activeLevel = isSelectedModel && effectiveActiveLevel === lvl;
-                            return (
-                              <button
-                                key={lvl}
-                                type="button"
-                                onClick={() =>
-                                  void applySelection(
-                                    browsingProvider.id,
-                                    browsingProvider.kind,
-                                    m.id,
-                                    lvl,
-                                  )
-                                }
-                                className="w-full px-2 py-1 rounded flex items-center justify-between gap-2 text-left text-[12px] text-black hover:bg-slate-100 cursor-pointer"
-                              >
-                                <span>{SHORT_LEVEL_LABELS[lvl]}</span>
-                                {activeLevel && <Check className="w-3.5 h-3.5 text-black shrink-0" />}
-                              </button>
-                            );
-                          })}
+                            <div className="flex items-center shrink-0">
+                              {cap.supported ? (
+                                <ChevronRight
+                                  className={`w-3.5 h-3.5 transition-colors ${
+                                    isHovered ? 'text-black' : 'text-slate-400'
+                                  }`}
+                                />
+                              ) : (
+                                isSelectedModel && <Check className="w-3.5 h-3.5 text-blue-600" />
+                              )}
+                            </div>
+                          </button>
                         </div>
-                      )}
-                    </div>
-                  );
-                })
-              )}
-            </div>
+                      );
+                    })
+                  )}
+                </div>
+              </>
+            )}
           </div>
 
           {/* Floating Thinking Effort Submenu (appears beside hovered model row) */}
