@@ -1,18 +1,20 @@
 import type {
   CitationTarget,
+  GeneratedImageItem,
   PptSlideSpec,
   PptThemeInfo,
   ToolCallRequest,
   ToolCallResult,
   ToolDefinition,
 } from '@gemini-office/shared';
-import { buildPptSlidesApi, parsePptThemeApi } from '../../core/api';
+import { buildPptSlidesApi, generateImageApi, parsePptThemeApi } from '../../core/api';
 import {
   getOfficeDocumentFileName,
   subscribeOfficeSelectionChanged,
   type HostAdapter,
   type HostContextSnapshot,
   type SelectionQuote,
+  type ToolExecutionContext,
   type UndoCapability,
 } from '../../core/hostAdapter';
 
@@ -103,11 +105,76 @@ function readCurrentPptxBase64(): Promise<string> {
   });
 }
 
-interface PptUndoSnapshot {
+interface PptFontPatchSnapshot {
   slideId: string;
   shapeId: string;
-  previousText: string;
-  label: string;
+  groupPath?: string[];
+  cell?: { row: number; col: number };
+  fontName?: string | null;
+  fontSize?: number | null;
+  bold?: boolean | null;
+  italic?: boolean | null;
+  fontColor?: string | null;
+}
+
+type PptUndoSnapshot =
+  | {
+      kind: 'text';
+      slideId: string;
+      shapeId: string;
+      previousText: string;
+      previousFontName?: string | null;
+      previousFontSize?: number | null;
+      previousBold?: boolean | null;
+      previousItalic?: boolean | null;
+      previousFontColor?: string | null;
+      label: string;
+    }
+  | {
+      kind: 'font-batch';
+      items: PptFontPatchSnapshot[];
+      label: string;
+    };
+
+function isNonTextShapeType(typeStr: string): boolean {
+  const t = typeStr.toLowerCase();
+  return t === 'image' || t === 'line' || t === 'group' || t === 'table' || t === 'unsupported';
+}
+
+function applyFontPatch(
+  font: PowerPoint.ShapeFont,
+  patch: {
+    fontName?: string;
+    fontSize?: number;
+    bold?: boolean;
+    italic?: boolean;
+    fontColor?: string;
+  },
+): void {
+  if (patch.fontName) font.name = patch.fontName;
+  if (typeof patch.fontSize === 'number' && Number.isFinite(patch.fontSize)) {
+    font.size = patch.fontSize;
+  }
+  if (typeof patch.bold === 'boolean') font.bold = patch.bold;
+  if (typeof patch.italic === 'boolean') font.italic = patch.italic;
+  if (typeof patch.fontColor === 'string' && patch.fontColor.trim()) {
+    font.color = patch.fontColor.trim();
+  }
+}
+
+function resolveShapeByPath(
+  slide: PowerPoint.Slide,
+  shapeId: string,
+  groupPath?: string[],
+): PowerPoint.Shape {
+  if (!groupPath || groupPath.length === 0) {
+    return slide.shapes.getItem(shapeId);
+  }
+  let current = slide.shapes.getItem(groupPath[0]!);
+  for (let i = 1; i < groupPath.length; i += 1) {
+    current = current.group.shapes.getItem(groupPath[i]!);
+  }
+  return current.group.shapes.getItem(shapeId);
 }
 
 const PPT_TOOLS: ToolDefinition[] = [
@@ -146,7 +213,7 @@ const PPT_TOOLS: ToolDefinition[] = [
   {
     name: 'ppt_update_shape_text',
     description:
-      '就地精确修改某页中指定 shapeId 的文字内容，不破坏当前页的母版、图形和整体排版。支持可选调整字号、加粗和字体颜色，并自动记录回滚快照。',
+      '就地精确修改某页中指定 shapeId 的文字内容，不破坏当前页的母版、图形和整体排版。支持可选调整字体名称（fontName）、字号、加粗、斜体和字体颜色，并自动记录回滚快照。',
     category: 'write',
     host: 'powerpoint',
     parameters: {
@@ -155,11 +222,55 @@ const PPT_TOOLS: ToolDefinition[] = [
         slideIndex: { type: 'integer', description: '1-based 页码' },
         shapeId: { type: 'string', description: '从 ppt_read_slide 获取的形状 ID' },
         text: { type: 'string', description: '替换后的完整文本（多行用 \\n 分隔）' },
+        fontName: {
+          type: 'string',
+          description: '可选：字体名称（如 "微软雅黑"、"Microsoft YaHei"、"黑体"、"Arial"）',
+        },
         fontSize: { type: 'number', description: '可选：字号（pt）' },
         bold: { type: 'boolean', description: '可选：是否加粗' },
+        italic: { type: 'boolean', description: '可选：是否斜体' },
         fontColor: { type: 'string', description: '可选：字体十六进制色如 "#1E293B"' },
       },
       required: ['slideIndex', 'shapeId', 'text'],
+    },
+  },
+  {
+    name: 'ppt_apply_font',
+    description:
+      '批量修改指定页面或整套演示文稿中的文字字体样式（不改写原文内容），支持同时调整字体名称（fontName）、字号、加粗、斜体与颜色，覆盖文本框、几何形状、组合形状（PowerPointApi 1.8+）与表格单元格（PowerPointApi 1.9+），并记录可一键撤销的快照。注意：Office.js 暂不支持直接改写母版 XML 的 fontScheme，如需统一全篇字体请直接调用此工具批量应用。',
+    category: 'write',
+    host: 'powerpoint',
+    parameters: {
+      type: 'object',
+      properties: {
+        fontName: {
+          type: 'string',
+          description: '目标字体名称（如 "微软雅黑"、"Microsoft YaHei"、"黑体"、"Arial"）',
+        },
+        slideIndices: {
+          type: 'array',
+          items: { type: 'integer' },
+          description: '可选：1-based 页码列表（如 [1, 2, 3]）；省略则应用于整套 PPT 所有页面',
+        },
+        shapeIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：仅修改指定的 shapeId 列表（建议搭配单页 slideIndices 使用）',
+        },
+        fontSize: { type: 'number', description: '可选：统一字号（pt）' },
+        bold: { type: 'boolean', description: '可选：是否加粗' },
+        italic: { type: 'boolean', description: '可选：是否斜体' },
+        fontColor: { type: 'string', description: '可选：字体十六进制色如 "#1E293B"' },
+        includeTables: {
+          type: 'boolean',
+          description: '是否同步修改表格单元格字体（默认 true，需要 PowerPointApi 1.9+）',
+        },
+        includeGroups: {
+          type: 'boolean',
+          description: '是否递归修改组合形状内的文字字体（默认 true，需要 PowerPointApi 1.8+）',
+        },
+      },
+      required: ['fontName'],
     },
   },
   {
@@ -183,8 +294,13 @@ const PPT_TOOLS: ToolDefinition[] = [
         height: { type: 'number', description: '高度 (pt)' },
         fillColor: { type: 'string', description: '可选：背景填充色如 "#EFF6FF"' },
         fontColor: { type: 'string', description: '可选：字体色如 "#1E293B"' },
+        fontName: {
+          type: 'string',
+          description: '可选：字体名称（如 "微软雅黑"、"Microsoft YaHei"、"Arial"）',
+        },
         fontSize: { type: 'number', description: '可选：字号 (pt)' },
         bold: { type: 'boolean' },
+        italic: { type: 'boolean' },
       },
       required: ['text', 'left', 'top', 'width', 'height'],
     },
@@ -346,7 +462,283 @@ const PPT_TOOLS: ToolDefinition[] = [
       required: ['slideIndex'],
     },
   },
+  {
+    name: 'ppt_insert_image',
+    description:
+      '向幻灯片插入图片（支持插入本轮/本对话刚生成的图片、用户上传的图片，或直接按 prompt 调用 Nano Banana 绘图后插入）。如果你已在当前回复中直接输出了图片，直接调用此工具并省略 imageId 和 prompt 即可把刚才生成的图片贴入指定页；否则请传入 prompt。',
+    category: 'write',
+    host: 'powerpoint',
+    parameters: {
+      type: 'object',
+      properties: {
+        slideIndex: {
+          type: 'integer',
+          description: '1-based 目标页码（省略为当前选中页）',
+        },
+        imageId: {
+          type: 'string',
+          description: '可选：要插入的已生成/已上传图片 ID（省略则优先使用本轮刚生成的图片）',
+        },
+        prompt: {
+          type: 'string',
+          description: '可选：若本轮尚未生成图片，提供详细绘图提示词（中英文均可），将自动调用绘图模型生成并插入',
+        },
+        aspectRatio: {
+          type: 'string',
+          enum: ['1:1', '4:3', '3:4', '16:9', '9:16', '3:2', '2:3'],
+          description: '可选：新生成图片的宽高比',
+        },
+        background: {
+          type: 'string',
+          enum: ['transparent', 'opaque'],
+          description: '可选：背景模式（叠加在现有页面上的插画/人物建议 transparent；完整场景/海报建议 opaque）',
+        },
+        left: { type: 'number', description: '可选：左边距 (pt)，16:9 宽屏为 960×540 pt' },
+        top: { type: 'number', description: '可选：上边距 (pt)' },
+        width: { type: 'number', description: '可选：宽度 (pt)，自动按原图比例约束不拉伸' },
+        height: { type: 'number', description: '可选：高度 (pt)，自动按原图比例约束不拉伸' },
+        insertAsNewSlide: {
+          type: 'boolean',
+          description: '可选：设为 true 时改为新建一页图片幻灯片并插入（默认为 false，直接贴入当前页）',
+        },
+        title: {
+          type: 'string',
+          description: '可选：仅在 insertAsNewSlide 为 true 时作为新页面标题',
+        },
+      },
+    },
+  },
 ];
+
+interface PreparedPptImage {
+  mimeType: string;
+  base64: string;
+  naturalWidth: number;
+  naturalHeight: number;
+}
+
+function stripDataUrlPrefix(raw: string): string {
+  return raw.replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
+}
+
+function isDirectPptImageMime(mimeType: string): boolean {
+  const normalized = (mimeType || '').toLowerCase();
+  return normalized === 'image/png' || normalized === 'image/jpeg' || normalized === 'image/jpg';
+}
+
+/**
+ * Reads natural pixel dimensions and converts non-PNG/JPEG formats (e.g. WebP)
+ * to PNG via canvas so PowerPoint ImageCoercion accepts them without losing PNG alpha.
+ */
+async function prepareImageForPpt(image: GeneratedImageItem): Promise<PreparedPptImage> {
+  const rawMime = image.mimeType || 'image/png';
+  const rawBase64 = stripDataUrlPrefix(image.dataBase64);
+  if (typeof Image === 'undefined' || typeof document === 'undefined') {
+    return {
+      mimeType: rawMime,
+      base64: rawBase64,
+      naturalWidth: 1024,
+      naturalHeight: 1024,
+    };
+  }
+
+  return new Promise<PreparedPptImage>((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const naturalWidth = img.naturalWidth || 1024;
+      const naturalHeight = img.naturalHeight || 1024;
+      if (isDirectPptImageMime(rawMime)) {
+        resolve({
+          mimeType: rawMime === 'image/jpg' ? 'image/jpeg' : rawMime,
+          base64: rawBase64,
+          naturalWidth,
+          naturalHeight,
+        });
+        return;
+      }
+
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = naturalWidth;
+        canvas.height = naturalHeight;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve({ mimeType: rawMime, base64: rawBase64, naturalWidth, naturalHeight });
+          return;
+        }
+        ctx.drawImage(img, 0, 0, naturalWidth, naturalHeight);
+        const pngDataUrl = canvas.toDataURL('image/png');
+        resolve({
+          mimeType: 'image/png',
+          base64: stripDataUrlPrefix(pngDataUrl),
+          naturalWidth,
+          naturalHeight,
+        });
+      } catch {
+        resolve({ mimeType: rawMime, base64: rawBase64, naturalWidth, naturalHeight });
+      }
+    };
+    img.onerror = () => {
+      resolve({ mimeType: rawMime, base64: rawBase64, naturalWidth: 1024, naturalHeight: 1024 });
+    };
+    img.src = `data:${rawMime};base64,${rawBase64}`;
+  });
+}
+
+function fitSizePreserveAspect(
+  naturalW: number,
+  naturalH: number,
+  maxW: number,
+  maxH: number,
+): { width: number; height: number } {
+  const safeNatW = naturalW > 0 ? naturalW : 1;
+  const safeNatH = naturalH > 0 ? naturalH : 1;
+  const ratio = safeNatW / safeNatH;
+  let width = maxW;
+  let height = width / ratio;
+  if (height > maxH) {
+    height = maxH;
+    width = height * ratio;
+  }
+  return {
+    width: Math.max(24, Math.round(width)),
+    height: Math.max(24, Math.round(height)),
+  };
+}
+
+function computeImagePlacement(opts: {
+  slideW: number;
+  slideH: number;
+  naturalW: number;
+  naturalH: number;
+  requestedLeft?: number;
+  requestedTop?: number;
+  requestedWidth?: number;
+  requestedHeight?: number;
+  textBoxes: Array<{ left: number; top: number; width: number; height: number }>;
+}): { left: number; top: number; width: number; height: number } {
+  const { slideW, slideH, naturalW, naturalH, textBoxes } = opts;
+  const ratio = (naturalW > 0 ? naturalW : 1) / (naturalH > 0 ? naturalH : 1);
+
+  const hasLeft = typeof opts.requestedLeft === 'number' && Number.isFinite(opts.requestedLeft);
+  const hasTop = typeof opts.requestedTop === 'number' && Number.isFinite(opts.requestedTop);
+  const hasWidth =
+    typeof opts.requestedWidth === 'number' &&
+    Number.isFinite(opts.requestedWidth) &&
+    opts.requestedWidth > 0;
+  const hasHeight =
+    typeof opts.requestedHeight === 'number' &&
+    Number.isFinite(opts.requestedHeight) &&
+    opts.requestedHeight > 0;
+
+  let width: number;
+  let height: number;
+  let boxLeft: number;
+  let boxTop: number;
+  let boxW: number;
+  let boxH: number;
+
+  if (textBoxes.length === 0) {
+    boxW = slideW * 0.64;
+    boxH = slideH * 0.76;
+    boxLeft = (slideW - boxW) / 2;
+    boxTop = (slideH - boxH) / 2;
+  } else {
+    const maxRight = Math.max(...textBoxes.map((b) => b.left + b.width));
+    const maxBottom = Math.max(...textBoxes.map((b) => b.top + b.height));
+    if (maxBottom <= slideH * 0.56) {
+      // Wide title/subtitle block in the upper half: place illustration centered underneath
+      boxLeft = 48;
+      boxTop = maxBottom + 16;
+      boxW = slideW - 96;
+      boxH = Math.max(120, slideH - boxTop - 24);
+    } else if (maxRight <= slideW * 0.62) {
+      // Text occupies left side: place illustration on the right side
+      boxLeft = maxRight + 24;
+      boxTop = 48;
+      boxW = Math.max(140, slideW - boxLeft - 32);
+      boxH = slideH - 80;
+    } else {
+      // Default right-side placement avoiding full-canvas cover
+      boxW = slideW * 0.36;
+      boxH = slideH * 0.7;
+      boxLeft = slideW - boxW - 32;
+      boxTop = (slideH - boxH) / 2;
+    }
+  }
+
+  if (hasWidth && hasHeight) {
+    const fitted = fitSizePreserveAspect(naturalW, naturalH, opts.requestedWidth!, opts.requestedHeight!);
+    width = fitted.width;
+    height = fitted.height;
+  } else if (hasWidth) {
+    width = Math.max(24, Math.round(opts.requestedWidth!));
+    height = Math.max(24, Math.round(width / ratio));
+  } else if (hasHeight) {
+    height = Math.max(24, Math.round(opts.requestedHeight!));
+    width = Math.max(24, Math.round(height * ratio));
+  } else {
+    const fitted = fitSizePreserveAspect(naturalW, naturalH, boxW, boxH);
+    width = fitted.width;
+    height = fitted.height;
+  }
+
+  const left = hasLeft
+    ? Math.round(opts.requestedLeft!)
+    : Math.round(boxLeft + Math.max(0, (boxW - width) / 2));
+  const top = hasTop
+    ? Math.round(opts.requestedTop!)
+    : Math.round(boxTop + Math.max(0, (boxH - height) / 2));
+
+  return { left, top, width, height };
+}
+
+function setSelectedImageAsync(
+  base64: string,
+  placement: { left: number; top: number; width: number; height: number },
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (typeof Office === 'undefined' || !Office?.context?.document?.setSelectedDataAsync) {
+      reject(new Error('当前宿主不支持 setSelectedDataAsync 插入图片'));
+      return;
+    }
+    try {
+      const supportsImageCoercion = Office.context.requirements?.isSetSupported?.(
+        'ImageCoercion',
+        '1.1',
+      );
+      if (supportsImageCoercion === false) {
+        reject(new Error('当前 PowerPoint 版本不支持 ImageCoercion 1.1，可尝试设置 insertAsNewSlide: true'));
+        return;
+      }
+    } catch {
+      // proceed and let setSelectedDataAsync report any real error
+    }
+
+    Office.context.document.setSelectedDataAsync(
+      base64,
+      {
+        coercionType: Office.CoercionType.Image,
+        imageLeft: placement.left,
+        imageTop: placement.top,
+        imageWidth: placement.width,
+        imageHeight: placement.height,
+      },
+      (res) => {
+        if (res.status === Office.AsyncResultStatus.Succeeded) {
+          resolve();
+        } else {
+          reject(
+            new Error(
+              res.error?.message ||
+                '插入图片到当前页失败（若当前正在编辑文本框，请先点击空白处退出编辑态后重试）',
+            ),
+          );
+        }
+      },
+    );
+  });
+}
 
 async function extractShapesSummary(
   context: PowerPoint.RequestContext,
@@ -361,6 +753,8 @@ async function extractShapesSummary(
     width: number;
     height: number;
     text?: string;
+    fontName?: string | null;
+    fontSize?: number | null;
   }>
 > {
   const shapes = slide.shapes;
@@ -369,6 +763,7 @@ async function extractShapesSummary(
 
   // First inspect textFrame.hasText safely
   for (const s of shapes.items) {
+    if (isNonTextShapeType(String(s.type))) continue;
     try {
       s.textFrame.load('hasText');
     } catch {
@@ -377,11 +772,16 @@ async function extractShapesSummary(
   }
   await context.sync().catch(() => {});
 
+  const canReadFont = supportsPptApi('1.4');
   const textRanges: Array<{ idx: number; range: PowerPoint.TextRange }> = [];
   shapes.items.forEach((s, idx) => {
+    if (isNonTextShapeType(String(s.type))) return;
     try {
       if (s.textFrame && s.textFrame.hasText) {
         s.textFrame.textRange.load('text');
+        if (canReadFont) {
+          s.textFrame.textRange.font.load('name,size');
+        }
         textRanges.push({ idx, range: s.textFrame.textRange });
       }
     } catch {
@@ -392,25 +792,40 @@ async function extractShapesSummary(
     await context.sync().catch(() => {});
   }
 
-  const textByIdx = new Map<number, string>();
+  const infoByIdx = new Map<
+    number,
+    { text: string; fontName?: string | null; fontSize?: number | null }
+  >();
   for (const tr of textRanges) {
     try {
-      textByIdx.set(tr.idx, tr.range.text);
+      const entry: { text: string; fontName?: string | null; fontSize?: number | null } = {
+        text: tr.range.text,
+      };
+      if (canReadFont) {
+        entry.fontName = tr.range.font.name;
+        entry.fontSize = tr.range.font.size;
+      }
+      infoByIdx.set(tr.idx, entry);
     } catch {
       // ignore
     }
   }
 
-  return shapes.items.map((s, idx) => ({
-    shapeId: s.id,
-    name: s.name,
-    type: String(s.type),
-    left: Math.round(s.left),
-    top: Math.round(s.top),
-    width: Math.round(s.width),
-    height: Math.round(s.height),
-    text: textByIdx.get(idx),
-  }));
+  return shapes.items.map((s, idx) => {
+    const info = infoByIdx.get(idx);
+    return {
+      shapeId: s.id,
+      name: s.name,
+      type: String(s.type),
+      left: Math.round(s.left),
+      top: Math.round(s.top),
+      width: Math.round(s.width),
+      height: Math.round(s.height),
+      text: info?.text,
+      ...(info?.fontName !== undefined ? { fontName: info.fontName } : {}),
+      ...(info?.fontSize !== undefined ? { fontSize: info.fontSize } : {}),
+    };
+  });
 }
 
 export class PowerPointHostAdapter implements HostAdapter {
@@ -422,7 +837,7 @@ export class PowerPointHostAdapter implements HostAdapter {
 
   async detectCapabilities(): Promise<string[]> {
     const caps: string[] = ['PowerPointApi 1.1'];
-    for (const v of ['1.2', '1.3', '1.4', '1.5', '1.6', '1.7', '1.8']) {
+    for (const v of ['1.2', '1.3', '1.4', '1.5', '1.6', '1.7', '1.8', '1.9']) {
       if (supportsPptApi(v)) caps.push(`PowerPointApi ${v}`);
     }
     return caps;
@@ -435,12 +850,46 @@ export class PowerPointHostAdapter implements HostAdapter {
 
   async undoLastMutation(): Promise<{ ok: boolean; message: string }> {
     const snap = this.undoStack.pop();
-    if (!snap) return { ok: false, message: '暂无可回退的 PPT 文本修改' };
+    if (!snap) return { ok: false, message: '暂无可回退的 PPT 修改' };
     try {
       await PowerPoint.run(async (context) => {
-        const slide = context.presentation.slides.getItem(snap.slideId);
-        const shape = slide.shapes.getItem(snap.shapeId);
-        shape.textFrame.textRange.text = snap.previousText;
+        if (snap.kind === 'text') {
+          const slide = context.presentation.slides.getItem(snap.slideId);
+          const shape = slide.shapes.getItem(snap.shapeId);
+          shape.textFrame.textRange.text = snap.previousText;
+          if (supportsPptApi('1.4')) {
+            const font = shape.textFrame.textRange.font;
+            if (snap.previousFontName) font.name = snap.previousFontName;
+            if (typeof snap.previousFontSize === 'number') font.size = snap.previousFontSize;
+            if (typeof snap.previousBold === 'boolean') font.bold = snap.previousBold;
+            if (typeof snap.previousItalic === 'boolean') font.italic = snap.previousItalic;
+            if (snap.previousFontColor) font.color = snap.previousFontColor;
+          }
+          await context.sync();
+          return;
+        }
+
+        for (const item of snap.items) {
+          try {
+            const slide = context.presentation.slides.getItem(item.slideId);
+            const shape = resolveShapeByPath(slide, item.shapeId, item.groupPath);
+            let font: PowerPoint.ShapeFont;
+            if (item.cell) {
+              if (!supportsPptApi('1.9')) continue;
+              const cell = shape.getTable().getCellOrNullObject(item.cell.row, item.cell.col);
+              font = cell.font;
+            } else {
+              font = shape.textFrame.textRange.font;
+            }
+            if (item.fontName) font.name = item.fontName;
+            if (typeof item.fontSize === 'number') font.size = item.fontSize;
+            if (typeof item.bold === 'boolean') font.bold = item.bold;
+            if (typeof item.italic === 'boolean') font.italic = item.italic;
+            if (item.fontColor) font.color = item.fontColor;
+          } catch {
+            // Skip shapes/cells that may have been deleted since the batch change
+          }
+        }
         await context.sync();
       });
       return { ok: true, message: `已回退 ${snap.label}` };
@@ -652,10 +1101,12 @@ export class PowerPointHostAdapter implements HostAdapter {
   getSystemPromptAddon(): string {
     return [
       '你是 PowerPoint 专业汇报与视觉演示设计师（对标 Claude for PowerPoint 体验）：',
-      '1. **就地微调优先**：如果用户只是修改现有页面的文案或排版，先调 `ppt_read_slide` 获取 `shapeId`，再用 `ppt_update_shape_text` 精准就地改写，不破坏原有母版。',
-      '2. **新建汇报页/图表页用原生合成引擎**：需要新增含图表、KPI 指标卡片、表格、双栏对比的高审美幻灯片时，直接调用 `ppt_generate_native_slides`——它会自动解析当前 PPT 的母版主题色板、字体与尺寸，生成 100% 原生可编辑的 PowerPoint 对象与图表！',
-      '3. **表达原则**：标题坚持「结论先行（Action Title）」，每页要点控制在 3~5 条且凝练易读，避免文字堆砌。',
-      '4. **可点击页码引用**：提及特定幻灯片时请使用 `[[ppt:slide:3|第3页]]` 格式（页码从 1 开始）。',
+      '1. **就地微调优先**：如果用户只是修改现有页面的文案或排版，先调 `ppt_read_slide` 获取 `shapeId`，再用 `ppt_update_shape_text` 精准就地改写（支持 `fontName`、`fontSize`、`bold`、`italic`、`fontColor`），不破坏原有母版。',
+      '2. **批量修改字体**：如果用户要求把某几页或整套 PPT 的字体改为指定字体（如「微软雅黑」/ `Microsoft YaHei`），直接调用 `ppt_apply_font`（无需重写原文，自动覆盖文本框、几何形状、组合形状与表格单元格并支持撤销）。注意：Office.js 暂不支持直接改写母版 XML 的 `fontScheme`，请直接通过 `ppt_apply_font` 把字体批量应用到目标页面的文字上，不要声称无法修改文字字体。',
+      '3. **新建汇报页/图表页用原生合成引擎**：需要新增含图表、KPI 指标卡片、表格、双栏对比的高审美幻灯片时，直接调用 `ppt_generate_native_slides`——它会自动解析当前 PPT 的母版主题色板、字体与尺寸，生成 100% 原生可编辑的 PowerPoint 对象与图表！',
+      '4. **AI 绘图与插图**：用户要求画图、插画、配图或把图片放到 PPT 时，直接调用 `ppt_insert_image`（若本轮已直接生成了图片，可省略 `imageId`/`prompt` 自动贴入当前页；否则传入清晰的 `prompt`、`aspectRatio` 与 `background`）。严禁用基础几何形状拼凑复杂插画，也不要只改文字而漏掉插图。',
+      '5. **表达原则**：标题坚持「结论先行（Action Title）」，每页要点控制在 3~5 条且凝练易读，避免文字堆砌。',
+      '6. **可点击页码引用**：提及特定幻灯片时请使用 `[[ppt:slide:3|第3页]]` 格式（页码从 1 开始）。',
     ].join('\n');
   }
 
@@ -672,6 +1123,13 @@ export class PowerPointHostAdapter implements HostAdapter {
         return a.slideIndex ? `读取第 ${String(a.slideIndex)} 页所有形状与文字` : '读取当前页形状与文字';
       case 'ppt_update_shape_text':
         return `就地更新第 ${String(a.slideIndex)} 页文本框 (${String(a.shapeId || '')})`;
+      case 'ppt_apply_font': {
+        const fontLabel = String(a.fontName || '').trim() || '目标字体';
+        const pages = Array.isArray(a.slideIndices) && a.slideIndices.length > 0
+          ? `第 ${a.slideIndices.join('、')} 页`
+          : '整套 PPT ';
+        return `将${pages}文字字体修改为「${fontLabel}」`;
+      }
       case 'ppt_add_shape':
         return `在第 ${String(a.slideIndex || '当前')} 页添加原生形状 (${String(a.shapeKind || 'textBox')})`;
       case 'ppt_add_table':
@@ -684,12 +1142,24 @@ export class PowerPointHostAdapter implements HostAdapter {
       }
       case 'ppt_delete_slide':
         return `删除第 ${String(a.slideIndex)} 页幻灯片`;
+      case 'ppt_insert_image': {
+        const target = a.insertAsNewSlide
+          ? '新建图片页'
+          : `第 ${String(a.slideIndex || '当前')} 页`;
+        const action = typeof a.prompt === 'string' && a.prompt.trim() && !a.imageId
+          ? '生成/插入图片到'
+          : '插入图片到';
+        return `${action}${target}`;
+      }
       default:
         return call.name;
     }
   }
 
-  async executeTool(call: ToolCallRequest): Promise<ToolCallResult> {
+  async executeTool(
+    call: ToolCallRequest,
+    execContext?: ToolExecutionContext,
+  ): Promise<ToolCallResult> {
     try {
       switch (call.name) {
         case 'ppt_get_deck_overview':
@@ -698,6 +1168,8 @@ export class PowerPointHostAdapter implements HostAdapter {
           return await this.execReadSlide(call);
         case 'ppt_update_shape_text':
           return await this.execUpdateShapeText(call);
+        case 'ppt_apply_font':
+          return await this.execApplyFont(call);
         case 'ppt_add_shape':
           return await this.execAddShape(call);
         case 'ppt_add_table':
@@ -708,6 +1180,8 @@ export class PowerPointHostAdapter implements HostAdapter {
           return await this.execGenerateNativeSlides(call);
         case 'ppt_delete_slide':
           return await this.execDeleteSlide(call);
+        case 'ppt_insert_image':
+          return await this.execInsertImage(call, execContext);
         default:
           return {
             callId: call.id,
@@ -851,6 +1325,21 @@ export class PowerPointHostAdapter implements HostAdapter {
       return { callId: call.id, name: call.name, ok: false, error: 'shapeId 不能为空' };
     }
 
+    const fontName =
+      typeof call.args.fontName === 'string' && call.args.fontName.trim()
+        ? call.args.fontName.trim()
+        : undefined;
+    const fontSize =
+      typeof call.args.fontSize === 'number' && Number.isFinite(call.args.fontSize)
+        ? call.args.fontSize
+        : undefined;
+    const bold = typeof call.args.bold === 'boolean' ? call.args.bold : undefined;
+    const italic = typeof call.args.italic === 'boolean' ? call.args.italic : undefined;
+    const fontColor =
+      typeof call.args.fontColor === 'string' && call.args.fontColor.trim()
+        ? call.args.fontColor.trim()
+        : undefined;
+
     const out = await PowerPoint.run(async (context) => {
       const { slide, slideIndex: resolvedIdx, slideId } = await this.resolveTargetSlide(
         context,
@@ -859,26 +1348,36 @@ export class PowerPointHostAdapter implements HostAdapter {
       const shape = slide.shapes.getItem(shapeId);
       shape.load('name');
       shape.textFrame.textRange.load('text');
+      const canFormatFont = supportsPptApi('1.4');
+      if (canFormatFont) {
+        shape.textFrame.textRange.font.load('name,size,bold,italic,color');
+      }
       await context.sync();
 
       // Save undo snapshot
       this.undoStack.push({
+        kind: 'text',
         slideId,
         shapeId,
         previousText: shape.textFrame.textRange.text,
+        previousFontName: canFormatFont ? shape.textFrame.textRange.font.name : undefined,
+        previousFontSize: canFormatFont ? shape.textFrame.textRange.font.size : undefined,
+        previousBold: canFormatFont ? shape.textFrame.textRange.font.bold : undefined,
+        previousItalic: canFormatFont ? shape.textFrame.textRange.font.italic : undefined,
+        previousFontColor: canFormatFont ? shape.textFrame.textRange.font.color : undefined,
         label: `第 ${resolvedIdx} 页「${shape.name}」`,
       });
       if (this.undoStack.length > 20) this.undoStack.shift();
 
       shape.textFrame.textRange.text = text;
-      if (typeof call.args.fontSize === 'number') {
-        shape.textFrame.textRange.font.size = call.args.fontSize;
-      }
-      if (typeof call.args.bold === 'boolean') {
-        shape.textFrame.textRange.font.bold = call.args.bold;
-      }
-      if (typeof call.args.fontColor === 'string') {
-        shape.textFrame.textRange.font.color = call.args.fontColor;
+      if (canFormatFont) {
+        applyFontPatch(shape.textFrame.textRange.font, {
+          fontName,
+          fontSize,
+          bold,
+          italic,
+          fontColor,
+        });
       }
       await context.sync();
       return { slideIndex: resolvedIdx, shapeId, shapeName: shape.name };
@@ -888,8 +1387,288 @@ export class PowerPointHostAdapter implements HostAdapter {
       callId: call.id,
       name: call.name,
       ok: true,
-      summary: `已更新第 ${out.slideIndex} 页「${out.shapeName}」`,
+      summary: `已更新第 ${out.slideIndex} 页「${out.shapeName}」${fontName ? `（字体：${fontName}）` : ''}`,
       output: out,
+    };
+  }
+
+  private async execApplyFont(call: ToolCallRequest): Promise<ToolCallResult> {
+    if (!supportsPptApi('1.4')) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: '当前 PowerPoint 版本不支持 PowerPointApi 1.4 字体修改接口。',
+      };
+    }
+
+    const fontName = String(call.args.fontName || '').trim();
+    if (!fontName) {
+      return { callId: call.id, name: call.name, ok: false, error: 'fontName 不能为空' };
+    }
+
+    const fontSize =
+      typeof call.args.fontSize === 'number' && Number.isFinite(call.args.fontSize)
+        ? call.args.fontSize
+        : undefined;
+    const bold = typeof call.args.bold === 'boolean' ? call.args.bold : undefined;
+    const italic = typeof call.args.italic === 'boolean' ? call.args.italic : undefined;
+    const fontColor =
+      typeof call.args.fontColor === 'string' && call.args.fontColor.trim()
+        ? call.args.fontColor.trim()
+        : undefined;
+    const includeTables = call.args.includeTables !== false;
+    const includeGroups = call.args.includeGroups !== false;
+
+    const requestedIndices = Array.isArray(call.args.slideIndices)
+      ? Array.from(
+          new Set(
+            call.args.slideIndices
+              .map((n) => Number(n))
+              .filter((n) => Number.isInteger(n) && n >= 1),
+          ),
+        ).sort((a, b) => a - b)
+      : [];
+    const requestedShapeIds = Array.isArray(call.args.shapeIds)
+      ? new Set(
+          call.args.shapeIds
+            .map((id) => String(id || '').trim())
+            .filter(Boolean),
+        )
+      : null;
+
+    const patch = { fontName, fontSize, bold, italic, fontColor };
+    const canGroups = includeGroups && supportsPptApi('1.8');
+    const canTables = includeTables && supportsPptApi('1.9');
+
+    const result = await PowerPoint.run(async (context) => {
+      const slides = context.presentation.slides;
+      slides.load('items/id');
+      await context.sync();
+
+      if (slides.items.length === 0) {
+        throw new Error('当前演示文稿没有任何幻灯片');
+      }
+
+      const targetIndices =
+        requestedIndices.length > 0
+          ? requestedIndices
+          : slides.items.map((_, i) => i + 1);
+
+      const invalid = targetIndices.filter((idx) => idx < 1 || idx > slides.items.length);
+      if (invalid.length > 0) {
+        throw new Error(`页码超出范围：${invalid.join(', ')}（共 ${slides.items.length} 页）`);
+      }
+
+      const undoItems: PptFontPatchSnapshot[] = [];
+      let updatedShapes = 0;
+      let updatedTableCells = 0;
+      let skippedTablesCount = 0;
+      const slideStats: Array<{ slideIndex: number; updatedShapes: number; updatedTableCells: number }> = [];
+
+      const processShapes = async (
+        slideId: string,
+        collection: PowerPoint.ShapeCollection | PowerPoint.ShapeScopedCollection,
+        groupPath: string[],
+        filterIds: Set<string> | null,
+      ): Promise<{ shapes: number; cells: number; skippedTables: number }> => {
+        collection.load('items/id,items/name,items/type');
+        await context.sync();
+
+        const candidates = filterIds
+          ? collection.items.filter((sh) => filterIds.has(sh.id))
+          : collection.items;
+
+        let localShapes = 0;
+        let localCells = 0;
+        let localSkippedTables = 0;
+
+        const textCandidates: PowerPoint.Shape[] = [];
+        const groupCandidates: PowerPoint.Shape[] = [];
+        const tableCandidates: PowerPoint.Shape[] = [];
+
+        for (const sh of candidates) {
+          const t = String(sh.type).toLowerCase();
+          if (t === 'group') {
+            if (canGroups) groupCandidates.push(sh);
+          } else if (t === 'table') {
+            if (canTables) tableCandidates.push(sh);
+            else if (includeTables) localSkippedTables += 1;
+          } else if (!isNonTextShapeType(t)) {
+            textCandidates.push(sh);
+          }
+        }
+
+        if (textCandidates.length > 0) {
+          for (const sh of textCandidates) {
+            try {
+              sh.textFrame.load('hasText');
+            } catch {
+              // ignore non-text shape
+            }
+          }
+          await context.sync().catch(() => {});
+
+          const withText: PowerPoint.Shape[] = [];
+          for (const sh of textCandidates) {
+            try {
+              if (sh.textFrame && sh.textFrame.hasText) {
+                sh.textFrame.textRange.font.load('name,size,bold,italic,color');
+                withText.push(sh);
+              }
+            } catch {
+              // ignore
+            }
+          }
+
+          if (withText.length > 0) {
+            await context.sync().catch(() => {});
+            for (const sh of withText) {
+              try {
+                const font = sh.textFrame.textRange.font;
+                undoItems.push({
+                  slideId,
+                  shapeId: sh.id,
+                  ...(groupPath.length > 0 ? { groupPath: [...groupPath] } : {}),
+                  fontName: font.name,
+                  ...(fontSize !== undefined ? { fontSize: font.size } : {}),
+                  ...(bold !== undefined ? { bold: font.bold } : {}),
+                  ...(italic !== undefined ? { italic: font.italic } : {}),
+                  ...(fontColor !== undefined ? { fontColor: font.color } : {}),
+                });
+                applyFontPatch(font, patch);
+                localShapes += 1;
+              } catch {
+                // ignore locked/read-only shapes
+              }
+            }
+            await context.sync();
+          }
+        }
+
+        for (const tblShape of tableCandidates) {
+          try {
+            const table = tblShape.getTable();
+            table.load('rowCount,columnCount');
+            await context.sync();
+
+            const cellsToUpdate: Array<{ row: number; col: number; cell: PowerPoint.TableCell }> = [];
+            for (let r = 0; r < table.rowCount; r += 1) {
+              for (let c = 0; c < table.columnCount; c += 1) {
+                const cell = table.getCellOrNullObject(r, c);
+                cell.load('isNullObject,text');
+                cellsToUpdate.push({ row: r, col: c, cell });
+              }
+            }
+            await context.sync();
+
+            const validCells = cellsToUpdate.filter((entry) => !entry.cell.isNullObject);
+            for (const entry of validCells) {
+              entry.cell.font.load('name,size,bold,italic,color');
+            }
+            if (validCells.length > 0) {
+              await context.sync();
+              for (const entry of validCells) {
+                const font = entry.cell.font;
+                undoItems.push({
+                  slideId,
+                  shapeId: tblShape.id,
+                  ...(groupPath.length > 0 ? { groupPath: [...groupPath] } : {}),
+                  cell: { row: entry.row, col: entry.col },
+                  fontName: font.name,
+                  ...(fontSize !== undefined ? { fontSize: font.size } : {}),
+                  ...(bold !== undefined ? { bold: font.bold } : {}),
+                  ...(italic !== undefined ? { italic: font.italic } : {}),
+                  ...(fontColor !== undefined ? { fontColor: font.color } : {}),
+                });
+                applyFontPatch(font, patch);
+                localCells += 1;
+              }
+              await context.sync();
+            }
+          } catch {
+            // Skip tables that fail to inspect/update
+          }
+        }
+
+        for (const grp of groupCandidates) {
+          try {
+            const sub = await processShapes(
+              slideId,
+              grp.group.shapes,
+              [...groupPath, grp.id],
+              null,
+            );
+            localShapes += sub.shapes;
+            localCells += sub.cells;
+            localSkippedTables += sub.skippedTables;
+          } catch {
+            // Skip unreadable groups
+          }
+        }
+
+        return {
+          shapes: localShapes,
+          cells: localCells,
+          skippedTables: localSkippedTables,
+        };
+      };
+
+      for (const sIdx of targetIndices) {
+        const slide = slides.items[sIdx - 1]!;
+        const stats = await processShapes(slide.id, slide.shapes, [], requestedShapeIds);
+        updatedShapes += stats.shapes;
+        updatedTableCells += stats.cells;
+        skippedTablesCount += stats.skippedTables;
+        slideStats.push({
+          slideIndex: sIdx,
+          updatedShapes: stats.shapes,
+          updatedTableCells: stats.cells,
+        });
+      }
+
+      if (undoItems.length > 0) {
+        const scopeLabel =
+          requestedIndices.length > 0
+            ? `第 ${targetIndices.join('、')} 页字体`
+            : '整套 PPT 字体';
+        this.undoStack.push({
+          kind: 'font-batch',
+          items: undoItems,
+          label: `${scopeLabel}（改为 ${fontName}）`,
+        });
+        if (this.undoStack.length > 20) this.undoStack.shift();
+      }
+
+      return {
+        fontName,
+        targetSlideIndices: targetIndices,
+        updatedShapes,
+        updatedTableCells,
+        skippedTablesCount,
+        slideStats,
+      };
+    });
+
+    const parts = [`${result.updatedShapes} 个文本框/形状`];
+    if (result.updatedTableCells > 0) {
+      parts.push(`${result.updatedTableCells} 个表格单元格`);
+    }
+    const pageLabel =
+      requestedIndices.length > 0
+        ? `第 ${result.targetSlideIndices.join('、')} 页`
+        : `全部 ${result.targetSlideIndices.length} 页`;
+    const tableHint =
+      result.skippedTablesCount > 0
+        ? `（另有 ${result.skippedTablesCount} 个表格因当前 PowerPoint 版本低于 Api 1.9 未自动改动）`
+        : '';
+
+    return {
+      callId: call.id,
+      name: call.name,
+      ok: true,
+      summary: `已将${pageLabel}共 ${parts.join('、')} 字体改为「${fontName}」${tableHint}`,
+      output: result,
     };
   }
 
@@ -927,14 +1706,18 @@ export class PowerPointHostAdapter implements HostAdapter {
       if (typeof call.args.fillColor === 'string') {
         shape.fill.setSolidColor(call.args.fillColor);
       }
-      if (typeof call.args.fontColor === 'string') {
-        shape.textFrame.textRange.font.color = call.args.fontColor;
-      }
-      if (typeof call.args.fontSize === 'number') {
-        shape.textFrame.textRange.font.size = call.args.fontSize;
-      }
-      if (typeof call.args.bold === 'boolean') {
-        shape.textFrame.textRange.font.bold = call.args.bold;
+      if (supportsPptApi('1.4')) {
+        applyFontPatch(shape.textFrame.textRange.font, {
+          fontName:
+            typeof call.args.fontName === 'string' && call.args.fontName.trim()
+              ? call.args.fontName.trim()
+              : undefined,
+          fontSize: typeof call.args.fontSize === 'number' ? call.args.fontSize : undefined,
+          bold: typeof call.args.bold === 'boolean' ? call.args.bold : undefined,
+          italic: typeof call.args.italic === 'boolean' ? call.args.italic : undefined,
+          fontColor:
+            typeof call.args.fontColor === 'string' ? call.args.fontColor : undefined,
+        });
       }
 
       shape.load('id,name');
@@ -1110,6 +1893,239 @@ export class PowerPointHostAdapter implements HostAdapter {
       ok: true,
       summary: `已删除第 ${slideIndex} 页`,
       output: { deletedSlideIndex: slideIndex },
+    };
+  }
+
+  private async placeImageOnSlide(
+    image: GeneratedImageItem,
+    opts: {
+      slideIndex?: number;
+      left?: number;
+      top?: number;
+      width?: number;
+      height?: number;
+      insertAsNewSlide?: boolean;
+      title?: string;
+    } = {},
+  ): Promise<{
+    slideIndex: number;
+    left?: number;
+    top?: number;
+    width?: number;
+    height?: number;
+    insertedAsNewSlide: boolean;
+  }> {
+    const prepared = await prepareImageForPpt(image);
+    const theme = await this.resolveTheme(false);
+    const slideW = (theme?.slideWidthInches || 13.333) * 72;
+    const slideH = (theme?.slideHeightInches || 7.5) * 72;
+
+    if (opts.insertAsNewSlide) {
+      const built = await buildPptSlidesApi({
+        theme: theme || undefined,
+        slides: [
+          {
+            layout: 'image',
+            title: opts.title?.trim() || '',
+            image: {
+              dataBase64: prepared.base64,
+              mimeType: prepared.mimeType,
+            },
+          },
+        ],
+      });
+
+      const insertedSlideIndex = await PowerPoint.run(async (context) => {
+        const slides = context.presentation.slides;
+        slides.load('items/id');
+        await context.sync();
+
+        let targetSlideId: string | undefined;
+        let insertAfterIdx = slides.items.length;
+        if (
+          opts.slideIndex !== undefined &&
+          Number.isFinite(opts.slideIndex) &&
+          slides.items[opts.slideIndex - 1]
+        ) {
+          targetSlideId = slides.items[opts.slideIndex - 1]!.id;
+          insertAfterIdx = opts.slideIndex;
+        } else if (slides.items.length > 0) {
+          targetSlideId = slides.items[slides.items.length - 1]!.id;
+        }
+
+        const insertOpts: PowerPoint.InsertSlideOptions = {
+          formatting: PowerPoint.InsertSlideFormatting.keepSourceFormatting,
+        };
+        if (targetSlideId) {
+          insertOpts.targetSlideId = targetSlideId;
+        }
+        context.presentation.insertSlidesFromBase64(built.base64, insertOpts);
+        await context.sync();
+        return insertAfterIdx + 1;
+      });
+
+      return {
+        slideIndex: insertedSlideIndex,
+        insertedAsNewSlide: true,
+      };
+    }
+
+    const slideInfo = await PowerPoint.run(async (context) => {
+      const { slide, slideIndex, slideId } = await this.resolveTargetSlide(
+        context,
+        opts.slideIndex !== undefined && Number.isFinite(opts.slideIndex)
+          ? opts.slideIndex
+          : undefined,
+      );
+      const selected = supportsPptApi('1.5') ? context.presentation.getSelectedSlides() : null;
+      if (selected) selected.load('items/id');
+      const shapes = await extractShapesSummary(context, slide);
+      await context.sync();
+
+      const currentlySelectedId = selected?.items?.[0]?.id;
+      const switched = Boolean(supportsPptApi('1.5') && currentlySelectedId !== slideId);
+      if (switched) {
+        context.presentation.setSelectedSlides([slideId]);
+        await context.sync();
+      }
+
+      const textBoxes = shapes
+        .filter((s) => Boolean(s.text && s.text.trim()))
+        .map((s) => ({ left: s.left, top: s.top, width: s.width, height: s.height }));
+
+      return { slideIndex, switched, textBoxes };
+    });
+
+    if (slideInfo.switched) {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+    }
+
+    const placement = computeImagePlacement({
+      slideW,
+      slideH,
+      naturalW: prepared.naturalWidth,
+      naturalH: prepared.naturalHeight,
+      requestedLeft: opts.left,
+      requestedTop: opts.top,
+      requestedWidth: opts.width,
+      requestedHeight: opts.height,
+      textBoxes: slideInfo.textBoxes,
+    });
+
+    await setSelectedImageAsync(prepared.base64, placement);
+
+    return {
+      slideIndex: slideInfo.slideIndex,
+      ...placement,
+      insertedAsNewSlide: false,
+    };
+  }
+
+  async insertGeneratedImage(
+    image: GeneratedImageItem,
+  ): Promise<{ ok: boolean; message: string }> {
+    try {
+      const res = await this.placeImageOnSlide(image);
+      return {
+        ok: true,
+        message: `已插入到第 ${res.slideIndex} 页`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  private async execInsertImage(
+    call: ToolCallRequest,
+    execContext?: ToolExecutionContext,
+  ): Promise<ToolCallResult> {
+    const requestedImageId =
+      typeof call.args.imageId === 'string' && call.args.imageId.trim()
+        ? call.args.imageId.trim()
+        : undefined;
+    const prompt =
+      typeof call.args.prompt === 'string' && call.args.prompt.trim()
+        ? call.args.prompt.trim()
+        : undefined;
+    const aspectRatio =
+      typeof call.args.aspectRatio === 'string' && call.args.aspectRatio.trim()
+        ? call.args.aspectRatio.trim()
+        : undefined;
+    const background =
+      call.args.background === 'transparent' || call.args.background === 'opaque'
+        ? call.args.background
+        : undefined;
+
+    let image: GeneratedImageItem | undefined;
+    let generatedNow = false;
+
+    if (requestedImageId) {
+      image = execContext?.resolveImage(requestedImageId);
+      if (!image) {
+        return {
+          callId: call.id,
+          name: call.name,
+          ok: false,
+          error: `未找到 imageId「${requestedImageId}」对应的图片。`,
+        };
+      }
+    } else {
+      image = execContext?.getUninsertedTurnImage();
+      if (!image && prompt) {
+        const res = await generateImageApi({
+          prompt,
+          providerId: execContext?.providerId,
+          model: execContext?.model,
+          aspectRatio,
+          background,
+        });
+        image = res.image;
+        generatedNow = true;
+        execContext?.registerGeneratedImage(image);
+      } else if (!image) {
+        image = execContext?.resolveImage(undefined);
+      }
+    }
+
+    if (!image) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: '没有可插入的图片。请先生成/上传图片，或在调用 ppt_insert_image 时提供 prompt 参数。',
+      };
+    }
+
+    const slideIndexArg =
+      call.args.slideIndex !== undefined ? Number(call.args.slideIndex) : undefined;
+    const placed = await this.placeImageOnSlide(image, {
+      slideIndex: slideIndexArg,
+      left: typeof call.args.left === 'number' ? call.args.left : undefined,
+      top: typeof call.args.top === 'number' ? call.args.top : undefined,
+      width: typeof call.args.width === 'number' ? call.args.width : undefined,
+      height: typeof call.args.height === 'number' ? call.args.height : undefined,
+      insertAsNewSlide: Boolean(call.args.insertAsNewSlide),
+      title: typeof call.args.title === 'string' ? call.args.title : undefined,
+    });
+
+    execContext?.markImageInserted(image.id);
+
+    return {
+      callId: call.id,
+      name: call.name,
+      ok: true,
+      summary: placed.insertedAsNewSlide
+        ? `已${generatedNow ? '生成并' : ''}新建第 ${placed.slideIndex} 页并插入图片`
+        : `已${generatedNow ? '生成并' : ''}将图片插入第 ${placed.slideIndex} 页`,
+      output: {
+        imageId: image.id,
+        mimeType: image.mimeType,
+        generatedNow,
+        ...placed,
+      },
     };
   }
 }

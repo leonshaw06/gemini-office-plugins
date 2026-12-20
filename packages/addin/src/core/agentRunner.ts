@@ -1,5 +1,6 @@
 import {
   getCitationInstructionForHost,
+  type GeneratedImageItem,
   type GroundingSource,
   type PendingQuoteItem,
   type PermissionMode,
@@ -15,7 +16,7 @@ import {
 } from '@gemini-office/shared';
 import { streamChatTurn } from './api';
 import { executeCommonTool, getCommonTools, isCommonTool } from './commonTools';
-import type { HostAdapter } from './hostAdapter';
+import type { HostAdapter, ToolExecutionContext } from './hostAdapter';
 
 export type { ToolStatus, UIMessage, UIMessageToolRecord };
 
@@ -244,9 +245,19 @@ function buildInitialWireMessages(history: UIMessage[]): WireMessage[] {
         attachments: msg.attachments,
       });
     } else if (msg.role === 'assistant') {
-      // Keep prior conversation text concise for token efficiency
+      // Keep prior conversation text concise for token efficiency; expose image IDs without base64 blobs
+      const parts: string[] = [];
       if (msg.text.trim()) {
-        wire.push({ role: 'assistant', text: msg.text });
+        parts.push(msg.text);
+      }
+      if (msg.generatedImages && msg.generatedImages.length > 0) {
+        const refs = msg.generatedImages
+          .map((img) => `id=${img.id} (${img.mimeType})`)
+          .join(', ');
+        parts.push(`[本轮已生成图片: ${refs}，如需插入到幻灯片可调用 ppt_insert_image]`);
+      }
+      if (parts.length > 0) {
+        wire.push({ role: 'assistant', text: parts.join('\n') });
       }
     }
   }
@@ -276,12 +287,42 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
   const wireMessages = buildInitialWireMessages(opts.history);
   let approveAllRemaining = opts.permissionMode === 'auto';
 
+  // Track generated and attached images across the conversation without re-sending base64 blobs
+  const imageRegistry = new Map<string, GeneratedImageItem>();
+  const orderedImageIds: string[] = [];
+  const insertedImageIds = new Set<string>();
+  const registerImage = (img: GeneratedImageItem) => {
+    if (!imageRegistry.has(img.id)) {
+      orderedImageIds.push(img.id);
+    }
+    imageRegistry.set(img.id, img);
+  };
+  for (const msg of opts.history) {
+    if (msg.role === 'assistant' && msg.generatedImages) {
+      for (const img of msg.generatedImages) {
+        registerImage(img);
+      }
+    } else if (msg.role === 'user' && msg.attachments) {
+      for (const att of msg.attachments) {
+        if (att.mimeType.startsWith('image/')) {
+          registerImage({
+            id: att.id,
+            mimeType: att.mimeType,
+            dataBase64: att.dataBase64,
+            sizeBytes: att.sizeBytes,
+          });
+        }
+      }
+    }
+  }
+
   for (let turn = 0; turn < MAX_AGENT_TURNS; turn++) {
     if (opts.signal.aborted) return;
 
     let turnText = '';
     let turnThinking = '';
     const turnToolCalls: ToolCallRequest[] = [];
+    const turnImageIds: string[] = [];
     let streamError: string | null = null;
 
     await streamChatTurn(
@@ -307,6 +348,13 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
           opts.onAssistantUpdate((prev) => ({
             ...prev,
             text: prev.text + ev.text,
+          }));
+        } else if (ev.type === 'image') {
+          registerImage(ev.image);
+          turnImageIds.push(ev.image.id);
+          opts.onAssistantUpdate((prev) => ({
+            ...prev,
+            generatedImages: [...(prev.generatedImages || []), ev.image],
           }));
         } else if (ev.type === 'tool_call') {
           turnToolCalls.push(ev.call);
@@ -354,6 +402,36 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
     if (turnText && !turnText.endsWith('\n')) {
       opts.onAssistantUpdate((prev) => ({ ...prev, text: `${prev.text}\n\n` }));
     }
+
+    const execContext: ToolExecutionContext = {
+      providerId: opts.providerId,
+      model: opts.model,
+      resolveImage: (imageId?: string) => {
+        if (imageId) return imageRegistry.get(imageId);
+        const latestId = orderedImageIds[orderedImageIds.length - 1];
+        return latestId ? imageRegistry.get(latestId) : undefined;
+      },
+      getUninsertedTurnImage: () => {
+        for (let i = turnImageIds.length - 1; i >= 0; i--) {
+          const id = turnImageIds[i]!;
+          if (!insertedImageIds.has(id)) {
+            return imageRegistry.get(id);
+          }
+        }
+        return undefined;
+      },
+      markImageInserted: (imageId: string) => {
+        insertedImageIds.add(imageId);
+      },
+      registerGeneratedImage: (image: GeneratedImageItem) => {
+        registerImage(image);
+        turnImageIds.push(image.id);
+        opts.onAssistantUpdate((prev) => ({
+          ...prev,
+          generatedImages: [...(prev.generatedImages || []), image],
+        }));
+      },
+    };
 
     const toolResults: ToolCallResult[] = [];
 
@@ -419,7 +497,7 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
           opts.onWorkspaceChanged,
         );
       } else {
-        result = await opts.adapter.executeTool(call);
+        result = await opts.adapter.executeTool(call, execContext);
         if (result.ok && category === 'write') {
           opts.onMutationApplied?.();
         }

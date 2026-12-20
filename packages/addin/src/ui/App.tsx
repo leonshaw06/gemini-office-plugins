@@ -3,9 +3,11 @@ import {
   Check,
   ChevronDown,
   Copy,
+  Download,
   Globe,
   HelpCircle,
   History,
+  ImagePlus,
   Layers,
   Loader2,
   Lock,
@@ -29,6 +31,7 @@ import {
   type AttachmentItem,
   type CitationTarget,
   type ConversationSummary,
+  type GeneratedImageItem,
   type PendingCommentItem,
   type PendingQuoteItem,
   type PermissionMode,
@@ -38,6 +41,7 @@ import {
 } from '@gemini-office/shared';
 import {
   deleteConversation,
+  deleteConversations,
   fetchConfig,
   getConversation,
   listConversations,
@@ -180,6 +184,10 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   const [showSkillsMenu, setShowSkillsMenu] = useState(false);
   const [showPermissionMenu, setShowPermissionMenu] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [insertingImageId, setInsertingImageId] = useState<string | null>(null);
+  const [imageInsertStatus, setImageInsertStatus] = useState<
+    Record<string, { ok: boolean; message: string }>
+  >({});
   const [undoVersion, setUndoVersion] = useState(0);
   const [composerHighlight, setComposerHighlight] = useState(false);
   const [chatSelectionBubble, setChatSelectionBubble] = useState<{
@@ -1056,6 +1064,31 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     window.setTimeout(() => setCopiedId((prev) => (prev === msg.id ? null : prev)), 1500);
   };
 
+  const handleInsertGeneratedImage = async (img: GeneratedImageItem) => {
+    if (!adapter.insertGeneratedImage || insertingImageId) return;
+    setInsertingImageId(img.id);
+    setImageInsertStatus((prev) => {
+      const next = { ...prev };
+      delete next[img.id];
+      return next;
+    });
+    try {
+      const res = await adapter.insertGeneratedImage(img);
+      setImageInsertStatus((prev) => ({ ...prev, [img.id]: res }));
+      if (res.ok) {
+        setUndoVersion((v) => v + 1);
+        void refreshContext();
+      }
+    } catch (err) {
+      setImageInsertStatus((prev) => ({
+        ...prev,
+        [img.id]: { ok: false, message: err instanceof Error ? err.message : String(err) },
+      }));
+    } finally {
+      setInsertingImageId(null);
+    }
+  };
+
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     void handleFilesSelected(e.dataTransfer.files);
@@ -1290,9 +1323,83 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                   thinking={msg.thinking}
                   toolCalls={msg.toolCalls}
                   isStreaming={isLastAssistant}
-                  hasFinalAnswerText={Boolean(msg.text.trim())}
+                  hasFinalAnswerText={Boolean(msg.text.trim() || msg.generatedImages?.length)}
                   onDecide={handleDecision}
                 />
+
+                {/* Model-generated images (e.g. Nano Banana 3 inlineData outputs) */}
+                {msg.generatedImages && msg.generatedImages.length > 0 && (
+                  <div className="space-y-2">
+                    {msg.generatedImages.map((img) => {
+                      const dataUrl = `data:${img.mimeType};base64,${img.dataBase64}`;
+                      const ext = img.mimeType.includes('jpeg')
+                        ? 'jpg'
+                        : img.mimeType.includes('webp')
+                          ? 'webp'
+                          : 'png';
+                      const status = imageInsertStatus[img.id];
+                      const isInserting = insertingImageId === img.id;
+                      return (
+                        <div
+                          key={img.id}
+                          className="rounded-lg border border-slate-200 overflow-hidden bg-white"
+                        >
+                          <div
+                            className="flex items-center justify-center p-2"
+                            style={{
+                              backgroundImage:
+                                'linear-gradient(45deg, #f1f5f9 25%, transparent 25%), linear-gradient(-45deg, #f1f5f9 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #f1f5f9 75%), linear-gradient(-45deg, transparent 75%, #f1f5f9 75%)',
+                              backgroundSize: '14px 14px',
+                              backgroundPosition: '0 0, 0 7px, 7px -7px, -7px 0px',
+                            }}
+                          >
+                            <img
+                              src={dataUrl}
+                              alt={img.prompt || 'AI 生成图片'}
+                              className="max-w-full max-h-72 object-contain rounded"
+                            />
+                          </div>
+                          <div className="px-2.5 py-1.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                            <div className="flex items-center gap-1.5">
+                              {adapter.insertGeneratedImage && (
+                                <button
+                                  type="button"
+                                  disabled={isInserting}
+                                  onClick={() => void handleInsertGeneratedImage(img)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-medium cursor-pointer"
+                                >
+                                  {isInserting ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <ImagePlus className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>{isInserting ? '插入中...' : '插入到当前页'}</span>
+                                </button>
+                              )}
+                              <a
+                                href={dataUrl}
+                                download={`${img.id}.${ext}`}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white border border-slate-300 hover:bg-slate-100 text-black font-medium"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                <span>下载</span>
+                              </a>
+                            </div>
+                            {status && (
+                              <span
+                                className={`text-[11.5px] ${
+                                  status.ok ? 'text-emerald-700' : 'text-rose-700'
+                                }`}
+                              >
+                                {status.message}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
 
                 {/* Streaming / Final Markdown */}
                 {msg.text ? (
@@ -1300,7 +1407,11 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                     text={msg.text}
                     onCitationClick={(t) => void handleCitationClick(t)}
                   />
-                ) : !msg.error && isLastAssistant && !msg.thinking && !(msg.toolCalls?.length) ? (
+                ) : !msg.error &&
+                  isLastAssistant &&
+                  !msg.thinking &&
+                  !(msg.toolCalls?.length) &&
+                  !(msg.generatedImages?.length) ? (
                   <div className="flex items-center gap-2 text-[13.5px] text-black py-1">
                     <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
                     <span>正在分析文档并规划操作...</span>
@@ -1331,30 +1442,32 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                   </div>
                 )}
 
-                {msg.text && (
+                {(msg.text || msg.generatedImages?.length) && (
                   <div className="flex items-center justify-between pt-1 text-[12.5px] text-black">
                     <span>
                       {msg.usage?.outputTokens
                         ? `Tokens: ${msg.usage.inputTokens ?? '-'} in / ${msg.usage.outputTokens} out`
                         : ''}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => void handleCopy(msg)}
-                      className="inline-flex items-center gap-1 hover:underline cursor-pointer text-black"
-                    >
-                      {copiedId === msg.id ? (
-                        <>
-                          <Check className="w-3.5 h-3.5 text-emerald-600" />
-                          <span>已复制</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3.5 h-3.5" />
-                          <span>复制</span>
-                        </>
-                      )}
-                    </button>
+                    {msg.text && (
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy(msg)}
+                        className="inline-flex items-center gap-1 hover:underline cursor-pointer text-black"
+                      >
+                        {copiedId === msg.id ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-600" />
+                            <span>已复制</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>复制</span>
+                          </>
+                        )}
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -1649,7 +1762,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
               <div className="flex items-center gap-1.5 font-bold text-[15.5px] text-black">
                 <Sparkles className="w-4 h-4 text-blue-600" />
-                <span>Gemini {adapter.displayName} 智能代理</span>
+                <span>Gemini Office 智能代理</span>
               </div>
               <button
                 type="button"
@@ -1723,6 +1836,28 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                 setMessages([]);
               }
               await refreshHistory();
+            } catch (err) {
+              setHistoryError(err instanceof Error ? err.message : String(err));
+            }
+          }}
+          onDeleteMany={async (ids) => {
+            if (ids.length === 0) return;
+            try {
+              const result = await deleteConversations(ids);
+              if (
+                activeConversationIdRef.current &&
+                result.deletedIds.includes(activeConversationIdRef.current)
+              ) {
+                activeConversationIdRef.current = null;
+                setActiveConversationId(null);
+                setMessages([]);
+              }
+              await refreshHistory();
+              if (result.failedIds.length > 0) {
+                setHistoryError(`部分对话删除失败（${result.failedIds.length} 条），请重试`);
+              } else if (result.invalidIds.length > 0) {
+                setHistoryError(`有 ${result.invalidIds.length} 条记录 ID 无效，未能删除`);
+              }
             } catch (err) {
               setHistoryError(err instanceof Error ? err.message : String(err));
             }

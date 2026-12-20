@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Check,
   FileText,
   FolderOpen,
   History,
   Loader2,
+  Minus,
   Presentation,
   RefreshCw,
   Search,
@@ -23,6 +25,7 @@ interface HistoryDrawerProps {
   onRefresh: () => Promise<void>;
   onSelect: (id: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
+  onDeleteMany: (ids: string[]) => Promise<void>;
   onOpenSettings: () => void;
   onClose: () => void;
 }
@@ -90,23 +93,19 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
   onRefresh,
   onSelect,
   onDelete,
+  onDeleteMany,
   onOpenSettings,
   onClose,
 }) => {
-  const [scope, setScope] = useState<'all' | 'host'>('host');
+  const [scope, setScope] = useState<'all' | 'host'>(() =>
+    host === 'browser' ? 'all' : 'host',
+  );
   const [query, setQuery] = useState('');
   const [openingId, setOpeningId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onClose();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [confirmingBatchDelete, setConfirmingBatchDelete] = useState(false);
+  const [batchDeleting, setBatchDeleting] = useState(false);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -123,7 +122,89 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
     });
   }, [items, scope, host, query]);
 
+  const selectedVisibleIds = useMemo(
+    () => filtered.filter((item) => selectedIds.has(item.id)).map((item) => item.id),
+    [filtered, selectedIds],
+  );
+  const hasVisibleSelection = selectedVisibleIds.length > 0;
+  const allVisibleSelected =
+    filtered.length > 0 && selectedVisibleIds.length === filtered.length;
+  const someVisibleSelected =
+    selectedVisibleIds.length > 0 && selectedVisibleIds.length < filtered.length;
+
+  useEffect(() => {
+    const validIds = new Set(items.map((item) => item.id));
+    setSelectedIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [items]);
+
+  useEffect(() => {
+    if (!batchDeleting) {
+      setConfirmingBatchDelete(false);
+    }
+  }, [scope, query, selectedVisibleIds.length, batchDeleting]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (batchDeleting) return;
+        if (confirmingBatchDelete) {
+          setConfirmingBatchDelete(false);
+        } else if (hasVisibleSelection) {
+          setSelectedIds(new Set());
+        } else {
+          onClose();
+        }
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [batchDeleting, confirmingBatchDelete, hasVisibleSelection, onClose]);
+
+  const toggleSelect = (id: string) => {
+    if (batchDeleting) return;
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const handleToggleSelectAll = () => {
+    if (batchDeleting || filtered.length === 0) return;
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        for (const item of filtered) next.delete(item.id);
+      } else {
+        for (const item of filtered) next.add(item.id);
+      }
+      return next;
+    });
+  };
+
+  const handleClearSelection = () => {
+    if (batchDeleting) return;
+    setSelectedIds(new Set());
+    setConfirmingBatchDelete(false);
+  };
+
   const handleOpen = async (id: string) => {
+    if (batchDeleting) return;
     setOpeningId(id);
     try {
       await onSelect(id);
@@ -134,6 +215,7 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
 
   const handleDelete = async (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
+    if (batchDeleting) return;
     setDeletingId(id);
     try {
       await onDelete(id);
@@ -142,11 +224,22 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
     }
   };
 
+  const handleBatchDelete = async () => {
+    if (selectedVisibleIds.length === 0 || batchDeleting) return;
+    setBatchDeleting(true);
+    try {
+      await onDeleteMany(selectedVisibleIds);
+    } finally {
+      setBatchDeleting(false);
+      setConfirmingBatchDelete(false);
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-40 bg-slate-900/35 flex justify-end text-black"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget && !batchDeleting) onClose();
       }}
     >
       <div className="w-full max-w-[360px] h-full bg-white shadow-xl border-l border-slate-300 flex flex-col">
@@ -160,7 +253,7 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
             <button
               type="button"
               onClick={() => void onRefresh()}
-              disabled={loading}
+              disabled={loading || batchDeleting}
               title="刷新历史对话"
               className="p-1 rounded-md hover:bg-slate-200 text-black cursor-pointer disabled:opacity-50"
             >
@@ -173,8 +266,9 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
             <button
               type="button"
               onClick={onClose}
+              disabled={batchDeleting}
               title="关闭"
-              className="p-1 rounded-md hover:bg-slate-200 text-black cursor-pointer"
+              className="p-1 rounded-md hover:bg-slate-200 text-black cursor-pointer disabled:opacity-50"
             >
               <X className="w-4 h-4" />
             </button>
@@ -205,7 +299,7 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
           </div>
 
           <div className="flex items-center justify-between gap-2">
-            <div className="inline-flex rounded-md bg-slate-100 p-0.5 border border-slate-200 text-[11.5px]">
+            <div className="inline-flex rounded-md bg-slate-100 p-0.5 border border-slate-200 text-[11.5px] shrink-0">
               <button
                 type="button"
                 onClick={() => setScope('host')}
@@ -229,7 +323,36 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                 全部
               </button>
             </div>
-            <span className="text-[11.5px] text-slate-500">{filtered.length} 条记录</span>
+            <div className="flex items-center gap-2 text-[11.5px] text-slate-500 shrink-0">
+              {filtered.length > 0 && (
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-checked={
+                    allVisibleSelected ? 'true' : someVisibleSelected ? 'mixed' : 'false'
+                  }
+                  onClick={handleToggleSelectAll}
+                  disabled={batchDeleting}
+                  className="inline-flex items-center gap-1 text-slate-700 hover:text-blue-700 cursor-pointer disabled:opacity-50"
+                >
+                  <span
+                    className={`w-3.5 h-3.5 rounded-[4px] border flex items-center justify-center transition-colors ${
+                      allVisibleSelected || someVisibleSelected
+                        ? 'bg-blue-600 border-blue-600 text-white'
+                        : 'bg-white border-slate-300'
+                    }`}
+                  >
+                    {allVisibleSelected ? (
+                      <Check className="w-2.5 h-2.5 stroke-[3]" />
+                    ) : someVisibleSelected ? (
+                      <Minus className="w-2.5 h-2.5 stroke-[3]" />
+                    ) : null}
+                  </span>
+                  <span>全选</span>
+                </button>
+              )}
+              <span>{filtered.length > 0 ? `${filtered.length} 条` : '0 条记录'}</span>
+            </div>
           </div>
         </div>
 
@@ -255,6 +378,7 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
           ) : (
             filtered.map((item) => {
               const isActive = item.id === activeConversationId;
+              const isSelected = selectedIds.has(item.id);
               const isOpening = openingId === item.id;
               const isDeleting = deletingId === item.id;
               return (
@@ -262,28 +386,67 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                   key={item.id}
                   role="button"
                   tabIndex={0}
-                  onClick={() => void handleOpen(item.id)}
+                  onClick={() => {
+                    if (batchDeleting) return;
+                    if (hasVisibleSelection) {
+                      toggleSelect(item.id);
+                    } else {
+                      void handleOpen(item.id);
+                    }
+                  }}
                   onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
-                      void handleOpen(item.id);
+                      if (batchDeleting) return;
+                      if (hasVisibleSelection) {
+                        toggleSelect(item.id);
+                      } else {
+                        void handleOpen(item.id);
+                      }
                     }
                   }}
                   title={item.title}
                   className={`p-2.5 rounded-lg border transition-colors cursor-pointer space-y-1.5 ${
-                    isActive
-                      ? 'border-blue-400 bg-blue-50/60'
-                      : 'border-slate-200 bg-slate-50/50 hover:border-blue-300 hover:bg-white'
+                    isSelected
+                      ? 'border-blue-500 bg-blue-50/80 ring-1 ring-blue-500/20'
+                      : isActive
+                        ? 'border-blue-400 bg-blue-50/45'
+                        : 'border-slate-200 bg-slate-50/50 hover:border-blue-300 hover:bg-white'
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div className="text-[12.5px] font-medium text-black leading-snug line-clamp-2 min-w-0 flex-1">
-                      {item.title}
+                    <div className="flex items-start gap-2 min-w-0 flex-1">
+                      <button
+                        type="button"
+                        role="checkbox"
+                        aria-checked={isSelected}
+                        aria-label={`选择对话：${item.title}`}
+                        disabled={batchDeleting || isDeleting || isOpening}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleSelect(item.id);
+                        }}
+                        className="p-1 -m-1 mt-[-2px] shrink-0 cursor-pointer disabled:opacity-40"
+                      >
+                        <span
+                          className={`w-4 h-4 rounded-[4px] border flex items-center justify-center transition-colors ${
+                            isSelected
+                              ? 'bg-blue-600 border-blue-600 text-white'
+                              : 'bg-white border-slate-300 hover:border-blue-400'
+                          }`}
+                        >
+                          {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
+                        </span>
+                      </button>
+                      <div className="text-[12.5px] font-medium text-black leading-snug line-clamp-2 min-w-0 flex-1">
+                        {item.title}
+                      </div>
                     </div>
                     <button
                       type="button"
                       onClick={(e) => void handleDelete(e, item.id)}
-                      disabled={isDeleting || isOpening}
+                      disabled={isDeleting || isOpening || batchDeleting}
                       title="删除这条对话"
                       className="p-1 rounded text-slate-400 hover:text-rose-700 hover:bg-rose-50 cursor-pointer shrink-0 disabled:opacity-40"
                     >
@@ -295,12 +458,12 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                     </button>
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                  <div className="flex items-center justify-between gap-2 pl-6 text-[11px] text-slate-500">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <HostBadge host={item.host} />
                       <span>{item.messageCount} 条</span>
                       {item.model && (
-                        <span className="truncate max-w-[115px]" title={item.model}>
+                        <span className="truncate max-w-[100px]" title={item.model}>
                           {item.model}
                         </span>
                       )}
@@ -315,6 +478,69 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
           )}
         </div>
 
+        {/* Batch Delete Bar */}
+        {hasVisibleSelection && (
+          <div
+            className={`px-3 py-2 border-t flex items-center justify-between gap-2 text-[12px] ${
+              confirmingBatchDelete
+                ? 'bg-rose-50 border-rose-200'
+                : 'bg-blue-50 border-blue-200'
+            }`}
+          >
+            <span
+              className={`min-w-0 truncate ${
+                confirmingBatchDelete ? 'text-rose-800 font-medium' : 'text-slate-700'
+              }`}
+            >
+              {confirmingBatchDelete
+                ? `确认删除 ${selectedVisibleIds.length} 条对话？`
+                : `已选 ${selectedVisibleIds.length}${
+                    selectedVisibleIds.length < filtered.length ? ` / ${filtered.length}` : ''
+                  } 条`}
+            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={batchDeleting}
+                onClick={() => {
+                  if (confirmingBatchDelete) {
+                    setConfirmingBatchDelete(false);
+                  } else {
+                    handleClearSelection();
+                  }
+                }}
+                className="px-2 py-1 rounded text-slate-600 hover:text-black hover:bg-white/70 cursor-pointer disabled:opacity-50"
+              >
+                取消
+              </button>
+              {confirmingBatchDelete ? (
+                <button
+                  type="button"
+                  disabled={batchDeleting}
+                  onClick={() => void handleBatchDelete()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-rose-600 hover:bg-rose-700 text-white font-medium cursor-pointer disabled:opacity-60"
+                >
+                  {batchDeleting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Trash2 className="w-3.5 h-3.5" />
+                  )}
+                  <span>{batchDeleting ? '删除中…' : '确认删除'}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmingBatchDelete(true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-rose-600 hover:bg-rose-700 text-white font-medium cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>删除</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Footer showing active local storage path */}
         <div className="px-3 py-2 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-2 text-[11.5px]">
           <div
@@ -326,11 +552,12 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
           </div>
           <button
             type="button"
+            disabled={batchDeleting}
             onClick={() => {
               onClose();
               onOpenSettings();
             }}
-            className="shrink-0 text-blue-700 hover:underline font-medium cursor-pointer"
+            className="shrink-0 text-blue-700 hover:underline font-medium cursor-pointer disabled:opacity-50"
           >
             更改
           </button>

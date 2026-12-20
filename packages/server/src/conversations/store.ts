@@ -196,3 +196,36 @@ export function deleteConversation(id: string): boolean {
   }
   return removed;
 }
+
+export interface BatchDeleteResult {
+  deletedIds: string[];
+  missingIds: string[];
+  invalidIds: string[];
+  failedIds: string[];
+}
+
+export function deleteConversations(ids: string[]): BatchDeleteResult {
+  const uniqueIds = Array.from(new Set(ids));
+  const deletedIds: string[] = [];
+  const missingIds: string[] = [];
+  const invalidIds: string[] = [];
+  const failedIds: string[] = [];
+
+  for (const id of uniqueIds) {
+    if (!isValidConversationId(id)) {
+      invalidIds.push(id);
+      continue;
+    }
+    try {
+      if (deleteConversation(id)) {
+        deletedIds.push(id);
+      } else {
+        missingIds.push(id);
+      }
+    } catch {
+      failedIds.push(id);
+    }
+  }
+
+  return { deletedIds, missingIds, invalidIds, failedIds };
+}

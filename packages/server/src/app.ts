@@ -22,7 +22,7 @@ import {
   toPublicConfig,
   type SaveConfigPatch,
 } from './config/store.js';
-import { getProviderAdapter, runGeminiWebSearch } from './providers/index.js';
+import { generateGeminiImage, getProviderAdapter, runGeminiWebSearch } from './providers/index.js';
 import {
   clearArtifacts,
   deleteArtifact,
@@ -33,6 +33,7 @@ import {
 } from './workspace/store.js';
 import {
   deleteConversation,
+  deleteConversations,
   getConversation,
   isValidConversationId,
   listConversations,
@@ -289,6 +290,24 @@ export function createApp(): Hono {
     }
   });
 
+  app.post('/api/conversations/batch-delete', async (c) => {
+    let body: { ids?: unknown };
+    try {
+      body = (await c.req.json()) as { ids?: unknown };
+    } catch {
+      return c.json({ ok: false, error: '请求体必须是有效的 JSON' }, 400);
+    }
+    if (
+      !Array.isArray(body?.ids) ||
+      body.ids.length === 0 ||
+      body.ids.some((item) => typeof item !== 'string' || !item.trim())
+    ) {
+      return c.json({ ok: false, error: 'ids 必须是非空字符串数组' }, 400);
+    }
+    const result = deleteConversations(body.ids as string[]);
+    return c.json({ ok: true, ...result });
+  });
+
   app.delete('/api/conversations/:id', (c) => {
     const id = c.req.param('id');
     if (!isValidConversationId(id)) {
@@ -362,6 +381,53 @@ export function createApp(): Hono {
         }
       }
     });
+  });
+
+  // Dedicated image generation endpoint powered by Gemini Nano Banana / image models
+  app.post('/api/images/generate', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      prompt?: string;
+      providerId?: string;
+      model?: string;
+      aspectRatio?: string;
+      background?: 'transparent' | 'opaque';
+    };
+    const prompt = body.prompt?.trim();
+    if (!prompt) {
+      return c.json({ ok: false, error: 'prompt 不能为空' }, 400);
+    }
+    try {
+      const config = loadConfig();
+      const requested = body.providerId ? resolveProvider(body.providerId) : undefined;
+      const geminiProfile =
+        (requested?.kind === 'gemini' && requested.apiKey ? requested : undefined) ||
+        config.providers.find((p) => p.kind === 'gemini' && p.apiKey);
+
+      if (!geminiProfile) {
+        return c.json(
+          {
+            ok: false,
+            error: 'AI 绘图需要配置至少一个有效的 Google Gemini API Key。',
+          },
+          400,
+        );
+      }
+
+      const background =
+        body.background === 'transparent' || body.background === 'opaque'
+          ? body.background
+          : undefined;
+      const result = await generateGeminiImage(geminiProfile, {
+        prompt,
+        model: body.model,
+        aspectRatio: body.aspectRatio,
+        background,
+      });
+      return c.json({ ok: true, ...result });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ ok: false, error: message }, 500);
+    }
   });
 
   // Dedicated web search tool powered by Gemini Google Search Grounding

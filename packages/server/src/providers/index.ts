@@ -1,6 +1,6 @@
 import type { ProviderKind } from '@gemini-office/shared';
 import type { LLMProviderAdapter } from './types.js';
-import { geminiProvider, runGeminiWebSearch } from './gemini.js';
+import { generateGeminiImage, geminiProvider, runGeminiWebSearch } from './gemini.js';
 import { openaiCompatibleProvider } from './openai.js';
 import { anthropicCompatibleProvider } from './anthropic.js';
 
@@ -17,4 +17,4 @@ export function getProviderAdapter(kind: ProviderKind): LLMProviderAdapter {
   }
 }
 
-export { runGeminiWebSearch };
+export { generateGeminiImage, runGeminiWebSearch };

@@ -5,13 +5,21 @@ import { createHostAdapter, resolveHostType } from './hosts/registry';
 import { App } from './ui/App';
 import './ui/index.css';
 
+let root: ReactDOM.Root | null = null;
+let mountedHost: OfficeHostType | null = null;
+
 function mountApp(host: OfficeHostType) {
   const rootEl = document.getElementById('root');
   if (!rootEl) return;
+  if (mountedHost === host) return;
+  mountedHost = host;
+  if (!root) {
+    root = ReactDOM.createRoot(rootEl);
+  }
   const adapter = createHostAdapter(host);
-  ReactDOM.createRoot(rootEl).render(
+  root.render(
     <React.StrictMode>
-      <App adapter={adapter} />
+      <App key={host} adapter={adapter} />
     </React.StrictMode>,
   );
 }
@@ -19,19 +27,22 @@ function mountApp(host: OfficeHostType) {
 // Wait for Office.onReady when running inside Word / Excel / PowerPoint,
 // with a clean fallback so standalone browser preview also renders immediately.
 if (typeof Office !== 'undefined' && typeof Office.onReady === 'function') {
-  let mounted = false;
+  const isOfficeTaskpane = /(?:[?&])_host_Info=/i.test(window.location.search);
+  const fallbackDelayMs = isOfficeTaskpane ? 6000 : 2500;
   const fallbackTimer = window.setTimeout(() => {
-    if (!mounted) {
-      mounted = true;
+    if (!mountedHost) {
       mountApp('browser');
     }
-  }, 2500);
+  }, fallbackDelayMs);
 
   Office.onReady((info) => {
-    if (mounted) return;
-    mounted = true;
     window.clearTimeout(fallbackTimer);
-    mountApp(resolveHostType(info?.host));
+    const resolvedHost = resolveHostType(info?.host);
+    // Even if the fallback temporarily mounted 'browser', upgrade to the real Office host
+    // once Office.onReady resolves so host-specific tools and history filtering stay accurate.
+    if (!mountedHost || (mountedHost === 'browser' && resolvedHost !== 'browser')) {
+      mountApp(resolvedHost);
+    }
   });
 } else {
   mountApp('browser');

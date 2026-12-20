@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -6,9 +6,12 @@ import {
   Cpu,
   Loader2,
   RefreshCw,
+  Search,
   Settings,
+  X,
 } from 'lucide-react';
 import {
+  filterModelsByQuery,
   getModelThinkingCapability,
   normalizeThinkingLevelForModel,
   type AppConfigPublic,
@@ -120,9 +123,13 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   );
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
   const containerRef = useRef<HTMLDivElement | null>(null);
   const popoverWrapperRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const searchQueryRef = useRef('');
   const hideSubmenuTimerRef = useRef<number | null>(null);
+  searchQueryRef.current = searchQuery;
 
   const activeProvider = useMemo(
     () =>
@@ -148,12 +155,19 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
     config.thinkingLevel,
   );
 
-  const cancelHideSubmenu = () => {
+  const cancelHideSubmenu = useCallback(() => {
     if (hideSubmenuTimerRef.current !== null) {
       window.clearTimeout(hideSubmenuTimerRef.current);
       hideSubmenuTimerRef.current = null;
     }
-  };
+  }, []);
+
+  const closePopover = useCallback(() => {
+    cancelHideSubmenu();
+    setHoveredModelId(null);
+    setSearchQuery('');
+    setOpen(false);
+  }, [cancelHideSubmenu]);
 
   const scheduleHideSubmenu = () => {
     cancelHideSubmenu();
@@ -163,23 +177,35 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
     }, 120);
   };
 
-  useEffect(() => () => cancelHideSubmenu(), []);
+  useEffect(() => () => cancelHideSubmenu(), [cancelHideSubmenu]);
 
-  // Close on click outside or Escape, and adapt layout on resize
+  // Focus search box when opening the popover without scrolling the task pane
+  useEffect(() => {
+    if (!open) return;
+    const id = window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [open]);
+
+  // Close on click outside or Escape (clearing non-empty search first), and adapt layout on resize
   useEffect(() => {
     if (!open) return;
     const onDocMouseDown = (e: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        cancelHideSubmenu();
-        setHoveredModelId(null);
-        setOpen(false);
+        closePopover();
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        cancelHideSubmenu();
-        setHoveredModelId(null);
-        setOpen(false);
+      if (e.key === 'Escape' && !e.isComposing) {
+        if (searchQueryRef.current) {
+          setSearchQuery('');
+          cancelHideSubmenu();
+          setHoveredModelId(null);
+          searchInputRef.current?.focus({ preventScroll: true });
+        } else {
+          closePopover();
+        }
       }
     };
     const onResize = () => {
@@ -194,13 +220,14 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
       document.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('resize', onResize);
     };
-  }, [open]);
+  }, [open, cancelHideSubmenu, closePopover]);
 
   // Sync browsing provider when opening & auto-fetch once if cache is empty
   const handleToggleOpen = () => {
     if (!open) {
       setLayout(computePopoverLayout(containerRef.current));
       setBrowsingProviderId(config.activeProviderId);
+      setSearchQuery('');
       cancelHideSubmenu();
       setHoveredModelId(null);
       setErrorMsg(null);
@@ -210,9 +237,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
         void handleRefreshModels(config.activeProviderId);
       }
     } else {
-      cancelHideSubmenu();
-      setHoveredModelId(null);
-      setOpen(false);
+      closePopover();
     }
   };
 
@@ -286,6 +311,11 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
     return items;
   }, [browsingProvider, modelsByProvider, config.activeProviderId, activeModelId]);
 
+  const filteredModels = useMemo(
+    () => filterModelsByQuery(displayedModels, searchQuery),
+    [displayedModels, searchQuery],
+  );
+
   const applySelection = async (
     providerId: string,
     providerKind: ProviderKind,
@@ -293,9 +323,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
     level: ThinkingLevel,
   ) => {
     const normalized = normalizeThinkingLevelForModel(providerKind, modelId, level);
-    cancelHideSubmenu();
-    setHoveredModelId(null);
-    setOpen(false);
+    closePopover();
     try {
       const saved = await saveConfig({
         activeProviderId: providerId,
@@ -310,14 +338,14 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
 
   const hoveredEntry = useMemo(() => {
     if (!browsingProvider || !hoveredModelId) return null;
-    const model = displayedModels.find((m) => m.id === hoveredModelId);
+    const model = filteredModels.find((m) => m.id === hoveredModelId);
     if (!model) return null;
     const cap = getModelThinkingCapability(browsingProvider.kind, model.id);
     if (!cap.supported) return null;
     const isSelectedModel =
       browsingProvider.id === config.activeProviderId && model.id === activeModelId;
     return { model, cap, isSelectedModel };
-  }, [browsingProvider, hoveredModelId, displayedModels, config.activeProviderId, activeModelId]);
+  }, [browsingProvider, hoveredModelId, filteredModels, config.activeProviderId, activeModelId]);
 
   return (
     <div ref={containerRef} className="relative min-w-0 max-w-full flex justify-end">
@@ -364,7 +392,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
         >
           <div className="bg-white rounded-xl border border-slate-300 shadow-2xl flex flex-col overflow-hidden max-h-[calc(100vh-64px)]">
             {/* Header */}
-            <div className="px-2.5 py-1.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2">
+            <div className="px-2.5 py-1.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2 shrink-0">
               <span className="text-[12.5px] font-semibold text-black">模型</span>
               <div className="flex items-center gap-0.5">
                 <button
@@ -383,9 +411,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    cancelHideSubmenu();
-                    setHoveredModelId(null);
-                    setOpen(false);
+                    closePopover();
                     onOpenSettings();
                   }}
                   title="管理 API Key 与接口"
@@ -398,7 +424,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
 
             {/* Provider tabs when user has multiple providers configured */}
             {config.providers.length > 1 && (
-              <div className="px-2 py-1.5 border-b border-slate-200 flex gap-1 overflow-x-auto bg-white">
+              <div className="px-2 py-1.5 border-b border-slate-200 flex gap-1 overflow-x-auto bg-white shrink-0">
                 {config.providers.map((p) => {
                   const selected = p.id === browsingProvider.id;
                   const shortName =
@@ -417,6 +443,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                       title={p.name}
                       onClick={() => {
                         setBrowsingProviderId(p.id);
+                        setSearchQuery('');
                         cancelHideSubmenu();
                         setHoveredModelId(null);
                         setErrorMsg(null);
@@ -437,8 +464,65 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
               </div>
             )}
 
+            {/* Fuzzy model search */}
+            {displayedModels.length > 1 && (
+              <div className="px-2 py-1.5 border-b border-slate-200 flex items-center gap-1.5 bg-slate-50/70 shrink-0">
+                <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    cancelHideSubmenu();
+                    setHoveredModelId(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (
+                      e.key === 'Enter' &&
+                      !e.nativeEvent.isComposing &&
+                      filteredModels.length > 0
+                    ) {
+                      e.preventDefault();
+                      const first = filteredModels[0];
+                      if (!first) return;
+                      const isSelected =
+                        browsingProvider.id === config.activeProviderId &&
+                        first.id === activeModelId;
+                      const cap = getModelThinkingCapability(browsingProvider.kind, first.id);
+                      void applySelection(
+                        browsingProvider.id,
+                        browsingProvider.kind,
+                        first.id,
+                        isSelected ? effectiveActiveLevel : cap.defaultLevel,
+                      );
+                    }
+                  }}
+                  placeholder={`搜索 ${displayedModels.length} 个模型…`}
+                  aria-label="搜索模型"
+                  className="flex-1 min-w-0 bg-transparent text-[12px] text-black placeholder:text-slate-400 focus:outline-none"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('');
+                      cancelHideSubmenu();
+                      setHoveredModelId(null);
+                      searchInputRef.current?.focus({ preventScroll: true });
+                    }}
+                    title="清空搜索"
+                    aria-label="清空搜索"
+                    className="p-0.5 rounded text-slate-400 hover:text-black cursor-pointer shrink-0"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            )}
+
             {errorMsg && (
-              <div className="mx-2 mt-2 px-2 py-1.5 rounded-md bg-rose-50 border border-rose-300 text-[12px] text-black">
+              <div className="mx-2 mt-2 px-2 py-1.5 rounded-md bg-rose-50 border border-rose-300 text-[12px] text-black shrink-0">
                 {errorMsg}
               </div>
             )}
@@ -454,8 +538,12 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                 <div className="py-6 text-center text-[12.5px] text-slate-600">
                   点击右上角刷新按钮拉取模型列表
                 </div>
+              ) : filteredModels.length === 0 ? (
+                <div className="py-6 text-center text-[12.5px] text-slate-500">
+                  未找到匹配模型
+                </div>
               ) : (
-                displayedModels.map((m) => {
+                filteredModels.map((m) => {
                   const isSelectedModel =
                     browsingProvider.id === config.activeProviderId && m.id === activeModelId;
                   const cap = getModelThinkingCapability(browsingProvider.kind, m.id);

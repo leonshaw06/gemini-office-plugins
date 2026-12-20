@@ -119,9 +119,18 @@ export interface ChatStreamRequest {
   temperature?: number;
 }
 
+export interface GeneratedImageItem {
+  id: string;
+  mimeType: string;
+  dataBase64: string;
+  prompt?: string;
+  sizeBytes: number;
+}
+
 export type StreamEvent =
   | { type: 'thinking_delta'; text: string }
   | { type: 'text_delta'; text: string }
+  | { type: 'image'; image: GeneratedImageItem }
   | { type: 'tool_call'; call: ToolCallRequest }
   | { type: 'grounding'; sources: GroundingSource[] }
   | { type: 'usage'; inputTokens?: number; outputTokens?: number }
@@ -188,8 +197,17 @@ export interface PptCardSpec {
   accentIndex?: number;
 }
 
+export interface PptImageSpec {
+  dataBase64: string;
+  mimeType: string;
+  x?: number;
+  y?: number;
+  w?: number;
+  h?: number;
+}
+
 export interface PptSlideSpec {
-  layout?: 'title' | 'bullets' | 'two-column' | 'cards' | 'chart' | 'table' | 'chart-with-insights';
+  layout?: 'title' | 'bullets' | 'two-column' | 'cards' | 'chart' | 'table' | 'chart-with-insights' | 'image';
   title: string;
   subtitle?: string;
   bullets?: string[];
@@ -197,6 +215,7 @@ export interface PptSlideSpec {
   cards?: PptCardSpec[];
   chart?: PptChartSpec;
   table?: PptTableSpec;
+  image?: PptImageSpec;
   notes?: string;
   footer?: string;
 }
@@ -293,6 +312,7 @@ export interface UIMessage {
   comments?: PendingCommentItem[];
   thinking?: string;
   attachments?: AttachmentItem[];
+  generatedImages?: GeneratedImageItem[];
   toolCalls?: UIMessageToolRecord[];
   groundingSources?: GroundingSource[];
   usage?: { inputTokens?: number; outputTokens?: number };

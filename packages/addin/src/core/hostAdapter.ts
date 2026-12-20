@@ -1,5 +1,6 @@
 import type {
   CitationTarget,
+  GeneratedImageItem,
   OfficeHostType,
   ToolCallRequest,
   ToolCallResult,
@@ -44,6 +45,15 @@ export interface UndoCapability {
   label?: string;
 }
 
+export interface ToolExecutionContext {
+  providerId: string;
+  model: string;
+  resolveImage: (imageId?: string) => GeneratedImageItem | undefined;
+  getUninsertedTurnImage: () => GeneratedImageItem | undefined;
+  markImageInserted: (imageId: string) => void;
+  registerGeneratedImage: (image: GeneratedImageItem) => void;
+}
+
 export interface HostAdapter {
   readonly host: OfficeHostType;
   readonly displayName: string;
@@ -54,10 +64,11 @@ export interface HostAdapter {
   getSystemPromptAddon(): string;
   getTools(): ToolDefinition[];
   describeActionPreview(call: ToolCallRequest): string;
-  executeTool(call: ToolCallRequest): Promise<ToolCallResult>;
+  executeTool(call: ToolCallRequest, execContext?: ToolExecutionContext): Promise<ToolCallResult>;
   navigateToCitation(target: CitationTarget): Promise<void>;
   getUndoState?(): UndoCapability;
   undoLastMutation?(): Promise<{ ok: boolean; message: string }>;
+  insertGeneratedImage?(image: GeneratedImageItem): Promise<{ ok: boolean; message: string }>;
 }
 
 /**

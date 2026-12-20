@@ -261,17 +261,19 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
 
   const layout =
     spec.layout ||
-    (spec.chart && (spec.bullets?.length || spec.cards?.length)
-      ? 'chart-with-insights'
-      : spec.chart
-        ? 'chart'
-        : spec.table
-          ? 'table'
-          : spec.cards?.length
-            ? 'cards'
-            : spec.rightBullets?.length
-              ? 'two-column'
-              : 'bullets');
+    (spec.image && !spec.chart && !spec.table && !spec.cards?.length
+      ? 'image'
+      : spec.chart && (spec.bullets?.length || spec.cards?.length)
+        ? 'chart-with-insights'
+        : spec.chart
+          ? 'chart'
+          : spec.table
+            ? 'table'
+            : spec.cards?.length
+              ? 'cards'
+              : spec.rightBullets?.length
+                ? 'two-column'
+                : 'bullets');
 
   if (layout === 'title') {
     // Clean executive cover slide with left accent bar
@@ -304,6 +306,39 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
         fontSize: 16,
         color: theme.colors.dk2,
         valign: 'top',
+      });
+    }
+    if (spec.notes) slide.addNotes(spec.notes);
+    return;
+  }
+
+  if (layout === 'image' && spec.image && !spec.title.trim()) {
+    const pad = 0.35;
+    const imgX = spec.image.x ?? pad;
+    const imgY = spec.image.y ?? pad;
+    const imgW = spec.image.w ?? W - pad * 2;
+    const imgH = spec.image.h ?? H - pad * 2;
+    const cleanMime = spec.image.mimeType.startsWith('image/')
+      ? spec.image.mimeType
+      : 'image/png';
+    const rawBase64 = spec.image.dataBase64.replace(/^data:[^;]+;base64,/, '');
+    slide.addImage({
+      data: `${cleanMime};base64,${rawBase64}`,
+      x: imgX,
+      y: imgY,
+      w: imgW,
+      h: imgH,
+      sizing: { type: 'contain', w: imgW, h: imgH },
+    });
+    if (spec.footer) {
+      slide.addText(spec.footer, {
+        x: padX,
+        y: H - 0.38,
+        w: contentW,
+        h: 0.28,
+        fontFace: theme.fonts.minor,
+        fontSize: 9,
+        color: '94A3B8',
       });
     }
     if (spec.notes) slide.addNotes(spec.notes);
@@ -348,7 +383,24 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
 
   const bodyH = H - bodyY - 0.55;
 
-  if (layout === 'chart' && spec.chart) {
+  if (layout === 'image' && spec.image) {
+    const imgX = spec.image.x ?? padX;
+    const imgY = spec.image.y ?? bodyY;
+    const imgW = spec.image.w ?? contentW;
+    const imgH = spec.image.h ?? bodyH;
+    const cleanMime = spec.image.mimeType.startsWith('image/')
+      ? spec.image.mimeType
+      : 'image/png';
+    const rawBase64 = spec.image.dataBase64.replace(/^data:[^;]+;base64,/, '');
+    slide.addImage({
+      data: `${cleanMime};base64,${rawBase64}`,
+      x: imgX,
+      y: imgY,
+      w: imgW,
+      h: imgH,
+      sizing: { type: 'contain', w: imgW, h: imgH },
+    });
+  } else if (layout === 'chart' && spec.chart) {
     addChartToSlide(pptx, slide, spec.chart, theme, {
       x: padX,
       y: bodyY,

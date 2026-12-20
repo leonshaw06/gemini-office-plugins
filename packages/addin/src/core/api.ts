@@ -4,6 +4,7 @@ import type {
   ChatStreamRequest,
   ConversationRecord,
   ConversationSummary,
+  GeneratedImageItem,
   GroundingSource,
   ModelInfo,
   OfficeHostType,
@@ -50,11 +51,29 @@ export async function fetchConfig(): Promise<AppConfigPublic> {
 }
 
 export async function saveConfig(patch: SaveConfigPayload): Promise<AppConfigPublic> {
-  const res = await fetch('/api/config', {
+  const init: RequestInit = {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(patch),
-  });
+  };
+
+  let res: Response;
+  try {
+    res = await fetch('/api/config', init);
+  } catch (err) {
+    // PUT /api/config is idempotent; retry once on transient dropped socket / restart errors
+    if (err instanceof TypeError) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      try {
+        res = await fetch('/api/config', init);
+      } catch (retryErr) {
+        const detail = retryErr instanceof Error ? retryErr.message : String(retryErr);
+        throw new Error(`无法连接本地服务（${detail}），请确认 Gemini Office 后台服务正在运行后重试`);
+      }
+    } else {
+      throw err;
+    }
+  }
   return jsonOrThrow<AppConfigPublic>(res);
 }
 
@@ -154,6 +173,28 @@ export async function deleteConversation(id: string): Promise<void> {
   await jsonOrThrow<{ ok: boolean }>(res);
 }
 
+export interface BatchDeleteConversationsResult {
+  deletedIds: string[];
+  missingIds: string[];
+  invalidIds: string[];
+  failedIds: string[];
+}
+
+export async function deleteConversations(ids: string[]): Promise<BatchDeleteConversationsResult> {
+  const res = await fetch('/api/conversations/batch-delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids }),
+  });
+  const data = await jsonOrThrow<{ ok: boolean } & BatchDeleteConversationsResult>(res);
+  return {
+    deletedIds: data.deletedIds || [],
+    missingIds: data.missingIds || [],
+    invalidIds: data.invalidIds || [],
+    failedIds: data.failedIds || [],
+  };
+}
+
 export async function streamChatTurn(
   req: ChatStreamRequest,
   onEvent: (event: StreamEvent) => void,
@@ -204,6 +245,21 @@ export async function streamChatTurn(
   if (buffer.trim()) {
     dispatchBlock(buffer);
   }
+}
+
+export async function generateImageApi(input: {
+  prompt: string;
+  providerId?: string;
+  model?: string;
+  aspectRatio?: string;
+  background?: 'transparent' | 'opaque';
+}): Promise<{ model: string; image: GeneratedImageItem }> {
+  const res = await fetch('/api/images/generate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  return jsonOrThrow<{ model: string; image: GeneratedImageItem }>(res);
 }
 
 export async function runWebSearchTool(

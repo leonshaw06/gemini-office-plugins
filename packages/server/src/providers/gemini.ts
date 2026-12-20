@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {
+  Background,
   GoogleGenAI,
   ThinkingLevel as GeminiThinkingLevel,
   type Content,
@@ -11,6 +12,7 @@ import {
   getModelThinkingCapability,
   normalizeThinkingLevelForModel,
   type ChatStreamRequest,
+  type GeneratedImageItem,
   type GroundingSource,
   type ModelInfo,
   type ProviderProfile,
@@ -189,6 +191,118 @@ export async function runGeminiWebSearch(
   };
 }
 
+function estimateBase64Bytes(dataBase64: string): number {
+  const trimmed = dataBase64.replace(/\s+/g, '');
+  const padding = trimmed.endsWith('==') ? 2 : trimmed.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((trimmed.length * 3) / 4) - padding);
+}
+
+function toGeneratedImageItem(
+  inlineData: { mimeType?: string; data?: string },
+  prompt?: string,
+): GeneratedImageItem | null {
+  const mimeType = inlineData.mimeType || '';
+  const dataBase64 = inlineData.data || '';
+  if (!mimeType.startsWith('image/') || !dataBase64) return null;
+  return {
+    id: `img_${crypto.randomUUID().slice(0, 10)}`,
+    mimeType,
+    dataBase64,
+    prompt,
+    sizeBytes: estimateBase64Bytes(dataBase64),
+  };
+}
+
+export interface GenerateGeminiImageOptions {
+  prompt: string;
+  model?: string;
+  aspectRatio?: string;
+  background?: 'transparent' | 'opaque';
+}
+
+export async function generateGeminiImage(
+  profile: ProviderProfile,
+  options: GenerateGeminiImageOptions,
+): Promise<{ model: string; image: GeneratedImageItem }> {
+  const ai = createClient(profile);
+  const candidateModel =
+    options.model && /banana|image/i.test(options.model)
+      ? options.model
+      : profile.defaultModel && /banana|image/i.test(profile.defaultModel)
+        ? profile.defaultModel
+        : 'gemini-nano-banana-3';
+
+  const runGenerate = async (includeBackground: boolean, includeImageConfig: boolean) => {
+    const config: GenerateContentConfig = {
+      responseModalities: ['IMAGE'],
+    };
+    if (includeImageConfig) {
+      const imageConfig: NonNullable<GenerateContentConfig['imageConfig']> = {};
+      if (options.aspectRatio?.trim()) {
+        imageConfig.aspectRatio = options.aspectRatio.trim();
+      }
+      if (includeBackground && options.background === 'transparent') {
+        imageConfig.background = Background.TRANSPARENT;
+      } else if (includeBackground && options.background === 'opaque') {
+        imageConfig.background = Background.OPAQUE;
+      }
+      if (Object.keys(imageConfig).length > 0) {
+        config.imageConfig = imageConfig;
+      }
+    }
+    return ai.models.generateContent({
+      model: candidateModel,
+      contents: options.prompt,
+      config,
+    });
+  };
+
+  let response;
+  try {
+    response = await runGenerate(true, true);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (options.background && /background|invalid_argument|unsupported/i.test(msg)) {
+      try {
+        response = await runGenerate(false, true);
+      } catch (err2) {
+        const msg2 = err2 instanceof Error ? err2.message : String(err2);
+        if (/image_?config|aspect_?ratio|invalid_argument|unsupported/i.test(msg2)) {
+          response = await runGenerate(false, false);
+        } else {
+          throw err2;
+        }
+      }
+    } else if (/image_?config|aspect_?ratio|invalid_argument|unsupported/i.test(msg)) {
+      response = await runGenerate(false, false);
+    } else {
+      throw err;
+    }
+  }
+
+  const parts = response.candidates?.[0]?.content?.parts || [];
+  let fallbackImage: GeneratedImageItem | null = null;
+  for (const part of parts) {
+    if (!part.inlineData) continue;
+    const item = toGeneratedImageItem(part.inlineData, options.prompt);
+    if (!item) continue;
+    if (!part.thought) {
+      return { model: candidateModel, image: item };
+    }
+    fallbackImage = item;
+  }
+
+  if (fallbackImage) {
+    return { model: candidateModel, image: fallbackImage };
+  }
+  const textHint = response.text?.trim();
+  throw new Error(
+    textHint
+      ? `模型「${candidateModel}」未返回图片数据：${textHint.slice(0, 200)}`
+      : `模型「${candidateModel}」未返回图片数据。`,
+  );
+}
+
 export const geminiProvider: LLMProviderAdapter = {
   async listModels(profile: ProviderProfile): Promise<ModelInfo[]> {
     const ai = createClient(profile);
@@ -290,6 +404,13 @@ export const geminiProvider: LLMProviderAdapter = {
             emit({ type: 'thinking_delta', text: part.text });
           } else if (part.text) {
             emit({ type: 'text_delta', text: part.text });
+          }
+
+          if (!part.thought && part.inlineData) {
+            const image = toGeneratedImageItem(part.inlineData);
+            if (image) {
+              emit({ type: 'image', image });
+            }
           }
 
           if (part.functionCall?.name) {

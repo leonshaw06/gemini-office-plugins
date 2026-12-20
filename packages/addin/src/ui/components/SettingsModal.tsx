@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import {
   THINKING_LEVEL_LABELS,
+  filterModelsByQuery,
   getModelThinkingCapability,
   normalizeThinkingLevelForModel,
   type AppConfigPublic,
@@ -72,62 +73,6 @@ const FieldHint: React.FC<{ text: string }> = ({ text }) => (
   </span>
 );
 
-function isWordBoundary(text: string, idx: number): boolean {
-  if (idx === 0) return true;
-  const prev = text[idx - 1];
-  return prev === '-' || prev === '_' || prev === '/' || prev === '.' || prev === ' ';
-}
-
-function scoreFuzzyToken(text: string, token: string): number | null {
-  if (!token) return 0;
-  if (text === token) return 1000;
-
-  const subIdx = text.indexOf(token);
-  if (subIdx >= 0) {
-    let score = 500 - subIdx * 2 - text.length * 0.1;
-    if (subIdx === 0) score += 80;
-    else if (isWordBoundary(text, subIdx)) score += 40;
-    return score;
-  }
-
-  let qi = 0;
-  let score = 0;
-  let streak = 0;
-  let lastMatchIdx = -1;
-
-  for (let ti = 0; ti < text.length && qi < token.length; ti++) {
-    if (text[ti] === token[qi]) {
-      streak = lastMatchIdx === ti - 1 ? streak + 1 : 1;
-      score += 10 + (streak - 1) * 12;
-      if (isWordBoundary(text, ti)) {
-        score += ti === 0 ? 15 : 10;
-      }
-      if (lastMatchIdx >= 0 && ti - lastMatchIdx > 1) {
-        score -= Math.min(8, ti - lastMatchIdx - 1);
-      }
-      lastMatchIdx = ti;
-      qi += 1;
-    }
-  }
-
-  if (qi < token.length) return null;
-  return score - text.length * 0.05;
-}
-
-function scoreFuzzyMatch(text: string, query: string): number | null {
-  const lowerText = text.toLowerCase();
-  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  if (tokens.length === 0) return 0;
-
-  let total = 0;
-  for (const token of tokens) {
-    const s = scoreFuzzyToken(lowerText, token);
-    if (s === null) return null;
-    total += s;
-  }
-  return total;
-}
-
 export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, onSaved }) => {
   const [providers, setProviders] = useState<EditableProvider[]>(() =>
     config.providers.map((p) => ({
@@ -182,25 +127,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
     [current, modelsByProvider],
   );
 
-  const filteredModels = useMemo(() => {
-    const q = modelQuery.trim();
-    if (!q) return models;
-    return models
-      .map((m, idx) => {
-        const idScore = scoreFuzzyMatch(m.id, q);
-        const nameScore = m.displayName ? scoreFuzzyMatch(m.displayName, q) : null;
-        const best =
-          idScore === null
-            ? nameScore
-            : nameScore === null
-              ? idScore
-              : Math.max(idScore, nameScore);
-        return best === null ? null : { m, score: best, idx };
-      })
-      .filter((item): item is { m: ModelInfo; score: number; idx: number } => item !== null)
-      .sort((a, b) => b.score - a.score || a.idx - b.idx)
-      .map((item) => item.m);
-  }, [models, modelQuery]);
+  const filteredModels = useMemo(
+    () => filterModelsByQuery(models, modelQuery),
+    [models, modelQuery],
+  );
 
   const thinkingCap = useMemo(
     () =>
@@ -210,6 +140,51 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
       ),
     [current?.kind, current?.defaultModel, activeModel],
   );
+
+  const initialThinkingLevel = useMemo(() => {
+    const initialProvider =
+      config.providers.find((p) => p.id === config.activeProviderId) || config.providers[0];
+    return normalizeThinkingLevelForModel(
+      initialProvider?.kind || 'gemini',
+      config.activeModel || initialProvider?.defaultModel || '',
+      config.thinkingLevel,
+    );
+  }, [config.providers, config.activeProviderId, config.activeModel, config.thinkingLevel]);
+
+  const isDirty = useMemo(() => {
+    if (selectedId !== config.activeProviderId) return true;
+    if (activeModel.trim() !== (config.activeModel || '').trim()) return true;
+    if (proxyUrl.trim() !== (config.proxyUrl || '').trim()) return true;
+    if (thinkingLevel !== initialThinkingLevel) return true;
+    if (enableWebSearch !== config.enableWebSearch) return true;
+    if (customSystemPrompt !== (config.customSystemPrompt || '')) return true;
+    if (chatHistoryDir.trim() !== (config.chatHistoryDir || '').trim()) return true;
+    if (providers.length !== config.providers.length) return true;
+
+    for (let i = 0; i < providers.length; i += 1) {
+      const p = providers[i]!;
+      const orig = config.providers[i]!;
+      if (p.id !== orig.id) return true;
+      if ((p.name.trim() || p.id) !== ((orig.name || '').trim() || orig.id)) return true;
+      if (p.kind !== orig.kind) return true;
+      if (p.apiKeyInput.trim().length > 0) return true;
+      if (p.baseUrl.trim() !== (orig.baseUrl || '').trim()) return true;
+      if (p.defaultModel.trim() !== (orig.defaultModel || '').trim()) return true;
+    }
+
+    return false;
+  }, [
+    selectedId,
+    activeModel,
+    proxyUrl,
+    thinkingLevel,
+    initialThinkingLevel,
+    enableWebSearch,
+    customSystemPrompt,
+    chatHistoryDir,
+    providers,
+    config,
+  ]);
 
   // Automatically snap selected thinkingLevel to a level supported by the chosen model
   useEffect(() => {
@@ -436,6 +411,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
   };
 
   const handleSave = async () => {
+    if (!isDirty || saving) return;
     setSaving(true);
     setSaveError(null);
     try {
@@ -1020,8 +996,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
             <button
               type="button"
               onClick={handleSave}
-              disabled={saving}
-              className="inline-flex items-center gap-1 px-3.5 py-1 rounded-md bg-blue-600 text-white text-[12.5px] font-medium hover:bg-blue-700 cursor-pointer disabled:opacity-50"
+              disabled={!isDirty || saving}
+              title={!isDirty && !saving ? '暂无未保存的更改' : undefined}
+              className="inline-flex items-center gap-1 px-3.5 py-1 rounded-md bg-blue-600 text-white text-[12.5px] font-medium hover:bg-blue-700 cursor-pointer disabled:bg-slate-200 disabled:text-slate-400 disabled:hover:bg-slate-200 disabled:cursor-not-allowed"
             >
               {saving ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />

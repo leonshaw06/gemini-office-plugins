@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import JSZip from 'jszip';
 import { createApp } from './app.js';
 import { resolveConversationsDir } from './config/store.js';
 import { buildNativeSlidesBase64, parsePptxTheme } from './ooxml/pptEngine.js';
@@ -480,6 +481,75 @@ test('conversation history endpoints support save/list/search/get/delete and val
   assert.equal(afterDel.status, 404);
 });
 
+test('POST /api/conversations/batch-delete validates input and deletes multiple conversations', async () => {
+  const app = createApp();
+  const idA = 'conv_unit_test_batch_1';
+  const idB = 'conv_unit_test_batch_2';
+  const idMissing = 'conv_unit_test_batch_missing';
+
+  // Empty / malformed bodies return 400
+  const badEmpty = await app.request('/api/conversations/batch-delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids: [] }),
+  });
+  assert.equal(badEmpty.status, 400);
+
+  const badType = await app.request('/api/conversations/batch-delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids: [123] }),
+  });
+  assert.equal(badType.status, 400);
+
+  const badJson = await app.request('/api/conversations/batch-delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{invalid',
+  });
+  assert.equal(badJson.status, 400);
+
+  try {
+    for (const id of [idA, idB]) {
+      const putRes = await app.request(`/api/conversations/${id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          host: 'powerpoint',
+          model: 'gemini-4-helium',
+          messages: [{ id: 'u1', role: 'user', text: `批量删除测试 ${id}`, createdAt: Date.now() }],
+        }),
+      });
+      assert.equal(putRes.status, 200);
+    }
+
+    const batchRes = await app.request('/api/conversations/batch-delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: [idA, idB, idA, idMissing, 'bad!id'] }),
+    });
+    assert.equal(batchRes.status, 200);
+    const json = (await batchRes.json()) as {
+      ok: boolean;
+      deletedIds: string[];
+      missingIds: string[];
+      invalidIds: string[];
+      failedIds: string[];
+    };
+    assert.equal(json.ok, true);
+    assert.deepEqual(json.deletedIds, [idA, idB]);
+    assert.deepEqual(json.missingIds, [idMissing]);
+    assert.deepEqual(json.invalidIds, ['bad!id']);
+    assert.deepEqual(json.failedIds, []);
+
+    assert.equal((await app.request(`/api/conversations/${idA}`)).status, 404);
+    assert.equal((await app.request(`/api/conversations/${idB}`)).status, 404);
+  } finally {
+    await app.request(`/api/conversations/${idA}`, { method: 'DELETE' });
+    await app.request(`/api/conversations/${idB}`, { method: 'DELETE' });
+  }
+});
+
 test('POST /api/system/pick-folder blocks cross-origin and cross-site requests', async () => {
   const app = createApp();
 
@@ -497,4 +567,35 @@ test('POST /api/system/pick-folder blocks cross-origin and cross-site requests',
     body: JSON.stringify({}),
   });
   assert.equal(crossSiteRes.status, 403);
+});
+
+test('POST /api/images/generate validates empty prompt', async () => {
+  const app = createApp();
+  const res = await app.request('/api/images/generate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt: '   ' }),
+  });
+  assert.equal(res.status, 400);
+});
+
+test('PPTX buildNativeSlidesBase64 embeds image slide media cleanly', async () => {
+  // 1x1 transparent PNG
+  const png1x1 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const base64 = await buildNativeSlidesBase64({
+    slides: [
+      {
+        layout: 'image',
+        title: '',
+        image: {
+          mimeType: 'image/png',
+          dataBase64: png1x1,
+        },
+      },
+    ],
+  });
+  const zip = await JSZip.loadAsync(Buffer.from(base64, 'base64'));
+  const mediaFiles = Object.keys(zip.files).filter((f) => f.startsWith('ppt/media/'));
+  assert.ok(mediaFiles.length >= 1, `Expected embedded media in ppt/media/, got: ${mediaFiles.join(', ')}`);
 });

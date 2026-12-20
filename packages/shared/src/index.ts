@@ -2,3 +2,4 @@ export * from './types.js';
 export * from './citations.js';
 export * from './skills.js';
 export * from './thinking.js';
+export * from './modelSearch.js';
