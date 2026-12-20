@@ -1,0 +1,34 @@
+{
+  "name": "gemini-office-plugins",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Gemini & multi-model AI Agent Add-in for Microsoft Word, Excel, and PowerPoint",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace=@gemini-office/shared && npm run build --workspace=@gemini-office/server && npm run build --workspace=@gemini-office/addin",
+    "typecheck": "npm run typecheck --workspace=@gemini-office/shared && npm run typecheck --workspace=@gemini-office/server && npm run typecheck --workspace=@gemini-office/addin",
+    "test": "npm run test --workspace=@gemini-office/shared && npm run test --workspace=@gemini-office/server",
+    "dev": "node scripts/dev.mjs",
+    "start": "node packages/server/dist/index.js",
+    "certs:install": "npx office-addin-dev-certs install --days 365",
+    "certs:verify": "npx office-addin-dev-certs verify",
+    "manifests:generate": "node scripts/generate-manifests.mjs",
+    "manifests:validate": "npx office-addin-manifest validate manifests/manifest.all.xml && npx office-addin-manifest validate manifests/manifest.word.xml && npx office-addin-manifest validate manifests/manifest.excel.xml && npx office-addin-manifest validate manifests/manifest.ppt.xml",
+    "sideload:word": "npx office-addin-debugging start manifests/manifest.word.xml desktop --app word --no-debug",
+    "sideload:excel": "npx office-addin-debugging start manifests/manifest.excel.xml desktop --app excel --no-debug",
+    "sideload:ppt": "npx office-addin-debugging start manifests/manifest.ppt.xml desktop --app powerpoint --no-debug",
+    "register:all": "npx office-addin-dev-settings register manifests/manifest.all.xml",
+    "unregister:all": "npx office-addin-dev-settings unregister manifests/manifest.all.xml"
+  },
+  "devDependencies": {
+    "office-addin-debugging": "^7.0.1",
+    "office-addin-dev-certs": "^3.0.1",
+    "office-addin-dev-settings": "^4.0.1",
+    "office-addin-manifest": "^3.0.1",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  }
+}

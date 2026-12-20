@@ -1,0 +1,215 @@
+export type OfficeHostType = 'word' | 'excel' | 'powerpoint' | 'browser';
+
+export type PermissionMode = 'ask' | 'review' | 'auto';
+
+export type ProviderKind = 'gemini' | 'openai-compatible' | 'anthropic-compatible';
+
+export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+
+export interface ProviderProfile {
+  id: string;
+  name: string;
+  kind: ProviderKind;
+  apiKey: string;
+  baseUrl?: string;
+  defaultModel: string;
+  customHeaders?: Record<string, string>;
+}
+
+export interface ProviderProfilePublic extends Omit<ProviderProfile, 'apiKey'> {
+  hasApiKey: boolean;
+  apiKeyMasked: string;
+}
+
+export interface AppConfig {
+  activeProviderId: string;
+  activeModel: string;
+  providers: ProviderProfile[];
+  proxyUrl?: string;
+  thinkingLevel: ThinkingLevel;
+  enableWebSearch: boolean;
+  customSystemPrompt?: string;
+}
+
+export interface AppConfigPublic extends Omit<AppConfig, 'providers'> {
+  providers: ProviderProfilePublic[];
+}
+
+export interface ModelInfo {
+  id: string;
+  displayName: string;
+  description?: string;
+  providerKind: ProviderKind;
+}
+
+export interface JsonSchemaProperty {
+  type: 'string' | 'number' | 'integer' | 'boolean' | 'array' | 'object';
+  description?: string;
+  enum?: string[];
+  items?: JsonSchemaProperty;
+  properties?: Record<string, JsonSchemaProperty>;
+  required?: string[];
+  additionalProperties?: boolean;
+}
+
+export interface JsonSchemaObject {
+  type: 'object';
+  properties: Record<string, JsonSchemaProperty>;
+  required?: string[];
+  additionalProperties?: boolean;
+}
+
+export interface ToolDefinition {
+  name: string;
+  description: string;
+  category: 'read' | 'write';
+  host: OfficeHostType | 'common';
+  parameters: JsonSchemaObject;
+}
+
+export interface AttachmentItem {
+  id: string;
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+  sizeBytes: number;
+}
+
+export interface ToolCallRequest {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  /** Gemini 2.5/3/4 thinking models may attach thoughtSignature to functionCall parts */
+  thoughtSignature?: string;
+}
+
+export interface ToolCallResult {
+  callId: string;
+  name: string;
+  ok: boolean;
+  output?: unknown;
+  error?: string;
+  summary?: string;
+}
+
+export interface GroundingSource {
+  title: string;
+  uri: string;
+}
+
+export interface WireMessage {
+  role: 'user' | 'assistant' | 'tool';
+  text?: string;
+  thinking?: string;
+  attachments?: AttachmentItem[];
+  toolCalls?: ToolCallRequest[];
+  toolResults?: ToolCallResult[];
+}
+
+export interface ChatStreamRequest {
+  providerId?: string;
+  model?: string;
+  host: OfficeHostType;
+  systemPrompt: string;
+  messages: WireMessage[];
+  tools: ToolDefinition[];
+  thinkingLevel?: ThinkingLevel;
+  enableWebSearch?: boolean;
+  temperature?: number;
+}
+
+export type StreamEvent =
+  | { type: 'thinking_delta'; text: string }
+  | { type: 'text_delta'; text: string }
+  | { type: 'tool_call'; call: ToolCallRequest }
+  | { type: 'grounding'; sources: GroundingSource[] }
+  | { type: 'usage'; inputTokens?: number; outputTokens?: number }
+  | { type: 'done'; finishReason?: string }
+  | { type: 'error'; message: string };
+
+export interface WorkspaceArtifact {
+  id: string;
+  title: string;
+  sourceHost: OfficeHostType;
+  kind: 'table' | 'summary' | 'outline' | 'json' | 'text';
+  content: string;
+  structuredData?: unknown;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PptThemeInfo {
+  slideWidthInches: number;
+  slideHeightInches: number;
+  colors: {
+    dk1: string;
+    lt1: string;
+    dk2: string;
+    lt2: string;
+    accent1: string;
+    accent2: string;
+    accent3: string;
+    accent4: string;
+    accent5: string;
+    accent6: string;
+  };
+  fonts: {
+    major: string;
+    minor: string;
+  };
+  layouts: string[];
+}
+
+export interface PptChartSpec {
+  type: 'bar' | 'column' | 'line' | 'pie' | 'doughnut' | 'area';
+  title?: string;
+  categories: string[];
+  series: Array<{ name: string; values: number[] }>;
+  x?: number;
+  y?: number;
+  w?: number;
+  h?: number;
+}
+
+export interface PptTableSpec {
+  headers: string[];
+  rows: string[][];
+  x?: number;
+  y?: number;
+  w?: number;
+  h?: number;
+}
+
+export interface PptCardSpec {
+  title: string;
+  body: string;
+  metric?: string;
+  accentIndex?: number;
+}
+
+export interface PptSlideSpec {
+  layout?: 'title' | 'bullets' | 'two-column' | 'cards' | 'chart' | 'table' | 'chart-with-insights';
+  title: string;
+  subtitle?: string;
+  bullets?: string[];
+  rightBullets?: string[];
+  cards?: PptCardSpec[];
+  chart?: PptChartSpec;
+  table?: PptTableSpec;
+  notes?: string;
+  footer?: string;
+}
+
+export interface PptBuildRequest {
+  theme?: Partial<PptThemeInfo>;
+  slides: PptSlideSpec[];
+}
+
+export interface PromptSkill {
+  id: string;
+  host: OfficeHostType | 'common';
+  name: string;
+  description: string;
+  prompt: string;
+  recommendedMode?: PermissionMode;
+}

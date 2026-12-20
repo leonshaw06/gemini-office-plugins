@@ -1,0 +1,343 @@
+import crypto from 'node:crypto';
+import {
+  GoogleGenAI,
+  ThinkingLevel as GeminiThinkingLevel,
+  type Content,
+  type FunctionDeclaration,
+  type GenerateContentConfig,
+  type Part,
+} from '@google/genai';
+import {
+  getModelThinkingCapability,
+  normalizeThinkingLevelForModel,
+  type ChatStreamRequest,
+  type GroundingSource,
+  type ModelInfo,
+  type ProviderProfile,
+  type StreamEvent,
+  type ThinkingLevel,
+  type ToolDefinition,
+  type WireMessage,
+} from '@gemini-office/shared';
+import type { LLMProviderAdapter } from './types.js';
+
+function createClient(profile: ProviderProfile): GoogleGenAI {
+  if (!profile.apiKey) {
+    throw new Error(`Provider「${profile.name}」尚未配置 API Key，请在插件右上角设置中填写。`);
+  }
+  const httpOptions: { baseUrl?: string; headers?: Record<string, string> } = {};
+  if (profile.baseUrl) {
+    httpOptions.baseUrl = profile.baseUrl.replace(/\/+$/, '');
+  }
+  if (profile.customHeaders && Object.keys(profile.customHeaders).length > 0) {
+    httpOptions.headers = profile.customHeaders;
+  }
+  return new GoogleGenAI({
+    apiKey: profile.apiKey,
+    httpOptions: Object.keys(httpOptions).length > 0 ? httpOptions : undefined,
+  });
+}
+
+function mapThinkingLevel(level?: ThinkingLevel): GeminiThinkingLevel | undefined {
+  switch (level) {
+    case 'minimal':
+      return GeminiThinkingLevel.MINIMAL;
+    case 'low':
+      return GeminiThinkingLevel.LOW;
+    case 'medium':
+      return GeminiThinkingLevel.MEDIUM;
+    case 'high':
+      return GeminiThinkingLevel.HIGH;
+    case 'xhigh':
+      return GeminiThinkingLevel.XHIGH;
+    default:
+      return undefined;
+  }
+}
+
+function mapThinkingBudget(level: ThinkingLevel): number {
+  switch (level) {
+    case 'off':
+      return 0;
+    case 'minimal':
+      return 1024;
+    case 'low':
+      return 2048;
+    case 'medium':
+      return 8192;
+    case 'high':
+      return 16384;
+    case 'xhigh':
+      return 24576;
+  }
+}
+
+function toGeminiContents(messages: WireMessage[]): Content[] {
+  const contents: Content[] = [];
+
+  for (const msg of messages) {
+    if (msg.role === 'user') {
+      const parts: Part[] = [];
+      if (msg.attachments && msg.attachments.length > 0) {
+        for (const att of msg.attachments) {
+          parts.push({
+            inlineData: {
+              mimeType: att.mimeType,
+              data: att.dataBase64,
+            },
+          });
+        }
+      }
+      if (msg.text) {
+        parts.push({ text: msg.text });
+      }
+      if (parts.length > 0) {
+        contents.push({ role: 'user', parts });
+      }
+      continue;
+    }
+
+    if (msg.role === 'assistant') {
+      const parts: Part[] = [];
+      if (msg.text) {
+        parts.push({ text: msg.text });
+      }
+      if (msg.toolCalls && msg.toolCalls.length > 0) {
+        for (const tc of msg.toolCalls) {
+          const part: Part = {
+            functionCall: {
+              id: tc.id,
+              name: tc.name,
+              args: tc.args,
+            },
+          };
+          if (tc.thoughtSignature) {
+            part.thoughtSignature = tc.thoughtSignature;
+          }
+          parts.push(part);
+        }
+      }
+      if (parts.length > 0) {
+        contents.push({ role: 'model', parts });
+      }
+      continue;
+    }
+
+    if (msg.role === 'tool' && msg.toolResults && msg.toolResults.length > 0) {
+      const parts: Part[] = msg.toolResults.map((res) => ({
+        functionResponse: {
+          id: res.callId,
+          name: res.name,
+          response: res.ok
+            ? { ok: true, result: res.output ?? 'ok' }
+            : { ok: false, error: res.error || 'Tool execution failed' },
+        },
+      }));
+      contents.push({ role: 'user', parts });
+    }
+  }
+
+  return contents;
+}
+
+function toFunctionDeclarations(tools: ToolDefinition[]): FunctionDeclaration[] {
+  return tools.map((t) => ({
+    name: t.name,
+    description: t.description,
+    parametersJsonSchema: t.parameters,
+  }));
+}
+
+function extractGroundingSources(chunk: unknown): GroundingSource[] {
+  const candidate = (chunk as { candidates?: Array<{ groundingMetadata?: { groundingChunks?: Array<{ web?: { title?: string; uri?: string } }> } }> })
+    ?.candidates?.[0];
+  const chunks = candidate?.groundingMetadata?.groundingChunks;
+  if (!Array.isArray(chunks)) return [];
+  const sources: GroundingSource[] = [];
+  for (const item of chunks) {
+    if (item.web?.uri) {
+      sources.push({
+        title: item.web.title || item.web.uri,
+        uri: item.web.uri,
+      });
+    }
+  }
+  return sources;
+}
+
+export async function runGeminiWebSearch(
+  profile: ProviderProfile,
+  query: string,
+  model?: string,
+): Promise<{ answer: string; sources: GroundingSource[] }> {
+  const ai = createClient(profile);
+  const targetModel = model || profile.defaultModel || 'gemini-2.5-flash';
+  const response = await ai.models.generateContent({
+    model: targetModel,
+    contents: query,
+    config: {
+      tools: [{ googleSearch: {} }],
+      systemInstruction:
+        '请通过联网搜索给出准确、简洁、带事实依据的中文回答，突出关键数据与最新进展。',
+    },
+  });
+
+  const sources = extractGroundingSources(response);
+  return {
+    answer: response.text || '未检索到有效信息。',
+    sources,
+  };
+}
+
+export const geminiProvider: LLMProviderAdapter = {
+  async listModels(profile: ProviderProfile): Promise<ModelInfo[]> {
+    const ai = createClient(profile);
+    const pager = await ai.models.list();
+    const models: ModelInfo[] = [];
+
+    for await (const m of pager) {
+      const actions = m.supportedActions || [];
+      if (actions.length > 0 && !actions.includes('generateContent')) {
+        continue;
+      }
+      const rawName = m.name || '';
+      const id = rawName.startsWith('models/') ? rawName.slice('models/'.length) : rawName;
+      if (!id || id.includes('embedding') || id.includes('aqa') || id.includes('imagen')) {
+        continue;
+      }
+      models.push({
+        id,
+        displayName: m.displayName || id,
+        description: m.description,
+        providerKind: 'gemini',
+      });
+    }
+
+    // Prioritize newer Gemini models near the top
+    models.sort((a, b) => b.id.localeCompare(a.id));
+    return models;
+  },
+
+  async streamChat(
+    profile: ProviderProfile,
+    req: ChatStreamRequest,
+    emit: (event: StreamEvent) => void,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const ai = createClient(profile);
+    const model = req.model || profile.defaultModel || 'gemini-2.5-flash';
+    const contents = toGeminiContents(req.messages);
+
+    const buildConfig = (includeThinking: boolean): GenerateContentConfig => {
+      const config: GenerateContentConfig = {
+        systemInstruction: req.systemPrompt,
+        abortSignal: signal,
+      };
+      if (typeof req.temperature === 'number') {
+        config.temperature = req.temperature;
+      }
+      if (req.tools.length > 0) {
+        config.tools = [{ functionDeclarations: toFunctionDeclarations(req.tools) }];
+      } else if (req.enableWebSearch) {
+        config.tools = [{ googleSearch: {} }];
+      }
+
+      if (includeThinking && req.thinkingLevel) {
+        const cap = getModelThinkingCapability('gemini', model);
+        if (cap.supported) {
+          const normalized = normalizeThinkingLevelForModel('gemini', model, req.thinkingLevel);
+          if (cap.mode === 'gemini-budget') {
+            const budget = mapThinkingBudget(normalized);
+            config.thinkingConfig = {
+              includeThoughts: budget > 0,
+              thinkingBudget: budget,
+            };
+          } else if (cap.mode === 'gemini-level' && normalized !== 'off') {
+            const mapped = mapThinkingLevel(normalized);
+            if (mapped) {
+              config.thinkingConfig = {
+                includeThoughts: true,
+                thinkingLevel: mapped,
+              };
+            }
+          }
+        }
+      }
+      return config;
+    };
+
+    const runStream = async (includeThinking: boolean) => {
+      const stream = await ai.models.generateContentStream({
+        model,
+        contents,
+        config: buildConfig(includeThinking),
+      });
+
+      const seenSources = new Map<string, GroundingSource>();
+      let finishReason: string | undefined;
+
+      for await (const chunk of stream) {
+        if (signal.aborted) break;
+
+        const candidate = chunk.candidates?.[0];
+        if (candidate?.finishReason) {
+          finishReason = String(candidate.finishReason);
+        }
+
+        const parts = candidate?.content?.parts || [];
+        for (const part of parts) {
+          if (part.thought && part.text) {
+            emit({ type: 'thinking_delta', text: part.text });
+          } else if (part.text) {
+            emit({ type: 'text_delta', text: part.text });
+          }
+
+          if (part.functionCall?.name) {
+            emit({
+              type: 'tool_call',
+              call: {
+                id: part.functionCall.id || `call_${crypto.randomUUID().slice(0, 12)}`,
+                name: part.functionCall.name,
+                args: (part.functionCall.args as Record<string, unknown>) || {},
+                thoughtSignature: part.thoughtSignature,
+              },
+            });
+          }
+        }
+
+        for (const src of extractGroundingSources(chunk)) {
+          seenSources.set(src.uri, src);
+        }
+
+        if (chunk.usageMetadata) {
+          emit({
+            type: 'usage',
+            inputTokens: chunk.usageMetadata.promptTokenCount,
+            outputTokens: chunk.usageMetadata.candidatesTokenCount,
+          });
+        }
+      }
+
+      if (seenSources.size > 0) {
+        emit({ type: 'grounding', sources: Array.from(seenSources.values()) });
+      }
+      emit({ type: 'done', finishReason });
+    };
+
+    try {
+      await runStream(true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // Graceful fallback when a specific Gemini model or proxy rejects thinkingConfig
+      if (
+        req.thinkingLevel &&
+        req.thinkingLevel !== 'off' &&
+        /thinking|budget|level|unsupported|invalid_argument/i.test(msg)
+      ) {
+        await runStream(false);
+        return;
+      }
+      throw err;
+    }
+  },
+};

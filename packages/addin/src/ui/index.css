@@ -1,0 +1,138 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root,
+  button,
+  input,
+  select,
+  textarea {
+    font-family: 'Microsoft YaHei UI', 'Microsoft YaHei', '微软雅黑', sans-serif;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    color: #000000;
+    font-size: 14.5px;
+    line-height: 1.55;
+    overflow: hidden;
+  }
+}
+
+/* Compact custom scrollbars for narrow Office Task Panes */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+/* Crisp readable markdown inside assistant bubbles */
+.md-content {
+  word-break: break-word;
+  color: #000000;
+  font-size: 14.5px;
+  line-height: 1.6;
+}
+.md-content p {
+  margin: 0.4rem 0;
+}
+.md-content p:first-child {
+  margin-top: 0;
+}
+.md-content p:last-child {
+  margin-bottom: 0;
+}
+.md-content ul,
+.md-content ol {
+  margin: 0.4rem 0;
+  padding-left: 1.35rem;
+}
+.md-content ul {
+  list-style-type: disc;
+}
+.md-content ol {
+  list-style-type: decimal;
+}
+.md-content li {
+  margin: 0.2rem 0;
+}
+.md-content h1,
+.md-content h2,
+.md-content h3 {
+  font-weight: 700;
+  color: #000000;
+  margin: 0.65rem 0 0.35rem;
+}
+.md-content h1 {
+  font-size: 1.12rem;
+}
+.md-content h2 {
+  font-size: 1.04rem;
+}
+.md-content h3 {
+  font-size: 0.98rem;
+}
+.md-content code {
+  font-family: 'Microsoft YaHei UI', 'Microsoft YaHei', ui-monospace, Consolas, monospace;
+  font-size: 13px;
+  background: #f1f5f9;
+  color: #000000;
+  padding: 0.08rem 0.32rem;
+  border-radius: 4px;
+}
+.md-content pre {
+  background: #0f172a;
+  color: #ffffff;
+  padding: 0.65rem 0.8rem;
+  border-radius: 8px;
+  overflow-x: auto;
+  margin: 0.5rem 0;
+}
+.md-content pre code {
+  background: transparent;
+  color: #ffffff;
+  padding: 0;
+  font-size: 13px;
+}
+.md-content table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+  margin: 0.5rem 0;
+  display: block;
+  overflow-x: auto;
+  color: #000000;
+}
+.md-content th,
+.md-content td {
+  border: 1px solid #cbd5e1;
+  padding: 0.3rem 0.5rem;
+  text-align: left;
+}
+.md-content th {
+  background: #f1f5f9;
+  font-weight: 600;
+}
+.md-content blockquote {
+  border-left: 3px solid #60a5fa;
+  padding-left: 0.7rem;
+  color: #000000;
+  margin: 0.45rem 0;
+}

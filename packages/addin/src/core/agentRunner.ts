@@ -1,0 +1,329 @@
+import {
+  getCitationInstructionForHost,
+  type AttachmentItem,
+  type GroundingSource,
+  type PermissionMode,
+  type ThinkingLevel,
+  type ToolCallRequest,
+  type ToolCallResult,
+  type ToolDefinition,
+  type WireMessage,
+  type WorkspaceArtifact,
+} from '@gemini-office/shared';
+import { streamChatTurn } from './api';
+import { executeCommonTool, getCommonTools, isCommonTool } from './commonTools';
+import type { HostAdapter } from './hostAdapter';
+
+export type ToolStatus = 'pending_approval' | 'running' | 'completed' | 'rejected' | 'error';
+
+export interface UIMessageToolRecord {
+  request: ToolCallRequest;
+  category: 'read' | 'write';
+  status: ToolStatus;
+  preview: string;
+  result?: ToolCallResult;
+}
+
+export interface UIMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  thinking?: string;
+  attachments?: AttachmentItem[];
+  toolCalls?: UIMessageToolRecord[];
+  groundingSources?: GroundingSource[];
+  usage?: { inputTokens?: number; outputTokens?: number };
+  createdAt: number;
+  error?: string;
+}
+
+export type ApprovalDecision = 'approve' | 'approve_all' | 'reject';
+
+export interface AgentRunOptions {
+  adapter: HostAdapter;
+  providerId: string;
+  model: string;
+  permissionMode: PermissionMode;
+  thinkingLevel: ThinkingLevel;
+  enableWebSearch: boolean;
+  customSystemPrompt?: string;
+  workspaceArtifacts: WorkspaceArtifact[];
+  history: UIMessage[];
+  signal: AbortSignal;
+  onAssistantUpdate: (updater: (prev: UIMessage) => UIMessage) => void;
+  requestApproval: (record: UIMessageToolRecord) => Promise<ApprovalDecision>;
+  onWorkspaceChanged?: () => void;
+  onMutationApplied?: () => void;
+}
+
+const MAX_AGENT_TURNS = 14;
+
+function buildSystemPrompt(opts: {
+  adapter: HostAdapter;
+  permissionMode: PermissionMode;
+  contextPrompt: string;
+  workspaceArtifacts: WorkspaceArtifact[];
+  customSystemPrompt?: string;
+}): string {
+  const modeNote =
+    opts.permissionMode === 'ask'
+      ? '当前处于【只读问答模式 Ask】：你只有读取工具，绝对不要假装已修改文档；如需修改，请清晰列出建议方案。'
+      : opts.permissionMode === 'review'
+        ? '当前处于【确认修改模式 Review】：读取类工具会自动执行，写入类工具会弹出预览等待用户批准。请尽量合并合理批次，避免碎片化调用。'
+        : '当前处于【自动代理模式 Auto】：你可以连续调用读写工具并自行校验结果，但仍应克制、精准、保格式，绝不破坏用户原有排版或公式依赖。';
+
+  const wsSummary =
+    opts.workspaceArtifacts.length > 0
+      ? `\n## 跨应用共享工作区（当前可用素材）\n${opts.workspaceArtifacts
+          .slice(0, 10)
+          .map((a) => `- [${a.id}] 「${a.title}」(来自 ${a.sourceHost} / ${a.kind})`)
+          .join('\n')}\n当用户提及 @素材名 或需要跨应用引用数据时，请调用 workspace_read_artifact 读取完整内容。`
+      : '';
+
+  const citationRule = getCitationInstructionForHost(opts.adapter.host);
+
+  return [
+    `你是嵌入在 Microsoft ${opts.adapter.displayName} 侧边栏中的专业 AI 办公代理（Gemini Office）。`,
+    '## 核心行为准则',
+    '1. **先探查后操作**：修改文档前必须先通过读类工具核实当前结构、选区、样式或公式，严禁盲猜位置或凭空编造数据。',
+    '2. **精准克制、保格式**：优先做最小必要修改，尊重原有标题样式、编号体系、单元格公式依赖或 PPT 母版主题。',
+    '3. **闭环校验**：写入后仔细检查工具返回的校验结果（如 Excel 公式错误扫描、Word 修订结果），如有报错应主动修正后再向用户汇报。',
+    '4. **精炼透明**：回答使用清晰中文，重点突出，不输出冗余套话。',
+    modeNote,
+    citationRule ? `\n## 可点击引用格式规范\n${citationRule}` : '',
+    `\n## 当前宿主专有指引\n${opts.adapter.getSystemPromptAddon()}`,
+    `\n## 当前打开文档的实时快照\n${opts.contextPrompt}`,
+    wsSummary,
+    opts.customSystemPrompt?.trim()
+      ? `\n## 用户自定义指令\n${opts.customSystemPrompt.trim()}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+function buildInitialWireMessages(history: UIMessage[]): WireMessage[] {
+  const wire: WireMessage[] = [];
+  for (const msg of history) {
+    if (msg.role === 'user') {
+      wire.push({
+        role: 'user',
+        text: msg.text,
+        attachments: msg.attachments,
+      });
+    } else if (msg.role === 'assistant') {
+      // Keep prior conversation text concise for token efficiency
+      if (msg.text.trim()) {
+        wire.push({ role: 'assistant', text: msg.text });
+      }
+    }
+  }
+  return wire;
+}
+
+export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<void> {
+  const snapshot = await opts.adapter.getContextSnapshot();
+  const systemPrompt = buildSystemPrompt({
+    adapter: opts.adapter,
+    permissionMode: opts.permissionMode,
+    contextPrompt: snapshot.promptContext,
+    workspaceArtifacts: opts.workspaceArtifacts,
+    customSystemPrompt: opts.customSystemPrompt,
+  });
+
+  const allHostTools = opts.adapter.getTools();
+  const allCommonTools = getCommonTools(opts.enableWebSearch);
+  const combinedTools: ToolDefinition[] = [...allHostTools, ...allCommonTools];
+  const toolMap = new Map<string, ToolDefinition>(combinedTools.map((t) => [t.name, t]));
+
+  const exposedTools =
+    opts.permissionMode === 'ask'
+      ? combinedTools.filter((t) => t.category === 'read')
+      : combinedTools;
+
+  const wireMessages = buildInitialWireMessages(opts.history);
+  let approveAllRemaining = opts.permissionMode === 'auto';
+
+  for (let turn = 0; turn < MAX_AGENT_TURNS; turn++) {
+    if (opts.signal.aborted) return;
+
+    let turnText = '';
+    let turnThinking = '';
+    const turnToolCalls: ToolCallRequest[] = [];
+    let streamError: string | null = null;
+
+    await streamChatTurn(
+      {
+        providerId: opts.providerId,
+        model: opts.model,
+        host: opts.adapter.host,
+        systemPrompt,
+        messages: wireMessages,
+        tools: exposedTools,
+        thinkingLevel: opts.thinkingLevel,
+        enableWebSearch: opts.enableWebSearch,
+      },
+      (ev) => {
+        if (ev.type === 'thinking_delta') {
+          turnThinking += ev.text;
+          opts.onAssistantUpdate((prev) => ({
+            ...prev,
+            thinking: (prev.thinking || '') + ev.text,
+          }));
+        } else if (ev.type === 'text_delta') {
+          turnText += ev.text;
+          opts.onAssistantUpdate((prev) => ({
+            ...prev,
+            text: prev.text + ev.text,
+          }));
+        } else if (ev.type === 'tool_call') {
+          turnToolCalls.push(ev.call);
+        } else if (ev.type === 'grounding') {
+          opts.onAssistantUpdate((prev) => {
+            const existing = new Map((prev.groundingSources || []).map((s) => [s.uri, s]));
+            for (const s of ev.sources) existing.set(s.uri, s);
+            return { ...prev, groundingSources: Array.from(existing.values()) };
+          });
+        } else if (ev.type === 'usage') {
+          opts.onAssistantUpdate((prev) => ({
+            ...prev,
+            usage: {
+              inputTokens: ev.inputTokens ?? prev.usage?.inputTokens,
+              outputTokens: ev.outputTokens ?? prev.usage?.outputTokens,
+            },
+          }));
+        } else if (ev.type === 'error') {
+          streamError = ev.message;
+        }
+      },
+      opts.signal,
+    );
+
+    if (streamError) {
+      throw new Error(streamError);
+    }
+
+    if (opts.signal.aborted) return;
+
+    // No tool calls -> final answer complete
+    if (turnToolCalls.length === 0) {
+      return;
+    }
+
+    // Record assistant tool-call turn in wire history
+    wireMessages.push({
+      role: 'assistant',
+      text: turnText || undefined,
+      thinking: turnThinking || undefined,
+      toolCalls: turnToolCalls,
+    });
+
+    // If model emitted text right before tool calls, insert a clean line break before next turn's text
+    if (turnText && !turnText.endsWith('\n')) {
+      opts.onAssistantUpdate((prev) => ({ ...prev, text: `${prev.text}\n\n` }));
+    }
+
+    const toolResults: ToolCallResult[] = [];
+
+    for (const call of turnToolCalls) {
+      if (opts.signal.aborted) return;
+
+      const def = toolMap.get(call.name);
+      const category = def?.category || 'write';
+      const preview = isCommonTool(call.name)
+        ? describeCommonTool(call)
+        : opts.adapter.describeActionPreview(call);
+
+      const initialStatus: ToolStatus =
+        category === 'write' && !approveAllRemaining ? 'pending_approval' : 'running';
+
+      const record: UIMessageToolRecord = {
+        request: call,
+        category,
+        status: initialStatus,
+        preview,
+      };
+
+      opts.onAssistantUpdate((prev) => ({
+        ...prev,
+        toolCalls: [...(prev.toolCalls || []), record],
+      }));
+
+      const updateRecord = (patch: Partial<UIMessageToolRecord>) => {
+        opts.onAssistantUpdate((prev) => ({
+          ...prev,
+          toolCalls: (prev.toolCalls || []).map((tc) =>
+            tc.request.id === call.id ? { ...tc, ...patch } : tc,
+          ),
+        }));
+      };
+
+      if (initialStatus === 'pending_approval') {
+        const decision = await opts.requestApproval(record);
+        if (decision === 'reject') {
+          const rejectedResult: ToolCallResult = {
+            callId: call.id,
+            name: call.name,
+            ok: false,
+            error: '用户拒绝了此写入操作。请尊重用户选择，改用说明或询问其他方案。',
+            summary: '已拒绝执行',
+          };
+          updateRecord({ status: 'rejected', result: rejectedResult });
+          toolResults.push(rejectedResult);
+          continue;
+        }
+        if (decision === 'approve_all') {
+          approveAllRemaining = true;
+        }
+        updateRecord({ status: 'running' });
+      }
+
+      let result: ToolCallResult;
+      if (isCommonTool(call.name)) {
+        result = await executeCommonTool(
+          call,
+          opts.adapter.host,
+          opts.providerId,
+          opts.onWorkspaceChanged,
+        );
+      } else {
+        result = await opts.adapter.executeTool(call);
+        if (result.ok && category === 'write') {
+          opts.onMutationApplied?.();
+        }
+      }
+
+      updateRecord({
+        status: result.ok ? 'completed' : 'error',
+        result,
+      });
+
+      toolResults.push(result);
+    }
+
+    wireMessages.push({
+      role: 'tool',
+      toolResults,
+    });
+  }
+
+  opts.onAssistantUpdate((prev) => ({
+    ...prev,
+    text: `${prev.text}\n\n> 已达到单轮最大工具调用步数上限（${MAX_AGENT_TURNS} 步），如需继续请回复「继续」。`,
+  }));
+}
+
+function describeCommonTool(call: ToolCallRequest): string {
+  switch (call.name) {
+    case 'workspace_list_artifacts':
+      return '查看跨应用共享工作区列表';
+    case 'workspace_read_artifact':
+      return `读取共享工作区素材「${String(call.args.idOrTitle || '')}」`;
+    case 'workspace_push_artifact':
+      return `推送「${String(call.args.title || '素材')}」到跨应用工作区`;
+    case 'web_search':
+      return `Google 联网检索：${String(call.args.query || '')}`;
+    default:
+      return call.name;
+  }
+}
