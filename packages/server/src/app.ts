@@ -31,6 +31,15 @@ import {
   upsertArtifact,
   type UpsertArtifactInput,
 } from './workspace/store.js';
+import {
+  deleteConversation,
+  getConversation,
+  isValidConversationId,
+  listConversations,
+  saveConversation,
+  type SaveConversationInput,
+} from './conversations/store.js';
+import { pickLocalFolder } from './system/pickFolder.js';
 import { buildNativeSlidesBase64, parsePptxTheme } from './ooxml/pptEngine.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -104,14 +113,45 @@ export function createApp(): Hono {
     }
   };
 
-  app.use(
-    '/api/*',
-    cors({
-      origin: '*',
-      allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-      allowHeaders: ['Content-Type', 'Authorization'],
-    }),
-  );
+  const corsMiddleware = cors({
+    origin: '*',
+    allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    allowHeaders: ['Content-Type', 'Authorization'],
+  });
+  let folderPickerInFlight = false;
+  const LOCAL_ONLY_PATHS = new Set(['/api/config/key', '/api/system/pick-folder']);
+
+  const validateLocalSameOrigin = (headers: {
+    fetchSite?: string;
+    origin?: string;
+  }): string | null => {
+    if (headers.fetchSite && headers.fetchSite.toLowerCase() === 'cross-site') {
+      return 'Cross-site access denied';
+    }
+    if (headers.origin) {
+      try {
+        const hostname = new URL(headers.origin).hostname;
+        if (
+          hostname !== 'localhost' &&
+          hostname !== '127.0.0.1' &&
+          hostname !== '::1' &&
+          hostname !== '[::1]'
+        ) {
+          return 'Origin not allowed';
+        }
+      } catch {
+        return 'Invalid origin';
+      }
+    }
+    return null;
+  };
+
+  app.use('/api/*', (c, next) => {
+    if (LOCAL_ONLY_PATHS.has(c.req.path)) {
+      return next();
+    }
+    return corsMiddleware(c, next);
+  });
 
   // Health check
   app.get('/api/health', (c) => {
@@ -131,9 +171,134 @@ export function createApp(): Hono {
   });
 
   app.put('/api/config', async (c) => {
-    const patch = (await c.req.json()) as SaveConfigPatch;
-    const saved = saveConfig(patch);
-    return c.json(toPublicConfig(saved));
+    try {
+      const patch = (await c.req.json()) as SaveConfigPatch;
+      const saved = saveConfig(patch);
+      return c.json(toPublicConfig(saved));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ ok: false, error: message }, 400);
+    }
+  });
+
+  // Reveal a saved provider API key only to same-origin / localhost callers
+  app.get('/api/config/key', (c) => {
+    const denied = validateLocalSameOrigin({
+      fetchSite: c.req.header('sec-fetch-site'),
+      origin: c.req.header('origin'),
+    });
+    if (denied) {
+      return c.json({ ok: false, error: denied }, 403);
+    }
+
+    const providerId = c.req.query('providerId')?.trim();
+    if (!providerId) {
+      return c.json({ ok: false, error: 'Missing providerId' }, 400);
+    }
+
+    const config = loadConfig();
+    const found = config.providers.find((p) => p.id === providerId);
+    if (!found) {
+      return c.json({ ok: false, error: 'Provider not found' }, 404);
+    }
+
+    c.header('Cache-Control', 'no-store');
+    return c.json({ ok: true, providerId: found.id, apiKey: found.apiKey || '' });
+  });
+
+  // Open native OS folder picker for selecting local conversation storage directory
+  app.post('/api/system/pick-folder', async (c) => {
+    const denied = validateLocalSameOrigin({
+      fetchSite: c.req.header('sec-fetch-site'),
+      origin: c.req.header('origin'),
+    });
+    if (denied) {
+      return c.json({ ok: false, error: denied }, 403);
+    }
+    if (folderPickerInFlight) {
+      return c.json({ ok: false, error: '文件夹选择窗口已打开，请先完成选择' }, 409);
+    }
+
+    let initialDir: string | undefined;
+    try {
+      const body = (await c.req.json()) as { initialDir?: string };
+      if (typeof body?.initialDir === 'string') {
+        initialDir = body.initialDir;
+      }
+    } catch {
+      // Allow empty body
+    }
+
+    folderPickerInFlight = true;
+    try {
+      const result = await pickLocalFolder(initialDir);
+      return c.json({ ok: true, canceled: result.canceled, path: result.path });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ ok: false, error: message }, 500);
+    } finally {
+      folderPickerInFlight = false;
+    }
+  });
+
+  // Local conversation history endpoints
+  app.get('/api/conversations', (c) => {
+    const hostParam = c.req.query('host') as OfficeHostType | undefined;
+    const q = c.req.query('q');
+    const validHost =
+      hostParam && ['word', 'excel', 'powerpoint', 'browser'].includes(hostParam)
+        ? hostParam
+        : undefined;
+    const result = listConversations({ host: validHost, query: q });
+    return c.json({ ok: true, dir: result.dir, conversations: result.conversations });
+  });
+
+  app.get('/api/conversations/:id', (c) => {
+    const id = c.req.param('id');
+    if (!isValidConversationId(id)) {
+      return c.json({ ok: false, error: '无效的会话 ID' }, 400);
+    }
+    const conversation = getConversation(id);
+    if (!conversation) {
+      return c.json({ ok: false, error: '未找到该会话' }, 404);
+    }
+    return c.json({ ok: true, conversation });
+  });
+
+  app.put('/api/conversations/:id', async (c) => {
+    const id = c.req.param('id');
+    if (!isValidConversationId(id)) {
+      return c.json({ ok: false, error: '无效的会话 ID' }, 400);
+    }
+    try {
+      const body = (await c.req.json()) as Partial<SaveConversationInput>;
+      if (!Array.isArray(body.messages)) {
+        return c.json({ ok: false, error: 'messages 必须是数组' }, 400);
+      }
+      const saved = saveConversation({
+        id,
+        title: body.title,
+        host: body.host || 'browser',
+        model: body.model,
+        messages: body.messages,
+      });
+      return c.json({ ok: true, conversation: saved });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ ok: false, error: message }, 400);
+    }
+  });
+
+  app.delete('/api/conversations/:id', (c) => {
+    const id = c.req.param('id');
+    if (!isValidConversationId(id)) {
+      return c.json({ ok: false, error: '无效的会话 ID' }, 400);
+    }
+    const deleted = deleteConversation(id);
+    if (!deleted) {
+      return c.json({ ok: false, error: '未找到该会话' }, 404);
+    }
+    return c.json({ ok: true, deleted: true });
   });
 
   // Dynamic model discovery

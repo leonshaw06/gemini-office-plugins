@@ -1,18 +1,22 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  Copy,
   Check,
+  ChevronDown,
+  Copy,
   Globe,
   HelpCircle,
+  History,
   Layers,
   Loader2,
+  Lock,
   MessageSquareText,
   Paperclip,
   Plus,
-  RefreshCw,
   RotateCcw,
   Send,
   Settings,
+  Shield,
+  ShieldAlert,
   Sparkles,
   Square,
   Wand2,
@@ -23,6 +27,7 @@ import {
   type AppConfigPublic,
   type AttachmentItem,
   type CitationTarget,
+  type ConversationSummary,
   type PendingCommentItem,
   type PendingQuoteItem,
   type PermissionMode,
@@ -31,10 +36,14 @@ import {
   type WorkspaceArtifact,
 } from '@gemini-office/shared';
 import {
+  deleteConversation,
   fetchConfig,
+  getConversation,
+  listConversations,
   listWorkspaceArtifacts,
   reportSelectionState,
   saveConfig,
+  saveConversation,
   subscribeBubbleActions,
 } from '../core/api';
 import {
@@ -49,6 +58,7 @@ import { ExecutionTracePanel } from './components/ExecutionTracePanel';
 import { ModelPickerPopover } from './components/ModelPickerPopover';
 import { PendingCommentsTray } from './components/PendingCommentsTray';
 import { MessageQuotesBlock, PendingQuotesTray } from './components/PendingQuotesTray';
+import { HistoryDrawer } from './components/HistoryDrawer';
 import { SettingsModal } from './components/SettingsModal';
 import { WorkspaceDrawer } from './components/WorkspaceDrawer';
 
@@ -57,6 +67,18 @@ interface AppProps {
 }
 
 const MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024; // 12 MB
+const MAX_TEXTAREA_HEIGHT_PX = 180;
+
+const PERMISSION_MODE_OPTIONS: ReadonlyArray<{
+  id: PermissionMode;
+  label: string;
+  desc: string;
+  Icon: React.FC<{ className?: string }>;
+}> = [
+  { id: 'ask', label: '只读', desc: '仅读取与回答', Icon: Lock },
+  { id: 'review', label: '确认', desc: '写入前预览批准', Icon: Shield },
+  { id: 'auto', label: '自动', desc: '自动执行读写', Icon: ShieldAlert },
+];
 
 function getCommentsStorageKey(host: HostAdapter['host']): string {
   return `gemini-office:pending-comments:v1:${host}`;
@@ -135,8 +157,15 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
 
   const [showSettings, setShowSettings] = useState(false);
   const [showWorkspace, setShowWorkspace] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
+  const [historyItems, setHistoryItems] = useState<ConversationSummary[]>([]);
+  const [historyDir, setHistoryDir] = useState('');
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [showHelp, setShowHelp] = useState(false);
   const [showSkillsMenu, setShowSkillsMenu] = useState(false);
+  const [showPermissionMenu, setShowPermissionMenu] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [undoVersion, setUndoVersion] = useState(0);
   const [composerHighlight, setComposerHighlight] = useState(false);
@@ -146,6 +175,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const permissionMenuRef = useRef<HTMLDivElement | null>(null);
   const flushCommentEditRef = useRef<(() => PendingCommentItem[]) | null>(null);
   const lastReportedSelectionKeyRef = useRef<string | null>(null);
   const selectionInFlightRef = useRef(false);
@@ -161,6 +191,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     `tp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
   );
   const isStreamingRef = useRef(false);
+  const activeConversationIdRef = useRef<string | null>(null);
   const handleSendRef = useRef<
     (overrideText?: string, overrideMode?: PermissionMode, overrideQuote?: SelectionQuote) => Promise<void>
   >(async () => {});
@@ -183,6 +214,20 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       setWorkspaceArtifacts(list);
     } catch {
       // ignore if server still booting
+    }
+  }, []);
+
+  const refreshHistory = useCallback(async () => {
+    setLoadingHistory(true);
+    setHistoryError(null);
+    try {
+      const res = await listConversations();
+      setHistoryItems(res.conversations);
+      setHistoryDir(res.dir);
+    } catch (err) {
+      setHistoryError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingHistory(false);
     }
   }, []);
 
@@ -398,6 +443,51 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   useEffect(() => {
     isStreamingRef.current = isStreaming;
   }, [isStreaming]);
+
+  const syncTextareaHeight = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const nextHeight = Math.min(el.scrollHeight, MAX_TEXTAREA_HEIGHT_PX);
+    el.style.height = `${nextHeight}px`;
+    el.style.overflowY = el.scrollHeight > MAX_TEXTAREA_HEIGHT_PX ? 'auto' : 'hidden';
+  }, []);
+
+  useLayoutEffect(() => {
+    syncTextareaHeight();
+  }, [inputText, syncTextareaHeight]);
+
+  useEffect(() => {
+    window.addEventListener('resize', syncTextareaHeight);
+    return () => window.removeEventListener('resize', syncTextareaHeight);
+  }, [syncTextareaHeight]);
+
+  useEffect(() => {
+    if (!showPermissionMenu) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (permissionMenuRef.current && !permissionMenuRef.current.contains(e.target as Node)) {
+        setShowPermissionMenu(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowPermissionMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showPermissionMenu]);
+
+  const activePermissionOption = useMemo(
+    () =>
+      PERMISSION_MODE_OPTIONS.find((opt) => opt.id === permissionMode) ||
+      PERMISSION_MODE_OPTIONS[1]!,
+    [permissionMode],
+  );
 
   useEffect(() => {
     try {
@@ -740,6 +830,16 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       createdAt: Date.now(),
     };
 
+    const convId =
+      activeConversationIdRef.current ||
+      `conv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    if (!activeConversationIdRef.current) {
+      activeConversationIdRef.current = convId;
+      setActiveConversationId(convId);
+    }
+    const modelUsed = config.activeModel || activeProvider.defaultModel;
+    let finalAssistantMsg = assistantMsg;
+
     const nextHistory = [...messages, userMsg];
     setMessages([...nextHistory, assistantMsg]);
     if (isManualComposerSend) {
@@ -760,8 +860,10 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     abortRef.current = controller;
 
     const updateAssistant = (updater: (prev: UIMessage) => UIMessage) => {
+      finalAssistantMsg = updater(finalAssistantMsg);
+      const snapshot = finalAssistantMsg;
       setMessages((prev) =>
-        prev.map((m) => (m.id === assistantId ? updater(m) : m)),
+        prev.map((m) => (m.id === assistantId ? snapshot : m)),
       );
     };
 
@@ -775,7 +877,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       await runAgentConversationTurn({
         adapter,
         providerId: activeProvider.id,
-        model: config.activeModel || activeProvider.defaultModel,
+        model: modelUsed,
         permissionMode: effectiveMode,
         thinkingLevel: config.thinkingLevel,
         enableWebSearch: config.enableWebSearch,
@@ -801,6 +903,15 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       approvalResolversRef.current.clear();
       setIsStreaming(false);
       void refreshContext();
+      void saveConversation(convId, {
+        host: adapter.host,
+        model: modelUsed,
+        messages: [...nextHistory, finalAssistantMsg],
+      })
+        .then(() => refreshHistory())
+        .catch(() => {
+          // Non-fatal: keep active chat usable if disk write fails transiently
+        });
     }
   };
 
@@ -842,6 +953,8 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             type="button"
             onClick={() => {
               if (isStreaming) handleStop();
+              activeConversationIdRef.current = null;
+              setActiveConversationId(null);
               setMessages([]);
               setPendingQuotes([]);
               setQuotesTrayExpanded(false);
@@ -850,6 +963,18 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             className="p-1 rounded-md text-black hover:bg-slate-100 cursor-pointer"
           >
             <Plus className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setShowHistory(true);
+              void refreshHistory();
+            }}
+            title="历史对话"
+            className="p-1 rounded-md text-black hover:bg-slate-100 cursor-pointer"
+          >
+            <History className="w-4 h-4" />
           </button>
 
           <button
@@ -865,6 +990,11 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
               </span>
             )}
           </button>
+
+          <span
+            className="mx-0.5 h-3.5 w-px bg-slate-200 shrink-0"
+            aria-hidden="true"
+          />
 
           <button
             type="button"
@@ -885,7 +1015,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
           </button>
         </div>
 
-        <div className="flex items-center justify-end min-w-0 flex-1">
+        <div className="flex items-center justify-end gap-1.5 min-w-0 flex-1">
           {config && (
             <ModelPickerPopover
               config={config}
@@ -899,57 +1029,20 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
         </div>
       </header>
 
-      {/* Context & Permission Mode Strip */}
-      <div className="shrink-0 bg-white border-b border-slate-200 pl-3 pr-6 py-1.5 flex items-center justify-between gap-2">
-        <button
-          type="button"
-          onClick={() => {
-            void refreshContext();
-            void syncLiveSelection('manual');
-          }}
-          title="点击刷新当前文档上下文"
-          className="min-w-0 flex items-center gap-1.5 text-[13px] text-black hover:underline cursor-pointer truncate"
-        >
-          <RefreshCw className="w-3.5 h-3.5 text-black shrink-0" />
-          <span className="truncate">{contextSnap.badge}</span>
-        </button>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          {undoState.canUndo && (
-            <button
-              type="button"
-              onClick={() => void handleUndoMutation()}
-              title={undoState.label || '回退上一次 AI 修改'}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-300 text-black hover:bg-amber-100 text-[12.5px] font-medium cursor-pointer"
-            >
-              <RotateCcw className="w-3 h-3" />
-              撤销
-            </button>
-          )}
-          <div className="inline-flex rounded-md bg-slate-100 p-0.5 border border-slate-300 text-[12.5px]">
-            {(
-              [
-                { id: 'ask', label: '只读' },
-                { id: 'review', label: '确认' },
-                { id: 'auto', label: '自动' },
-              ] as const
-            ).map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => setPermissionMode(m.id)}
-                className={`px-2 py-0.5 rounded font-medium cursor-pointer transition-colors ${
-                  permissionMode === m.id
-                    ? 'bg-white text-black shadow-xs font-semibold'
-                    : 'text-black hover:bg-white/60'
-                }`}
-              >
-                {m.label}
-              </button>
-            ))}
-          </div>
+      {/* Conditional Undo Bar */}
+      {undoState.canUndo && (
+        <div className="shrink-0 bg-white border-b border-slate-200 pl-3 pr-6 py-1.5 flex items-center justify-end">
+          <button
+            type="button"
+            onClick={() => void handleUndoMutation()}
+            title={undoState.label || '回退上一次 AI 修改'}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-300 text-black hover:bg-amber-100 text-[12.5px] font-medium cursor-pointer"
+          >
+            <RotateCcw className="w-3 h-3" />
+            撤销
+          </button>
         </div>
-      </div>
+      )}
 
       {/* Missing API Key Banner */}
       {config && activeProvider && !activeProvider.hasApiKey && (
@@ -1199,7 +1292,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
         )}
 
         <div
-          className={`rounded-xl border bg-white transition-all overflow-hidden ${
+          className={`rounded-xl border bg-white transition-all ${
             composerHighlight
               ? 'border-blue-500 ring-2 ring-blue-200'
               : 'border-slate-300 focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-100'
@@ -1207,7 +1300,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
         >
           <textarea
             ref={textareaRef}
-            rows={2}
+            rows={1}
             value={inputText}
             onFocus={() => void syncLiveSelection('focus')}
             onChange={(e) => setInputText(e.target.value)}
@@ -1219,15 +1312,17 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             }}
             placeholder={
               pendingComments.length > 0
-                ? `补充总体说明（可选，直接按 Enter 或点击发送提交全部 ${pendingComments.length} 条评论）...`
+                ? `补充说明，Enter 提交 ${pendingComments.length} 条评论，Shift+Enter 换行`
                 : pendingQuotes.length > 0
-                  ? `已引用 ${pendingQuotes.length} 处内容，输入问题或修改指令（Enter 发送）...`
-                  : `向 Gemini ${adapter.displayName} 下达指令（可拖入 PDF / 截图，Enter 发送）...`
+                  ? `已引用 ${pendingQuotes.length} 处，Enter 发送，Shift+Enter 换行`
+                  : '输入指令，Enter 发送，Shift+Enter 换行'
             }
-            className="w-full px-2.5 pt-2 pb-1 bg-transparent text-[13px] text-black placeholder:text-neutral-600 focus:outline-none resize-none"
+            className={`block w-full min-h-[42px] rounded-t-xl px-2.5 pt-2.5 pb-2 bg-transparent text-[13px] leading-[22px] text-black placeholder:text-neutral-600 focus:outline-none resize-none overflow-y-hidden ${
+              inputText ? '' : 'whitespace-nowrap'
+            }`}
           />
-          <div className="px-2 pb-1.5 flex items-center justify-between gap-1.5">
-            <div className="flex items-center gap-0.5 min-w-0 flex-1">
+          <div className="px-2.5 pt-1 pb-2 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0 flex-1">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -1265,7 +1360,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                 type="button"
                 onClick={() => void handleToggleWebSearch()}
                 title="切换 Google 联网检索"
-                className={`ml-0.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[12.5px] font-medium cursor-pointer shrink-0 border transition-colors ${
+                className={`h-[26px] inline-flex items-center gap-1 px-2 rounded-md text-[12px] font-medium cursor-pointer shrink-0 border transition-colors ${
                   config?.enableWebSearch
                     ? 'bg-blue-100 border-blue-400 text-black'
                     : 'bg-white border-slate-300 text-black hover:bg-slate-100'
@@ -1274,13 +1369,83 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                 <Globe className="w-3.5 h-3.5" />
                 <span>联网</span>
               </button>
+
+              <div ref={permissionMenuRef} className="relative shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowPermissionMenu((v) => !v)}
+                  aria-haspopup="listbox"
+                  aria-expanded={showPermissionMenu}
+                  title={`权限模式：${activePermissionOption.label}（${activePermissionOption.desc}）`}
+                  className={`h-[26px] inline-flex items-center gap-1 px-1.5 rounded-md border text-black text-[12px] font-medium cursor-pointer transition-colors whitespace-nowrap ${
+                    permissionMode === 'auto'
+                      ? 'border-amber-300 bg-amber-50 hover:bg-amber-100'
+                      : 'border-slate-300 bg-white hover:bg-slate-100'
+                  }`}
+                >
+                  <activePermissionOption.Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span>{activePermissionOption.label}</span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-black shrink-0 transition-transform ${
+                      showPermissionMenu ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                {showPermissionMenu && (
+                  <div
+                    role="listbox"
+                    aria-label="权限模式"
+                    className="absolute left-0 bottom-full mb-1.5 min-w-[168px] bg-white rounded-lg border border-slate-300 shadow-xl z-40 py-1 text-black"
+                  >
+                    {PERMISSION_MODE_OPTIONS.map((opt) => {
+                      const selected = permissionMode === opt.id;
+                      const OptionIcon = opt.Icon;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="option"
+                          aria-selected={selected}
+                          onClick={() => {
+                            setPermissionMode(opt.id);
+                            setShowPermissionMenu(false);
+                          }}
+                          className={`w-full px-2.5 py-1.5 text-left flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                            opt.id === 'auto'
+                              ? selected
+                                ? 'bg-amber-50'
+                                : 'hover:bg-amber-50/70'
+                              : selected
+                                ? 'bg-slate-100'
+                                : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <OptionIcon className="w-4 h-4 text-slate-700 shrink-0" />
+                            <div className="min-w-0">
+                              <div className="text-[12.5px] font-medium text-black leading-tight">
+                                {opt.label}
+                              </div>
+                              <div className="text-[11px] text-slate-500 leading-tight mt-0.5">
+                                {opt.desc}
+                              </div>
+                            </div>
+                          </div>
+                          {selected && <Check className="w-3.5 h-3.5 text-black shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
 
             {isStreaming ? (
               <button
                 type="button"
                 onClick={handleStop}
-                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md border border-transparent bg-rose-600 hover:bg-rose-700 text-white text-[12.5px] font-medium cursor-pointer shrink-0"
+                className="h-[26px] inline-flex items-center gap-1 px-2.5 rounded-md border border-transparent bg-rose-600 hover:bg-rose-700 text-white text-[12px] font-medium cursor-pointer shrink-0"
               >
                 <Square className="w-3.5 h-3.5 fill-current" />
                 <span>停止</span>
@@ -1294,7 +1459,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                   attachments.length === 0 &&
                   pendingComments.length === 0
                 }
-                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md border border-transparent bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:text-black text-white text-[12.5px] font-medium cursor-pointer shrink-0 transition-colors"
+                className="h-[26px] inline-flex items-center gap-1 px-2.5 rounded-md border border-transparent bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:text-black text-white text-[12px] font-medium cursor-pointer shrink-0 transition-colors"
               >
                 <Send className="w-3.5 h-3.5" />
                 <span>
@@ -1358,7 +1523,47 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
           onClose={() => setShowSettings(false)}
           onSaved={(next) => {
             setConfig(next);
+            void refreshHistory();
           }}
+        />
+      )}
+
+      {showHistory && (
+        <HistoryDrawer
+          host={adapter.host}
+          items={historyItems}
+          storageDir={historyDir}
+          activeConversationId={activeConversationId}
+          loading={loadingHistory}
+          error={historyError}
+          onRefresh={refreshHistory}
+          onSelect={async (id) => {
+            try {
+              const rec = await getConversation(id);
+              if (isStreaming) handleStop();
+              activeConversationIdRef.current = rec.id;
+              setActiveConversationId(rec.id);
+              setMessages(rec.messages);
+              setShowHistory(false);
+            } catch (err) {
+              setHistoryError(err instanceof Error ? err.message : String(err));
+            }
+          }}
+          onDelete={async (id) => {
+            try {
+              await deleteConversation(id);
+              if (activeConversationIdRef.current === id) {
+                activeConversationIdRef.current = null;
+                setActiveConversationId(null);
+                setMessages([]);
+              }
+              await refreshHistory();
+            } catch (err) {
+              setHistoryError(err instanceof Error ? err.message : String(err));
+            }
+          }}
+          onOpenSettings={() => setShowSettings(true)}
+          onClose={() => setShowHistory(false)}
         />
       )}
 

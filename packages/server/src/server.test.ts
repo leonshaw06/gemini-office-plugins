@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from './app.js';
+import { resolveConversationsDir } from './config/store.js';
 import { buildNativeSlidesBase64, parsePptxTheme } from './ooxml/pptEngine.js';
 
 test('GET /api/health returns ok status', async () => {
@@ -23,6 +24,41 @@ test('GET /api/config returns masked provider list', async () => {
   assert.ok(json.activeProviderId);
   assert.ok(json.providers.length >= 3);
   assert.equal('apiKey' in (json.providers[0] as Record<string, unknown>), false);
+});
+
+test('GET /api/config/key restricts origins and avoids fallback leaks', async () => {
+  const app = createApp();
+
+  // Cross-origin website must be rejected without wildcard CORS header
+  const evilRes = await app.request('/api/config/key?providerId=gemini-official', {
+    headers: { Origin: 'https://evil.example' },
+  });
+  assert.equal(evilRes.status, 403);
+  assert.equal(evilRes.headers.get('access-control-allow-origin'), null);
+
+  // Cross-site fetch metadata must be rejected
+  const crossSiteRes = await app.request('/api/config/key?providerId=gemini-official', {
+    headers: { 'Sec-Fetch-Site': 'cross-site' },
+  });
+  assert.equal(crossSiteRes.status, 403);
+
+  // Unknown provider must return 404 instead of falling back to providers[0]
+  const missingRes = await app.request('/api/config/key?providerId=does-not-exist', {
+    headers: { Origin: 'https://localhost:3443' },
+  });
+  assert.equal(missingRes.status, 404);
+
+  // Localhost origin succeeds with Cache-Control: no-store
+  const okRes = await app.request('/api/config/key?providerId=gemini-official', {
+    headers: { Origin: 'https://localhost:3443' },
+  });
+  assert.equal(okRes.status, 200);
+  assert.equal(okRes.headers.get('cache-control'), 'no-store');
+  assert.equal(okRes.headers.get('access-control-allow-origin'), null);
+  const okJson = (await okRes.json()) as { ok: boolean; providerId: string; apiKey: string };
+  assert.equal(okJson.ok, true);
+  assert.equal(okJson.providerId, 'gemini-official');
+  assert.equal(typeof okJson.apiKey, 'string');
 });
 
 test('PPTX buildNativeSlidesBase64 + parsePptxTheme round-trip preserves slide dimensions', async () => {
@@ -377,4 +413,88 @@ test('POST /api/selection/probe routes to single client, defers on multi-window 
   await reader2.cancel().catch(() => {});
   ac1.abort();
   ac2.abort();
+});
+
+test('conversation history endpoints support save/list/search/get/delete and validate IDs', async () => {
+  const app = createApp();
+  const id = 'conv_unit_test_history_1';
+
+  // Invalid IDs are rejected with 400
+  const badRes = await app.request('/api/conversations/bad!id');
+  assert.equal(badRes.status, 400);
+
+  // resolveConversationsDir handles custom paths and tilde expansion
+  const customPath = resolveConversationsDir('D:/Temp/GeminiChats');
+  assert.ok(customPath.toLowerCase().includes('geminichats'));
+  const defaultPath = resolveConversationsDir('');
+  assert.ok(defaultPath.endsWith('conversations'));
+
+  try {
+    const putRes = await app.request(`/api/conversations/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        host: 'word',
+        model: 'gemini-helium',
+        messages: [
+          { id: 'u1', role: 'user', text: '总结 Q4 合同违约条款', createdAt: 1700000000000 },
+          { id: 'a1', role: 'assistant', text: '主要风险如下……', createdAt: 1700000001000 },
+        ],
+      }),
+    });
+    assert.equal(putRes.status, 200);
+    const putJson = (await putRes.json()) as {
+      ok: boolean;
+      conversation: { id: string; title: string; messageCount: number };
+    };
+    assert.equal(putJson.ok, true);
+    assert.equal(putJson.conversation.id, id);
+    assert.equal(putJson.conversation.title, '总结 Q4 合同违约条款');
+    assert.equal(putJson.conversation.messageCount, 2);
+
+    const listRes = await app.request('/api/conversations?host=word&q=违约');
+    assert.equal(listRes.status, 200);
+    const listJson = (await listRes.json()) as {
+      ok: boolean;
+      dir: string;
+      conversations: Array<{ id: string }>;
+    };
+    assert.equal(listJson.ok, true);
+    assert.ok(listJson.dir.length > 0);
+    assert.ok(listJson.conversations.some((c) => c.id === id));
+
+    const getRes = await app.request(`/api/conversations/${id}`);
+    assert.equal(getRes.status, 200);
+    const getJson = (await getRes.json()) as {
+      ok: boolean;
+      conversation: { messages: Array<{ text: string }> };
+    };
+    assert.equal(getJson.conversation.messages.length, 2);
+    assert.equal(getJson.conversation.messages[1]?.text, '主要风险如下……');
+  } finally {
+    const delRes = await app.request(`/api/conversations/${id}`, { method: 'DELETE' });
+    assert.equal(delRes.status, 200);
+  }
+
+  const afterDel = await app.request(`/api/conversations/${id}`);
+  assert.equal(afterDel.status, 404);
+});
+
+test('POST /api/system/pick-folder blocks cross-origin and cross-site requests', async () => {
+  const app = createApp();
+
+  const evilRes = await app.request('/api/system/pick-folder', {
+    method: 'POST',
+    headers: { Origin: 'https://evil.example', 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  assert.equal(evilRes.status, 403);
+  assert.equal(evilRes.headers.get('access-control-allow-origin'), null);
+
+  const crossSiteRes = await app.request('/api/system/pick-folder', {
+    method: 'POST',
+    headers: { 'Sec-Fetch-Site': 'cross-site', 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  assert.equal(crossSiteRes.status, 403);
 });

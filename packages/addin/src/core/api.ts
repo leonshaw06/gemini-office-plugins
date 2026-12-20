@@ -2,6 +2,8 @@ import type {
   AppConfigPublic,
   BubbleActionEvent,
   ChatStreamRequest,
+  ConversationRecord,
+  ConversationSummary,
   GroundingSource,
   ModelInfo,
   OfficeHostType,
@@ -11,6 +13,7 @@ import type {
   SelectionProbeEvent,
   SelectionSyncReason,
   StreamEvent,
+  UIMessage,
   WorkspaceArtifact,
 } from '@gemini-office/shared';
 
@@ -21,6 +24,7 @@ export interface SaveConfigPayload {
   thinkingLevel?: AppConfigPublic['thinkingLevel'];
   enableWebSearch?: boolean;
   customSystemPrompt?: string;
+  chatHistoryDir?: string;
   providers?: Array<{
     id: string;
     name: string;
@@ -54,10 +58,100 @@ export async function saveConfig(patch: SaveConfigPayload): Promise<AppConfigPub
   return jsonOrThrow<AppConfigPublic>(res);
 }
 
+export async function fetchProviderApiKey(providerId: string): Promise<string> {
+  const res = await fetch(`/api/config/key?providerId=${encodeURIComponent(providerId)}`, {
+    cache: 'no-store',
+  });
+  const data = await jsonOrThrow<{ ok: boolean; apiKey: string }>(res);
+  return data.apiKey || '';
+}
+
+export async function pickLocalFolder(
+  initialDir?: string,
+): Promise<{ canceled: boolean; path: string | null }> {
+  const res = await fetch('/api/system/pick-folder', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ initialDir }),
+  });
+  const data = await jsonOrThrow<{ ok: boolean; canceled: boolean; path: string | null }>(res);
+  return { canceled: Boolean(data.canceled), path: data.path || null };
+}
+
+const MODELS_CACHE_KEY = 'gemini-office:models-cache:v1';
+
+export function loadCachedModels(): Record<string, ModelInfo[]> {
+  try {
+    const raw = localStorage.getItem(MODELS_CACHE_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw) as Record<string, ModelInfo[]>;
+  } catch {
+    return {};
+  }
+}
+
+export function saveCachedModels(providerId: string, models: ModelInfo[]): void {
+  try {
+    const map = loadCachedModels();
+    map[providerId] = models;
+    localStorage.setItem(MODELS_CACHE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export async function fetchModels(providerId: string): Promise<ModelInfo[]> {
   const res = await fetch(`/api/models?providerId=${encodeURIComponent(providerId)}`);
   const data = await jsonOrThrow<{ ok: boolean; models: ModelInfo[] }>(res);
   return data.models || [];
+}
+
+export async function listConversations(params?: {
+  host?: OfficeHostType;
+  q?: string;
+}): Promise<{ dir: string; conversations: ConversationSummary[] }> {
+  const qs = new URLSearchParams();
+  if (params?.host) qs.set('host', params.host);
+  if (params?.q) qs.set('q', params.q);
+  const query = qs.toString();
+  const res = await fetch(`/api/conversations${query ? `?${query}` : ''}`);
+  const data = await jsonOrThrow<{
+    ok: boolean;
+    dir: string;
+    conversations: ConversationSummary[];
+  }>(res);
+  return { dir: data.dir || '', conversations: data.conversations || [] };
+}
+
+export async function getConversation(id: string): Promise<ConversationRecord> {
+  const res = await fetch(`/api/conversations/${encodeURIComponent(id)}`);
+  const data = await jsonOrThrow<{ ok: boolean; conversation: ConversationRecord }>(res);
+  return data.conversation;
+}
+
+export async function saveConversation(
+  id: string,
+  payload: {
+    host: OfficeHostType;
+    model?: string;
+    title?: string;
+    messages: UIMessage[];
+  },
+): Promise<ConversationRecord> {
+  const res = await fetch(`/api/conversations/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await jsonOrThrow<{ ok: boolean; conversation: ConversationRecord }>(res);
+  return data.conversation;
+}
+
+export async function deleteConversation(id: string): Promise<void> {
+  const res = await fetch(`/api/conversations/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  await jsonOrThrow<{ ok: boolean }>(res);
 }
 
 export async function streamChatTurn(

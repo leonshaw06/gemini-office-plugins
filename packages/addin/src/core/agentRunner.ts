@@ -1,14 +1,15 @@
 import {
   getCitationInstructionForHost,
-  type AttachmentItem,
   type GroundingSource,
-  type PendingCommentItem,
   type PendingQuoteItem,
   type PermissionMode,
   type ThinkingLevel,
   type ToolCallRequest,
   type ToolCallResult,
   type ToolDefinition,
+  type ToolStatus,
+  type UIMessage,
+  type UIMessageToolRecord,
   type WireMessage,
   type WorkspaceArtifact,
 } from '@gemini-office/shared';
@@ -16,30 +17,7 @@ import { streamChatTurn } from './api';
 import { executeCommonTool, getCommonTools, isCommonTool } from './commonTools';
 import type { HostAdapter } from './hostAdapter';
 
-export type ToolStatus = 'pending_approval' | 'running' | 'completed' | 'rejected' | 'error';
-
-export interface UIMessageToolRecord {
-  request: ToolCallRequest;
-  category: 'read' | 'write';
-  status: ToolStatus;
-  preview: string;
-  result?: ToolCallResult;
-}
-
-export interface UIMessage {
-  id: string;
-  role: 'user' | 'assistant';
-  text: string;
-  quotes?: PendingQuoteItem[];
-  comments?: PendingCommentItem[];
-  thinking?: string;
-  attachments?: AttachmentItem[];
-  toolCalls?: UIMessageToolRecord[];
-  groundingSources?: GroundingSource[];
-  usage?: { inputTokens?: number; outputTokens?: number };
-  createdAt: number;
-  error?: string;
-}
+export type { ToolStatus, UIMessage, UIMessageToolRecord };
 
 export type ApprovalDecision = 'approve' | 'approve_all' | 'reject';
 

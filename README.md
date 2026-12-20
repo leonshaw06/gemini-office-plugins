@@ -29,11 +29,16 @@
   - 侧边栏与本地 Hub 通过实时选区桥接（`/api/selection`、`/api/bubble/events` SSE + `selection_probe`）协同，支持同一宿主多文档窗口活动探测；未发送的引用与评论草稿按宿主保存于 `sessionStorage`
 - **跨应用共享工作区（Cross-App Shared Workspace）**：
   - 在 Excel 中分析汇总后推送到共享工作区，切到 PowerPoint 或 Word 中直接 `@引用` 自动生成原生图表汇报页或配套报告
-- **可控安全与多模态**：
-  - 三档权限：`只读 Ask` | `确认 Review`（写入前弹出操作预览卡审批）| `自动 Auto`
-  - 紧凑顶栏设计：新建对话、共享工作区、设置、帮助，以及右上角向下展开的模型与思考深度选择器
-  - 拖入图片 / PDF / CSV / TXT 多模态附件提问、动态拉取可用模型列表、深度思考折叠展示、Google Search 联网检索开关
-  - 所有配置与 API Key 仅保存于本机 `~/.gemini-office/config.json`，支持 HTTP/HTTPS 网络代理
+- **本机历史对话持久化（支持自定义存储目录）**：
+  - 每轮对话结束（含手动停止或出错）自动按独立 JSON 文件（`<id>.json`，原子写入）保存至本机，默认路径 `~/.gemini-office/conversations`
+  - 可在「设置 → 会话存储」手动输入或通过原生文件夹选择按钮自定义目录（支持 `~` 开头，切换目录不会删除原目录中的历史文件）
+  - 顶部 **「历史对话」** 抽屉支持按标题/模型搜索、`当前应用 / 全部` 筛选、一键回看并续聊、单条删除，底部展示当前生效的存储路径
+- **可控安全、多模态与交互细节**：
+  - 顶部栏左侧精简为「新建对话 / 历史对话 / 共享工作区 | 设置 / 帮助」，去除冗余上下文状态文字，右侧模型选择器拥有更充足宽度
+  - **悬停式思考深度子菜单**：鼠标悬停在支持思考深度的模型上，右侧自适应弹出「思考深度」竖排菜单（超窄侧边栏自动降级为行内展开），默认以 `Gemini` / `OpenAI` / `Anthropic` 分组标签与两行模型名清晰展示
+  - **三档权限（置于输入框底栏「联网」旁）**：`只读`（锁）/ `确认`（盾牌）/ `自动`（警示盾牌 + 淡琥珀底色风险提醒），统一 `h-[26px]` 与 `8px` 等距布局；输入框默认单行（`Enter 发送，Shift+Enter 换行`），随输入自动增高至 `180px`
+  - **分级设置面板**：分为「模型接口 / 网络 / 会话存储 / 系统提示词」四组，冗长说明收敛到图标悬停提示；支持绿色对勾标识已配置接口、API Key 眼睛显隐切换（`GET /api/config/key`，仅限本机同源访问）、已配置 Key 后自动加载模型列表并支持模糊搜索（与顶栏共享缓存）、原生选文件夹按钮（`POST /api/system/pick-folder`，仅限本机同源访问）与自动增高系统提示词输入框
+  - 拖入图片 / PDF / CSV / TXT 多模态附件提问、深度思考折叠展示、Google Search 联网检索开关；所有配置与 API Key 仅保存于本机 `~/.gemini-office/config.json`，支持 HTTP/HTTPS 网络代理
 
 ---
 
@@ -43,8 +48,8 @@
 gemini-office-plugins/
 ├── packages/
 │   ├── shared/              # 共享类型定义、Citation 协议与工具契约
-│   ├── server/              # 本地 HTTPS Hub、多模型网关、SSE 选区桥接与 PPT 合成引擎
-│   └── addin/               # Office.js 任务窗格（React + Vite，Word/Excel/PPT 适配器与托盘组件）
+│   ├── server/              # 本地 HTTPS Hub、多模型网关、会话历史存储、原生目录选择、SSE 选区桥接与 PPT 合成引擎
+│   └── addin/               # Office.js 任务窗格（React + Vite，Word/Excel/PPT 适配器、历史抽屉与托盘组件）
 ├── native/
 │   └── windows-bubble/      # 原生 Windows 悬浮气泡伴侣源码（C# / WPF）与构建脚本
 ├── manifests/               # 生成的三端 Manifest 与 catalog/ 受信任目录副本
@@ -101,9 +106,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\autostart-windows.ps1 -Action
 1. 打开 **Word / Excel / PowerPoint** 任意文档
 2. 在顶部 **「开始 (Home)」** 选项卡最右侧找到 **「Gemini 助手」** 按钮并点击
 3. 首次使用点击侧边栏顶部齿轮图标 **「设置」**：
-   - 选择 **Google Gemini API** 或 **OpenAI 兼容接口 / Anthropic 兼容接口**（也可点击「新增接口」）
-   - 填写 API Key（以及可选的自定义 Base URL 和本地代理地址，如 `http://127.0.0.1:7890`）
-   - 点击 **「拉取可用模型列表」** 选择模型并保存，之后可在顶栏右侧模型选择器中快速切换模型与思考深度！
+   - 选择 **Google Gemini API** 或 **OpenAI 兼容接口 / Anthropic 兼容接口**（也可点击「+ 新增」）
+   - 填写 API Key（以及可选的自定义 Base URL 和本地代理地址，如 `http://127.0.0.1:7890`）；点击眼睛图标可查看或隐藏 Key
+   - 点击 **「刷新列表」** 拉取模型（已配置 Key 后打开设置会自动加载，支持模糊搜索选择），保存后可在顶栏右侧模型选择器中快速切换模型与悬停选择思考深度
+   - 如需更改历史对话保存位置，可在「会话存储 → 存储目录」点击右侧文件夹图标选择本机目录
 
 ---
 

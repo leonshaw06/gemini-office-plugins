@@ -95,6 +95,24 @@ export function loadConfig(): AppConfig {
   return config;
 }
 
+export function resolveConversationsDir(customDir?: string): string {
+  const trimmed = customDir?.trim();
+  if (!trimmed) {
+    return path.join(CONFIG_DIR, 'conversations');
+  }
+  const expanded =
+    trimmed === '~'
+      ? os.homedir()
+      : trimmed.startsWith('~/') || trimmed.startsWith('~\\')
+        ? path.join(os.homedir(), trimmed.slice(2))
+        : trimmed;
+  return path.resolve(expanded);
+}
+
+export function getConversationsDir(): string {
+  return resolveConversationsDir(loadConfig().chatHistoryDir);
+}
+
 export interface SaveConfigPatch {
   activeProviderId?: string;
   activeModel?: string;
@@ -102,6 +120,7 @@ export interface SaveConfigPatch {
   thinkingLevel?: AppConfig['thinkingLevel'];
   enableWebSearch?: boolean;
   customSystemPrompt?: string;
+  chatHistoryDir?: string;
   providers?: Array<
     Omit<ProviderProfile, 'apiKey'> & {
       apiKey?: string;
@@ -135,6 +154,27 @@ export function saveConfig(patch: SaveConfigPatch): AppConfig {
     });
   }
 
+  let nextChatHistoryDir = current.chatHistoryDir;
+  if (patch.chatHistoryDir !== undefined) {
+    const trimmedDir = patch.chatHistoryDir.trim();
+    if (!trimmedDir) {
+      nextChatHistoryDir = undefined;
+    } else {
+      const resolved = resolveConversationsDir(trimmedDir);
+      try {
+        fs.mkdirSync(resolved, { recursive: true });
+        if (!fs.statSync(resolved).isDirectory()) {
+          throw new Error('路径不是文件夹');
+        }
+        fs.accessSync(resolved, fs.constants.R_OK | fs.constants.W_OK);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(`会话存储目录无效或不可写（${resolved}）：${msg}`);
+      }
+      nextChatHistoryDir = trimmedDir;
+    }
+  }
+
   const next: AppConfig = {
     activeProviderId: patch.activeProviderId ?? current.activeProviderId,
     activeModel: patch.activeModel ?? current.activeModel,
@@ -144,6 +184,7 @@ export function saveConfig(patch: SaveConfigPatch): AppConfig {
     enableWebSearch: patch.enableWebSearch ?? current.enableWebSearch,
     customSystemPrompt:
       patch.customSystemPrompt !== undefined ? patch.customSystemPrompt : current.customSystemPrompt,
+    chatHistoryDir: nextChatHistoryDir,
   };
 
   if (!next.providers.some((p) => p.id === next.activeProviderId)) {
@@ -184,6 +225,7 @@ export function toPublicConfig(config: AppConfig): AppConfigPublic {
     thinkingLevel: config.thinkingLevel,
     enableWebSearch: config.enableWebSearch,
     customSystemPrompt: config.customSystemPrompt,
+    chatHistoryDir: config.chatHistoryDir,
   };
 }
 

@@ -29,6 +29,7 @@ export interface AppConfig {
   thinkingLevel: ThinkingLevel;
   enableWebSearch: boolean;
   customSystemPrompt?: string;
+  chatHistoryDir?: string;
 }
 
 export interface AppConfigPublic extends Omit<AppConfig, 'providers'> {
@@ -267,4 +268,43 @@ export interface BubbleActionEvent {
     text: string;
   };
   createdAt: number;
+}
+
+export type ToolStatus = 'pending_approval' | 'running' | 'completed' | 'rejected' | 'error';
+
+export interface UIMessageToolRecord {
+  request: ToolCallRequest;
+  category: 'read' | 'write';
+  status: ToolStatus;
+  preview: string;
+  result?: ToolCallResult;
+}
+
+export interface UIMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  quotes?: PendingQuoteItem[];
+  comments?: PendingCommentItem[];
+  thinking?: string;
+  attachments?: AttachmentItem[];
+  toolCalls?: UIMessageToolRecord[];
+  groundingSources?: GroundingSource[];
+  usage?: { inputTokens?: number; outputTokens?: number };
+  createdAt: number;
+  error?: string;
+}
+
+export interface ConversationSummary {
+  id: string;
+  title: string;
+  host: OfficeHostType;
+  messageCount: number;
+  model?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ConversationRecord extends ConversationSummary {
+  messages: UIMessage[];
 }
