@@ -174,6 +174,10 @@ function extractQuoteIds(segments: ComposerSegment[]): string[] {
   return ids;
 }
 
+function isSegmentsEmpty(plainText: string, quoteIds: string[]): boolean {
+  return quoteIds.length === 0 && plainText.replace(/\n/g, '').length === 0;
+}
+
 /**
  * Rich inline composer allowing users to type freely before, between, and after
  * atomic inline quote chips (Antigravity-style).
@@ -196,14 +200,24 @@ export const RichComposerInput = forwardRef<RichComposerHandle, RichComposerInpu
       }
     }, []);
 
+    const syncEmptyState = useCallback((hasPendingComposition = false) => {
+      if (hasPendingComposition) {
+        setIsEmpty(false);
+        return;
+      }
+      const editor = editorRef.current;
+      if (!editor) return;
+      const segments = parseEditorSegments(editor);
+      setIsEmpty(isSegmentsEmpty(extractPlainText(segments), extractQuoteIds(segments)));
+    }, []);
+
     const emitChange = useCallback(() => {
       const editor = editorRef.current;
       if (!editor) return;
       const segments = parseEditorSegments(editor);
       const plainText = extractPlainText(segments);
       const quoteIds = extractQuoteIds(segments);
-      const empty = quoteIds.length === 0 && plainText.replace(/\n/g, '').length === 0;
-      setIsEmpty(empty);
+      setIsEmpty(isSegmentsEmpty(plainText, quoteIds));
       onChange({ segments, plainText, quoteIds });
     }, [onChange]);
 
@@ -410,8 +424,12 @@ export const RichComposerInput = forwardRef<RichComposerHandle, RichComposerInpu
             onClick={handleClick}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
-            onCompositionStart={() => {
+            onCompositionStart={(e) => {
               isComposingRef.current = true;
+              syncEmptyState(Boolean(e.data));
+            }}
+            onCompositionUpdate={(e) => {
+              syncEmptyState(Boolean(e.data));
             }}
             onCompositionEnd={() => {
               isComposingRef.current = false;
@@ -420,7 +438,9 @@ export const RichComposerInput = forwardRef<RichComposerHandle, RichComposerInpu
             }}
             onInput={() => {
               saveSelection();
-              if (!isComposingRef.current) {
+              if (isComposingRef.current) {
+                syncEmptyState();
+              } else {
                 emitChange();
               }
             }}
