@@ -213,3 +213,58 @@ export interface PromptSkill {
   prompt: string;
   recommendedMode?: PermissionMode;
 }
+
+export type SelectionSyncReason = 'init' | 'selection_event' | 'focus' | 'manual' | 'probe';
+
+export interface SelectionStateSnapshot {
+  host: OfficeHostType;
+  hasSelection: boolean;
+  source?: string;
+  label?: string;
+  text?: string;
+  updatedAt: number;
+  clientId?: string;
+  gestureId?: number;
+  reason?: SelectionSyncReason;
+}
+
+export interface SelectionProbeEvent {
+  host: OfficeHostType;
+  gestureId: number;
+  ts: number;
+}
+
+export type BubbleActionType = 'quote' | 'ask' | 'comment';
+
+export interface PendingCommentItem {
+  id: string;
+  host: OfficeHostType;
+  source: string;
+  label: string;
+  quotedText: string;
+  comment: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PendingQuoteItem {
+  id: string;
+  host: OfficeHostType;
+  source: string;
+  label: string;
+  text: string;
+  createdAt: number;
+}
+
+export interface BubbleActionEvent {
+  id: string;
+  action: BubbleActionType;
+  host?: OfficeHostType;
+  prompt?: string;
+  selection?: {
+    source: string;
+    label: string;
+    text: string;
+  };
+  createdAt: number;
+}

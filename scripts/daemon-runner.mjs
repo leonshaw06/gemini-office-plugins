@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 const serverEntry = path.join(rootDir, 'packages', 'server', 'dist', 'index.js');
+const bubbleExe = path.join(rootDir, 'native', 'windows-bubble', 'bin', 'GeminiOfficeBubble.exe');
 
 const stateDir = path.join(os.homedir(), '.gemini-office');
 const logsDir = path.join(stateDir, 'logs');
@@ -51,8 +52,49 @@ fs.writeFileSync(pidFile, String(process.pid), 'utf8');
 writeLog(`Supervisor started (PID ${process.pid})`);
 
 let child = null;
+let bubbleChild = null;
 let shuttingDown = false;
 let consecutiveFastCrashes = 0;
+let consecutiveBubbleCrashes = 0;
+
+function startBubble() {
+  if (shuttingDown || process.platform !== 'win32') return;
+  if (!fs.existsSync(bubbleExe)) {
+    writeLog(`Bubble companion not built yet at ${bubbleExe}; skipping.`);
+    return;
+  }
+
+  const startedAt = Date.now();
+  bubbleChild = spawn(bubbleExe, [], {
+    cwd: rootDir,
+    stdio: 'ignore',
+    windowsHide: true,
+    env: process.env,
+  });
+
+  writeLog(`Spawned floating bubble companion (PID ${bubbleChild.pid})`);
+
+  bubbleChild.on('exit', (code, signal) => {
+    writeLog(`Floating bubble companion exited (code=${code}, signal=${signal})`);
+    bubbleChild = null;
+    if (shuttingDown) return;
+
+    const uptimeMs = Date.now() - startedAt;
+    if (uptimeMs < 5000) {
+      consecutiveBubbleCrashes += 1;
+    } else {
+      consecutiveBubbleCrashes = 0;
+    }
+
+    if (consecutiveBubbleCrashes >= 5) {
+      writeLog('Too many bubble companion failures; leaving server running without bubble.');
+      return;
+    }
+
+    const delay = Math.min(10000, 1500 * Math.pow(2, consecutiveBubbleCrashes));
+    setTimeout(startBubble, delay);
+  });
+}
 
 function startServer() {
   if (shuttingDown) return;
@@ -103,6 +145,13 @@ function startServer() {
 
 function cleanupAndExit(code = 0) {
   shuttingDown = true;
+  if (bubbleChild && !bubbleChild.killed) {
+    try {
+      bubbleChild.kill();
+    } catch {
+      // ignore
+    }
+  }
   if (child && !child.killed) {
     try {
       child.kill();
@@ -124,3 +173,4 @@ process.on('SIGINT', () => cleanupAndExit(0));
 process.on('SIGTERM', () => cleanupAndExit(0));
 
 startServer();
+setTimeout(startBubble, 1000);

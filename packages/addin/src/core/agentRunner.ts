@@ -2,6 +2,8 @@ import {
   getCitationInstructionForHost,
   type AttachmentItem,
   type GroundingSource,
+  type PendingCommentItem,
+  type PendingQuoteItem,
   type PermissionMode,
   type ThinkingLevel,
   type ToolCallRequest,
@@ -28,6 +30,8 @@ export interface UIMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  quotes?: PendingQuoteItem[];
+  comments?: PendingCommentItem[];
   thinking?: string;
   attachments?: AttachmentItem[];
   toolCalls?: UIMessageToolRecord[];
@@ -102,13 +106,102 @@ function buildSystemPrompt(opts: {
     .join('\n');
 }
 
+const MAX_QUOTE_WIRE_CHARS = 12000;
+const MAX_COMMENT_QUOTE_CHARS = 3000;
+
+function formatBlockquote(raw: string, maxChars: number): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const body =
+    trimmed.length > maxChars
+      ? `${trimmed.slice(0, maxChars)}\n...(已截断，原文共 ${trimmed.length} 字)`
+      : trimmed;
+  return body
+    .split('\n')
+    .map((line) => `> ${line}`)
+    .join('\n');
+}
+
+function formatQuoteLocationForWire(q: PendingQuoteItem): string {
+  const label = (q.label || '').trim();
+  const source = (q.source || '').trim();
+  const hasStructuredSource =
+    source &&
+    (source.startsWith('word:p:') || source.startsWith('ppt:slide:')) &&
+    !label.includes(source);
+  if (label && hasStructuredSource) {
+    return `${label} | 定位: ${source}`;
+  }
+  return label || source || '当前选区';
+}
+
+function formatUserMessageForWire(msg: UIMessage): string {
+  const sections: string[] = [];
+
+  if (msg.comments && msg.comments.length > 0) {
+    const itemsText = msg.comments
+      .map((c, idx) => {
+        const lines: string[] = [`### 评论 #${idx + 1}（${c.label || c.source}）`];
+        const excerpt = formatBlockquote(c.quotedText, MAX_COMMENT_QUOTE_CHARS);
+        if (excerpt) {
+          lines.push('原文引用：', excerpt);
+        }
+        lines.push('评论意见：', c.comment.trim());
+        return lines.join('\n');
+      })
+      .join('\n\n');
+    sections.push(
+      `[用户汇总提交了 ${msg.comments.length} 条文档评论，请逐条结合对应原文定位并回应/修改]\n\n${itemsText}`,
+    );
+  }
+
+  if (msg.quotes && msg.quotes.length === 1) {
+    const q = msg.quotes[0]!;
+    const quotedLines = formatBlockquote(q.text, MAX_QUOTE_WIRE_CHARS);
+    if (quotedLines) {
+      sections.push(`[用户引用的文档选区：${formatQuoteLocationForWire(q)}]\n${quotedLines}`);
+    }
+  } else if (msg.quotes && msg.quotes.length > 1) {
+    const perQuoteLimit = Math.max(
+      2000,
+      Math.floor(MAX_QUOTE_WIRE_CHARS / msg.quotes.length),
+    );
+    const itemsText = msg.quotes
+      .map((q, idx) => {
+        const quotedLines = formatBlockquote(q.text, perQuoteLimit);
+        if (!quotedLines) return '';
+        return `### 引用 #${idx + 1}（${formatQuoteLocationForWire(q)}）\n${quotedLines}`;
+      })
+      .filter(Boolean)
+      .join('\n\n');
+    if (itemsText) {
+      sections.push(
+        `[用户引用了 ${msg.quotes.length} 处文档内容，请结合各自位置与原文回应]\n\n${itemsText}`,
+      );
+    }
+  }
+
+  const userText = msg.text.trim();
+  if (userText) {
+    if (msg.comments && msg.comments.length > 0) {
+      sections.push(`补充总指令：\n${userText}`);
+    } else {
+      sections.push(userText);
+    }
+  } else if (msg.comments && msg.comments.length > 0) {
+    sections.push('请逐条结合上述文档评论与对应原文进行回应或按要求修改文档。');
+  }
+
+  return sections.join('\n\n');
+}
+
 function buildInitialWireMessages(history: UIMessage[]): WireMessage[] {
   const wire: WireMessage[] = [];
   for (const msg of history) {
     if (msg.role === 'user') {
       wire.push({
         role: 'user',
-        text: msg.text,
+        text: formatUserMessageForWire(msg),
         attachments: msg.attachments,
       });
     } else if (msg.role === 'assistant') {

@@ -1,5 +1,6 @@
 import type {
   AppConfigPublic,
+  BubbleActionEvent,
   ChatStreamRequest,
   GroundingSource,
   ModelInfo,
@@ -7,6 +8,8 @@ import type {
   PptBuildRequest,
   PptThemeInfo,
   ProviderKind,
+  SelectionProbeEvent,
+  SelectionSyncReason,
   StreamEvent,
   WorkspaceArtifact,
 } from '@gemini-office/shared';
@@ -174,4 +177,86 @@ export async function buildPptSlidesApi(
     body: JSON.stringify(req),
   });
   return jsonOrThrow<{ slideCount: number; base64: string }>(res);
+}
+
+export async function reportSelectionState(payload: {
+  host: OfficeHostType;
+  hasSelection: boolean;
+  source?: string;
+  label?: string;
+  text?: string;
+  clientId?: string;
+  gestureId?: number;
+  reason?: SelectionSyncReason;
+}): Promise<boolean> {
+  try {
+    const res = await fetch('/api/selection', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return res.ok;
+  } catch {
+    // Hub may be restarting or unreachable during shutdown; ignore silently
+    return false;
+  }
+}
+
+export function subscribeBubbleActions(
+  onAction: (event: BubbleActionEvent) => void,
+  options?: {
+    host?: OfficeHostType;
+    clientId?: string;
+    onSelectionProbe?: (event: SelectionProbeEvent) => void;
+  },
+): () => void {
+  if (typeof EventSource === 'undefined') {
+    return () => {};
+  }
+
+  const params = new URLSearchParams();
+  if (options?.host && options.host !== 'browser') {
+    params.set('host', options.host);
+  }
+  if (options?.clientId) {
+    params.set('clientId', options.clientId);
+  }
+  const qs = params.toString();
+  const url = qs ? `/api/bubble/events?${qs}` : '/api/bubble/events';
+
+  let es: EventSource | null = null;
+  try {
+    es = new EventSource(url);
+    es.addEventListener('action', (raw) => {
+      try {
+        const msg = raw as MessageEvent<string>;
+        const parsed = JSON.parse(msg.data) as BubbleActionEvent;
+        onAction(parsed);
+      } catch {
+        // ignore malformed event payloads
+      }
+    });
+    if (options?.onSelectionProbe) {
+      const onProbe = options.onSelectionProbe;
+      es.addEventListener('selection_probe', (raw) => {
+        try {
+          const msg = raw as MessageEvent<string>;
+          const parsed = JSON.parse(msg.data) as SelectionProbeEvent;
+          onProbe(parsed);
+        } catch {
+          // ignore malformed probe payloads
+        }
+      });
+    }
+  } catch {
+    return () => {};
+  }
+
+  return () => {
+    try {
+      es?.close();
+    } catch {
+      // ignore close errors
+    }
+  };
 }

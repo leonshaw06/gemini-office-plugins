@@ -2,21 +2,19 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Copy,
   Check,
-  FileText,
   Globe,
   HelpCircle,
   Layers,
   Loader2,
+  MessageSquareText,
   Paperclip,
   Plus,
-  Presentation,
   RefreshCw,
   RotateCcw,
   Send,
   Settings,
   Sparkles,
   Square,
-  Table2,
   Wand2,
   X,
 } from 'lucide-react';
@@ -25,21 +23,32 @@ import {
   type AppConfigPublic,
   type AttachmentItem,
   type CitationTarget,
+  type PendingCommentItem,
+  type PendingQuoteItem,
   type PermissionMode,
   type PromptSkill,
+  type SelectionSyncReason,
   type WorkspaceArtifact,
 } from '@gemini-office/shared';
-import { fetchConfig, listWorkspaceArtifacts, saveConfig } from '../core/api';
+import {
+  fetchConfig,
+  listWorkspaceArtifacts,
+  reportSelectionState,
+  saveConfig,
+  subscribeBubbleActions,
+} from '../core/api';
 import {
   runAgentConversationTurn,
   type ApprovalDecision,
   type UIMessage,
   type UIMessageToolRecord,
 } from '../core/agentRunner';
-import type { HostAdapter, HostContextSnapshot } from '../core/hostAdapter';
+import type { HostAdapter, HostContextSnapshot, SelectionQuote } from '../core/hostAdapter';
 import { MarkdownWithCitations } from './components/MarkdownWithCitations';
 import { ExecutionTracePanel } from './components/ExecutionTracePanel';
 import { ModelPickerPopover } from './components/ModelPickerPopover';
+import { PendingCommentsTray } from './components/PendingCommentsTray';
+import { MessageQuotesBlock, PendingQuotesTray } from './components/PendingQuotesTray';
 import { SettingsModal } from './components/SettingsModal';
 import { WorkspaceDrawer } from './components/WorkspaceDrawer';
 
@@ -48,6 +57,36 @@ interface AppProps {
 }
 
 const MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024; // 12 MB
+
+function getCommentsStorageKey(host: HostAdapter['host']): string {
+  return `gemini-office:pending-comments:v1:${host}`;
+}
+
+function loadPendingComments(host: HostAdapter['host']): PendingCommentItem[] {
+  try {
+    const raw = sessionStorage.getItem(getCommentsStorageKey(host));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as PendingCommentItem[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function getQuotesStorageKey(host: HostAdapter['host']): string {
+  return `gemini-office:pending-quotes:v1:${host}`;
+}
+
+function loadPendingQuotes(host: HostAdapter['host']): PendingQuoteItem[] {
+  try {
+    const raw = sessionStorage.getItem(getQuotesStorageKey(host));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as PendingQuoteItem[]) : [];
+  } catch {
+    return [];
+  }
+}
 
 function readFileAsAttachment(file: File): Promise<AttachmentItem> {
   return new Promise((resolve, reject) => {
@@ -73,13 +112,6 @@ function readFileAsAttachment(file: File): Promise<AttachmentItem> {
   });
 }
 
-function HostIcon({ host }: { host: HostAdapter['host'] }) {
-  if (host === 'word') return <FileText className="w-4 h-4 text-blue-600" />;
-  if (host === 'excel') return <Table2 className="w-4 h-4 text-emerald-600" />;
-  if (host === 'powerpoint') return <Presentation className="w-4 h-4 text-orange-600" />;
-  return <Sparkles className="w-4 h-4 text-indigo-600" />;
-}
-
 export const App: React.FC<AppProps> = ({ adapter }) => {
   const [config, setConfig] = useState<AppConfigPublic | null>(null);
   const [workspaceArtifacts, setWorkspaceArtifacts] = useState<WorkspaceArtifact[]>([]);
@@ -91,27 +123,47 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   const [messages, setMessages] = useState<UIMessage[]>([]);
   const [inputText, setInputText] = useState('');
   const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
+  const [pendingQuotes, setPendingQuotes] = useState<PendingQuoteItem[]>(() =>
+    loadPendingQuotes(adapter.host),
+  );
+  const [quotesTrayExpanded, setQuotesTrayExpanded] = useState(false);
+  const [pendingComments, setPendingComments] = useState<PendingCommentItem[]>(() =>
+    loadPendingComments(adapter.host),
+  );
+  const [commentsTrayExpanded, setCommentsTrayExpanded] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
 
   const [showSettings, setShowSettings] = useState(false);
   const [showWorkspace, setShowWorkspace] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
   const [showSkillsMenu, setShowSkillsMenu] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [undoVersion, setUndoVersion] = useState(0);
+  const [composerHighlight, setComposerHighlight] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const approvalResolversRef = useRef<Map<string, (d: ApprovalDecision) => void>>(new Map());
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    window.setTimeout(() => {
-      setToast((prev) => (prev === msg ? null : prev));
-    }, 3200);
-  }, []);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const flushCommentEditRef = useRef<(() => PendingCommentItem[]) | null>(null);
+  const lastReportedSelectionKeyRef = useRef<string | null>(null);
+  const selectionInFlightRef = useRef(false);
+  const selectionQueuedRef = useRef<{
+    reason: SelectionSyncReason;
+    gestureId?: number;
+  } | null>(null);
+  const selectionRetryTimerRef = useRef<number | null>(null);
+  const selectionFollowupTimerRef = useRef<number | null>(null);
+  const selectionDebounceRef = useRef<number | null>(null);
+  const selectionSyncEpochRef = useRef(0);
+  const clientIdRef = useRef<string>(
+    `tp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+  );
+  const isStreamingRef = useRef(false);
+  const handleSendRef = useRef<
+    (overrideText?: string, overrideMode?: PermissionMode, overrideQuote?: SelectionQuote) => Promise<void>
+  >(async () => {});
 
   const refreshContext = useCallback(async () => {
     try {
@@ -134,33 +186,335 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     }
   }, []);
 
+  const pushSelectionToHub = useCallback(
+    async (
+      quote: SelectionQuote | null,
+      options: { force?: boolean; reason: SelectionSyncReason; gestureId?: number },
+    ) => {
+      if (adapter.host === 'browser') return;
+      const reportKey = quote ? `1\0${quote.source}\0${quote.label}\0${quote.text}` : '0';
+      if (!options.force && lastReportedSelectionKeyRef.current === reportKey) {
+        return;
+      }
+      const ok = await reportSelectionState(
+        quote
+          ? {
+              host: adapter.host,
+              hasSelection: true,
+              source: quote.source,
+              label: quote.label,
+              text: quote.text,
+              clientId: clientIdRef.current,
+              gestureId: options.gestureId,
+              reason: options.reason,
+            }
+          : {
+              host: adapter.host,
+              hasSelection: false,
+              clientId: clientIdRef.current,
+              gestureId: options.gestureId,
+              reason: options.reason,
+            },
+      );
+      if (ok) {
+        lastReportedSelectionKeyRef.current = reportKey;
+      }
+    },
+    [adapter.host],
+  );
+
+  const syncLiveSelection = useCallback(
+    (reason: SelectionSyncReason, gestureId?: number, attempt = 0, isProbeFollowup = false) => {
+      if (!adapter.getLiveSelection) return;
+
+      if (!isProbeFollowup && selectionFollowupTimerRef.current !== null) {
+        window.clearTimeout(selectionFollowupTimerRef.current);
+        selectionFollowupTimerRef.current = null;
+      }
+      if (attempt === 0 && selectionRetryTimerRef.current !== null) {
+        window.clearTimeout(selectionRetryTimerRef.current);
+        selectionRetryTimerRef.current = null;
+      }
+
+      if (selectionInFlightRef.current) {
+        const prev = selectionQueuedRef.current;
+        const nextReason: SelectionSyncReason =
+          reason === 'probe' || prev?.reason === 'probe' ? 'probe' : reason;
+        const nextGestureId = gestureId ?? prev?.gestureId;
+        selectionQueuedRef.current = { reason: nextReason, gestureId: nextGestureId };
+        return;
+      }
+
+      selectionInFlightRef.current = true;
+      const epoch = ++selectionSyncEpochRef.current;
+
+      void (async () => {
+        try {
+          const next = await adapter.getLiveSelection!();
+
+          // Report true Office selection state to Hub so the floating bubble knows when text is selected.
+          // Do NOT auto-populate the composer quote; quotes are only added explicitly from the floating bubble.
+          if (next || !(reason === 'focus' && adapter.host === 'powerpoint')) {
+            await pushSelectionToHub(next, {
+              force: reason === 'selection_event' || reason === 'manual' || reason === 'probe',
+              reason,
+              gestureId,
+            });
+          }
+
+          // On double/triple-click, Office may commit the text selection a few dozen ms after WM_LBUTTONUP.
+          // Schedule one quick follow-up read when the first probe returns empty.
+          if (
+            reason === 'probe' &&
+            !next &&
+            !isProbeFollowup &&
+            epoch === selectionSyncEpochRef.current &&
+            !selectionQueuedRef.current
+          ) {
+            selectionFollowupTimerRef.current = window.setTimeout(() => {
+              selectionFollowupTimerRef.current = null;
+              syncLiveSelection('probe', gestureId, 0, true);
+            }, 120);
+          }
+        } catch {
+          // Retry transient Office host-busy errors (e.g. during rapid clicks or dialogs)
+          if (attempt < 2 && epoch === selectionSyncEpochRef.current && !selectionQueuedRef.current) {
+            const delayMs = attempt === 0 ? 70 : 180;
+            selectionRetryTimerRef.current = window.setTimeout(() => {
+              selectionRetryTimerRef.current = null;
+              syncLiveSelection(reason, gestureId, attempt + 1, isProbeFollowup);
+            }, delayMs);
+          }
+        } finally {
+          selectionInFlightRef.current = false;
+          const queued = selectionQueuedRef.current;
+          if (queued) {
+            selectionQueuedRef.current = null;
+            syncLiveSelection(queued.reason, queued.gestureId);
+          }
+        }
+      })();
+    },
+    [adapter, pushSelectionToHub],
+  );
+
+  const appendPendingQuote = useCallback(
+    (quote: SelectionQuote) => {
+      const trimmedText = quote.text.trim();
+      if (!trimmedText) return;
+      const normalizedSource = quote.source || `${adapter.host}:selection`;
+      const normalizedLabel = quote.label || '当前选区';
+      setPendingQuotes((prev) => {
+        const duplicate = prev.some(
+          (item) =>
+            item.source === normalizedSource &&
+            item.label === normalizedLabel &&
+            item.text === trimmedText,
+        );
+        if (duplicate) return prev;
+        const now = Date.now();
+        return [
+          ...prev,
+          {
+            id: `qt_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            host: adapter.host,
+            source: normalizedSource,
+            label: normalizedLabel,
+            text: trimmedText,
+            createdAt: now,
+          },
+        ];
+      });
+    },
+    [adapter.host],
+  );
+
+  const handleDeleteQuote = useCallback((id: string) => {
+    setPendingQuotes((prev) => {
+      const next = prev.filter((q) => q.id !== id);
+      if (next.length <= 1) {
+        setQuotesTrayExpanded(false);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleClearQuotes = useCallback(() => {
+    setPendingQuotes([]);
+    setQuotesTrayExpanded(false);
+  }, []);
+
   useEffect(() => {
     void (async () => {
       try {
         const cfg = await fetchConfig();
         setConfig(cfg);
-      } catch (err) {
-        showToast(
-          `连接本地服务失败：${err instanceof Error ? err.message : String(err)}`,
-        );
+      } catch {
+        // ignore if server is still booting
       }
     })();
     void refreshContext();
     void refreshWorkspace();
+    syncLiveSelection('init');
+
+    const unsubscribeSelection = adapter.subscribeSelectionChanged?.(() => {
+      if (selectionDebounceRef.current !== null) {
+        window.clearTimeout(selectionDebounceRef.current);
+      }
+      selectionDebounceRef.current = window.setTimeout(() => {
+        selectionDebounceRef.current = null;
+        syncLiveSelection('selection_event');
+      }, 30);
+    });
 
     const handleFocusSync = () => {
       void refreshContext();
       void refreshWorkspace();
+      syncLiveSelection('focus');
     };
     window.addEventListener('focus', handleFocusSync);
     return () => {
       window.removeEventListener('focus', handleFocusSync);
+      unsubscribeSelection?.();
+      if (selectionDebounceRef.current !== null) {
+        window.clearTimeout(selectionDebounceRef.current);
+        selectionDebounceRef.current = null;
+      }
+      if (selectionRetryTimerRef.current !== null) {
+        window.clearTimeout(selectionRetryTimerRef.current);
+        selectionRetryTimerRef.current = null;
+      }
+      if (selectionFollowupTimerRef.current !== null) {
+        window.clearTimeout(selectionFollowupTimerRef.current);
+        selectionFollowupTimerRef.current = null;
+      }
     };
-  }, [refreshContext, refreshWorkspace, showToast]);
+  }, [adapter, refreshContext, refreshWorkspace, syncLiveSelection]);
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
+
+  useEffect(() => {
+    isStreamingRef.current = isStreaming;
+  }, [isStreaming]);
+
+  useEffect(() => {
+    try {
+      const key = getCommentsStorageKey(adapter.host);
+      if (pendingComments.length === 0) {
+        sessionStorage.removeItem(key);
+      } else {
+        sessionStorage.setItem(key, JSON.stringify(pendingComments));
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [adapter.host, pendingComments]);
+
+  useEffect(() => {
+    try {
+      const key = getQuotesStorageKey(adapter.host);
+      if (pendingQuotes.length === 0) {
+        sessionStorage.removeItem(key);
+      } else {
+        sessionStorage.setItem(key, JSON.stringify(pendingQuotes));
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [adapter.host, pendingQuotes]);
+
+  useEffect(() => {
+    if (adapter.host === 'browser') return;
+
+    const focusComposer = () => {
+      setComposerHighlight(true);
+      window.setTimeout(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          const len = el.value.length;
+          el.setSelectionRange(len, len);
+        }
+      }, 30);
+      window.setTimeout(() => setComposerHighlight(false), 900);
+    };
+
+    const unsubscribe = subscribeBubbleActions(
+      (ev) => {
+      if (ev.host && ev.host !== adapter.host) return;
+      void (async () => {
+        let resolvedQuote: SelectionQuote | null = ev.selection?.text
+          ? {
+              source: ev.selection.source || `${adapter.host}:selection`,
+              label: ev.selection.label || '当前选区',
+              text: ev.selection.text,
+            }
+          : null;
+
+        if (!resolvedQuote) {
+          try {
+            if (adapter.getLiveSelection) {
+              resolvedQuote = await adapter.getLiveSelection();
+            }
+          } catch {
+            // ignore if Office is transiently busy
+          }
+        }
+
+        if (ev.action === 'comment') {
+          const commentText = (ev.prompt || '').trim();
+          if (!commentText) return;
+          const now = Date.now();
+          const newItem: PendingCommentItem = {
+            id: `cmt_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            host: adapter.host,
+            source: resolvedQuote?.source || `${adapter.host}:selection`,
+            label: resolvedQuote?.label || '当前选区',
+            quotedText: resolvedQuote?.text || '',
+            comment: commentText,
+            createdAt: now,
+            updatedAt: now,
+          };
+          setPendingComments((prev) => [...prev, newItem]);
+          return;
+        }
+
+        if (ev.action === 'ask' && ev.prompt?.trim()) {
+          if (isStreamingRef.current) {
+            if (resolvedQuote) {
+              appendPendingQuote(resolvedQuote);
+            }
+            setInputText(ev.prompt.trim());
+            focusComposer();
+          } else {
+            await handleSendRef.current(ev.prompt.trim(), undefined, resolvedQuote || undefined);
+          }
+        } else {
+          if (resolvedQuote) {
+            appendPendingQuote(resolvedQuote);
+          }
+          focusComposer();
+        }
+      })();
+    },
+    {
+      host: adapter.host,
+      clientId: clientIdRef.current,
+      onSelectionProbe: (probe) => {
+        if (probe.host !== adapter.host) return;
+        if (selectionDebounceRef.current !== null) {
+          window.clearTimeout(selectionDebounceRef.current);
+          selectionDebounceRef.current = null;
+        }
+        syncLiveSelection('probe', probe.gestureId);
+      },
+    },
+    );
+
+    return () => unsubscribe();
+  }, [adapter, appendPendingQuote, syncLiveSelection]);
 
   const activeProvider = useMemo(() => {
     if (!config) return undefined;
@@ -198,8 +552,8 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     for (const f of Array.from(fileList)) {
       try {
         added.push(await readFileAsAttachment(f));
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : String(err));
+      } catch {
+        // skip unreadable or oversized files
       }
     }
     if (added.length > 0) {
@@ -207,21 +561,105 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     }
   };
 
+  const locateSelectionAnchor = useCallback(
+    async (anchor: {
+      host: HostAdapter['host'];
+      source: string;
+      label: string;
+      text: string;
+    }) => {
+      try {
+        if (anchor.host === 'word') {
+          const firstLine = anchor.text
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .find((l) => l.length > 0);
+          const query = (firstLine || anchor.text.trim()).slice(0, 120).trim();
+          if (query) {
+            try {
+              await adapter.navigateToCitation({
+                host: 'word',
+                kind: 'search',
+                query,
+                label: anchor.label,
+              });
+              return;
+            } catch {
+              // Fall back to paragraph index if text was edited or spans multiple paragraphs
+            }
+          }
+          const paraMatch = /^word:p:(\d+)/.exec(anchor.source);
+          if (paraMatch) {
+            await adapter.navigateToCitation({
+              host: 'word',
+              kind: 'paragraph',
+              index: Number.parseInt(paraMatch[1]!, 10),
+              label: anchor.label,
+            });
+          }
+        } else if (anchor.host === 'excel' && anchor.source) {
+          await adapter.navigateToCitation({
+            host: 'excel',
+            kind: 'range',
+            address: anchor.source,
+            label: anchor.label,
+          });
+        } else if (anchor.host === 'powerpoint' && anchor.source) {
+          const slideMatch = /^ppt:slide:(\d+)(?::(.+))?$/.exec(anchor.source);
+          if (slideMatch) {
+            await adapter.navigateToCitation({
+              host: 'powerpoint',
+              kind: 'slide',
+              slideIndex: Number.parseInt(slideMatch[1]!, 10),
+              shapeId: slideMatch[2] || undefined,
+              label: anchor.label,
+            });
+          }
+        }
+      } catch {
+        // ignore if anchor text or target was already modified or deleted
+      }
+    },
+    [adapter],
+  );
+
+  const handleLocateComment = useCallback(
+    async (item: PendingCommentItem) => {
+      await locateSelectionAnchor({
+        host: item.host,
+        source: item.source,
+        label: item.label,
+        text: item.quotedText,
+      });
+    },
+    [locateSelectionAnchor],
+  );
+
+  const handleLocateQuote = useCallback(
+    async (item: PendingQuoteItem) => {
+      await locateSelectionAnchor({
+        host: item.host,
+        source: item.source,
+        label: item.label,
+        text: item.text,
+      });
+    },
+    [locateSelectionAnchor],
+  );
+
   const handleCitationClick = async (target: CitationTarget) => {
     try {
       await adapter.navigateToCitation(target);
-      showToast(`已定位到 ${target.label}`);
-    } catch (err) {
-      showToast(`定位失败：${err instanceof Error ? err.message : String(err)}`);
+    } catch {
+      // ignore if citation target is no longer present
     }
   };
 
   const handleUndoMutation = async () => {
     if (!adapter.undoLastMutation) return;
-    const res = await adapter.undoLastMutation();
+    await adapter.undoLastMutation();
     setUndoVersion((v) => v + 1);
     await refreshContext();
-    showToast(res.message);
   };
 
   const handleStop = () => {
@@ -233,12 +671,21 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     setIsStreaming(false);
   };
 
-  const handleSend = async (overrideText?: string, overrideMode?: PermissionMode) => {
+  const handleSend = async (
+    overrideText?: string,
+    overrideMode?: PermissionMode,
+    overrideQuote?: SelectionQuote,
+  ) => {
+    const isManualComposerSend = overrideText === undefined;
+    const committedComments = isManualComposerSend
+      ? (flushCommentEditRef.current ? flushCommentEditRef.current() : pendingComments)
+      : [];
     const text = (overrideText ?? inputText).trim();
-    if ((!text && attachments.length === 0) || isStreaming) return;
+    if ((!text && attachments.length === 0 && committedComments.length === 0) || isStreaming) {
+      return;
+    }
 
     if (!config || !activeProvider) {
-      showToast('本地服务尚未就绪，请检查服务是否已启动。');
       return;
     }
 
@@ -248,7 +695,6 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       !activeProvider.baseUrl?.includes('127.0.0.1')
     ) {
       setShowSettings(true);
-      showToast('请先配置 API Key 后再开始对话');
       return;
     }
 
@@ -257,10 +703,29 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       setPermissionMode(overrideMode);
     }
 
+    const quotesToSend: PendingQuoteItem[] | undefined = overrideQuote
+      ? [
+          {
+            id: `qt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            host: adapter.host,
+            source: overrideQuote.source || `${adapter.host}:selection`,
+            label: overrideQuote.label || '当前选区',
+            text: overrideQuote.text,
+            createdAt: Date.now(),
+          },
+        ]
+      : pendingQuotes.length > 0
+        ? pendingQuotes.map((q) => ({ ...q }))
+        : undefined;
+    const commentsToSend =
+      committedComments.length > 0 ? committedComments.map((c) => ({ ...c })) : undefined;
+
     const userMsg: UIMessage = {
       id: `u_${Date.now().toString(36)}`,
       role: 'user',
-      text: text || '请分析我上传的附件内容。',
+      text: text || (commentsToSend ? '' : '请分析我上传的附件内容。'),
+      quotes: quotesToSend,
+      comments: commentsToSend,
       attachments: attachments.length > 0 ? [...attachments] : undefined,
       createdAt: Date.now(),
     };
@@ -277,8 +742,17 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
 
     const nextHistory = [...messages, userMsg];
     setMessages([...nextHistory, assistantMsg]);
-    setInputText('');
-    setAttachments([]);
+    if (isManualComposerSend) {
+      setInputText('');
+      setAttachments([]);
+    }
+    if (quotesToSend && !overrideQuote) {
+      setPendingQuotes([]);
+      setQuotesTrayExpanded(false);
+    }
+    if (commentsToSend) {
+      setPendingComments([]);
+    }
     setShowSkillsMenu(false);
     setIsStreaming(true);
 
@@ -330,6 +804,8 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     }
   };
 
+  handleSendRef.current = handleSend;
+
   const handleDecision = (callId: string, decision: ApprovalDecision) => {
     const resolver = approvalResolversRef.current.get(callId);
     if (resolver) {
@@ -353,51 +829,38 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     void handleFilesSelected(e.dataTransfer.files);
   };
 
-  const hostAccentBg =
-    adapter.host === 'excel'
-      ? 'bg-emerald-50 text-black border-emerald-300'
-      : adapter.host === 'powerpoint'
-        ? 'bg-orange-50 text-black border-orange-300'
-        : adapter.host === 'word'
-          ? 'bg-blue-50 text-black border-blue-300'
-          : 'bg-indigo-50 text-black border-indigo-300';
-
   return (
     <div
-      className="h-screen w-full flex flex-col bg-slate-50 text-black select-text"
+      className="h-screen w-full flex flex-col bg-white text-black select-text"
       onDragOver={(e) => e.preventDefault()}
       onDrop={handleDrop}
     >
       {/* Top Bar */}
-      <header className="shrink-0 bg-white border-b border-slate-200 px-3 py-2 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <div
-            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border text-[13.5px] font-semibold shrink-0 ${hostAccentBg}`}
-          >
-            <HostIcon host={adapter.host} />
-            <span>Gemini {adapter.displayName}</span>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-0.5 shrink-0">
+      <header className="shrink-0 bg-white border-b border-slate-200 pl-1.5 pr-6 py-1.5 flex items-center justify-between gap-1.5">
+        <div className="flex items-center shrink-0">
           <button
             type="button"
-            onClick={() => setShowHelp(true)}
-            title="插件功能说明"
-            className="p-1.5 rounded-md text-black hover:bg-slate-100 cursor-pointer"
+            onClick={() => {
+              if (isStreaming) handleStop();
+              setMessages([]);
+              setPendingQuotes([]);
+              setQuotesTrayExpanded(false);
+            }}
+            title="开启新对话"
+            className="p-1 rounded-md text-black hover:bg-slate-100 cursor-pointer"
           >
-            <HelpCircle className="w-[18px] h-[18px]" />
+            <Plus className="w-4 h-4" />
           </button>
 
           <button
             type="button"
             onClick={() => setShowWorkspace(true)}
             title="跨应用共享工作区"
-            className="relative p-1.5 rounded-md text-black hover:bg-slate-100 cursor-pointer"
+            className="relative p-1 rounded-md text-black hover:bg-slate-100 cursor-pointer"
           >
-            <Layers className="w-[18px] h-[18px]" />
+            <Layers className="w-4 h-4" />
             {workspaceArtifacts.length > 0 && (
-              <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-0.5 rounded-full bg-blue-600 text-white text-[11px] font-bold flex items-center justify-center">
+              <span className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-0.5 rounded-full bg-blue-600 text-white text-[10px] font-bold flex items-center justify-center">
                 {workspaceArtifacts.length}
               </span>
             )}
@@ -407,30 +870,43 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             type="button"
             onClick={() => setShowSettings(true)}
             title="API 与模型设置"
-            className="p-1.5 rounded-md text-black hover:bg-slate-100 cursor-pointer"
+            className="p-1 rounded-md text-black hover:bg-slate-100 cursor-pointer"
           >
-            <Settings className="w-[18px] h-[18px]" />
+            <Settings className="w-4 h-4" />
           </button>
 
           <button
             type="button"
-            onClick={() => {
-              if (isStreaming) handleStop();
-              setMessages([]);
-            }}
-            title="开启新对话"
-            className="p-1.5 rounded-md text-black hover:bg-slate-100 cursor-pointer"
+            onClick={() => setShowHelp(true)}
+            title="插件功能说明"
+            className="p-1 rounded-md text-black hover:bg-slate-100 cursor-pointer"
           >
-            <Plus className="w-[18px] h-[18px]" />
+            <HelpCircle className="w-4 h-4" />
           </button>
+        </div>
+
+        <div className="flex items-center justify-end min-w-0 flex-1">
+          {config && (
+            <ModelPickerPopover
+              config={config}
+              placement="down"
+              onConfigUpdated={(next) => {
+                setConfig(next);
+              }}
+              onOpenSettings={() => setShowSettings(true)}
+            />
+          )}
         </div>
       </header>
 
       {/* Context & Permission Mode Strip */}
-      <div className="shrink-0 bg-white border-b border-slate-200 px-3 py-1.5 flex items-center justify-between gap-2">
+      <div className="shrink-0 bg-white border-b border-slate-200 pl-3 pr-6 py-1.5 flex items-center justify-between gap-2">
         <button
           type="button"
-          onClick={() => void refreshContext()}
+          onClick={() => {
+            void refreshContext();
+            void syncLiveSelection('manual');
+          }}
           title="点击刷新当前文档上下文"
           className="min-w-0 flex items-center gap-1.5 text-[13px] text-black hover:underline cursor-pointer truncate"
         >
@@ -491,38 +967,47 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
 
       {/* Main Message Feed */}
       <main className="flex-1 overflow-y-auto px-3 py-3 space-y-3">
-        {messages.length === 0 ? (
-          <div className="space-y-2.5">
-            <div className="text-[13.5px] font-semibold text-black px-0.5">
-              快捷办公技能（点击一键执行）
-            </div>
-            <div className="grid grid-cols-1 gap-2">
-              {hostSkills.map((skill) => (
-                <button
-                  key={skill.id}
-                  type="button"
-                  onClick={() => handleRunSkill(skill)}
-                  className="text-left p-3 rounded-xl bg-white border border-slate-200 hover:border-blue-400 hover:bg-blue-50/30 transition-all cursor-pointer group"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-[14.5px] text-black">
-                      {skill.name}
-                    </span>
-                    <Wand2 className="w-4 h-4 text-black opacity-60 group-hover:opacity-100 shrink-0" />
-                  </div>
-                  <p className="text-[13px] text-black mt-1 leading-relaxed">
-                    {skill.description}
-                  </p>
-                </button>
-              ))}
-            </div>
-          </div>
-        ) : (
-          messages.map((msg) => {
+        {messages.map((msg) => {
             if (msg.role === 'user') {
               return (
                 <div key={msg.id} className="flex justify-end">
                   <div className="max-w-[92%] rounded-2xl rounded-tr-sm bg-blue-600 text-white px-3.5 py-2.5 text-[14.5px] shadow-2xs space-y-1.5">
+                    {msg.comments && msg.comments.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center gap-1 text-[12px] font-semibold opacity-95">
+                          <MessageSquareText className="w-3.5 h-3.5 shrink-0" />
+                          <span>汇总评论（{msg.comments.length} 条）</span>
+                        </div>
+                        <div className="space-y-1.5">
+                          {msg.comments.map((c, idx) => (
+                            <div
+                              key={c.id}
+                              className="rounded-lg bg-white/15 border-l-2 border-white/85 px-2.5 py-1.5 text-[12.5px] space-y-1"
+                            >
+                              <div className="flex items-center gap-1.5 text-[11.5px] font-medium opacity-90">
+                                <span className="px-1 rounded bg-white/20 text-[11px] font-semibold">
+                                  #{idx + 1}
+                                </span>
+                              </div>
+                              {c.quotedText && (
+                                <div className="text-[11.5px] opacity-80 border-l border-white/50 pl-1.5 line-clamp-2 whitespace-pre-wrap break-words">
+                                  {c.quotedText}
+                                </div>
+                              )}
+                              <div className="whitespace-pre-wrap break-words font-medium">
+                                {c.comment}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {msg.quotes && msg.quotes.length > 0 && (
+                      <MessageQuotesBlock
+                        quotes={msg.quotes}
+                        onLocateQuote={(item) => void handleLocateQuote(item)}
+                      />
+                    )}
                     {msg.attachments && msg.attachments.length > 0 && (
                       <div className="flex flex-wrap gap-1">
                         {msg.attachments.map((att) => (
@@ -536,7 +1021,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                         ))}
                       </div>
                     )}
-                    <div className="whitespace-pre-wrap break-words">{msg.text}</div>
+                    {msg.text && <div className="whitespace-pre-wrap break-words">{msg.text}</div>}
                   </div>
                 </div>
               );
@@ -624,19 +1109,9 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                 )}
               </div>
             );
-          })
-        )}
+          })}
         <div ref={scrollEndRef} />
       </main>
-
-      {/* Toast Notification */}
-      {toast && (
-        <div className="fixed bottom-28 left-3 right-3 z-30 pointer-events-none flex justify-center">
-          <div className="px-3.5 py-2 rounded-lg bg-slate-900/95 text-white text-[13.5px] shadow-lg max-w-full truncate">
-            {toast}
-          </div>
-        </div>
-      )}
 
       {/* Composer Footer */}
       <footer className="shrink-0 bg-white border-t border-slate-200 p-2.5 space-y-2 relative">
@@ -667,6 +1142,38 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
           </div>
         )}
 
+        {/* AGY-style Pending Comments Tray (multi-spot review comments collected from floating bubble) */}
+        <PendingCommentsTray
+          comments={pendingComments}
+          expanded={commentsTrayExpanded}
+          onToggleExpanded={() => setCommentsTrayExpanded((v) => !v)}
+          onUpdateComment={(id, nextComment) => {
+            setPendingComments((prev) =>
+              prev.map((c) =>
+                c.id === id ? { ...c, comment: nextComment, updatedAt: Date.now() } : c,
+              ),
+            );
+          }}
+          onDeleteComment={(id) => {
+            setPendingComments((prev) => prev.filter((c) => c.id !== id));
+          }}
+          onClearAll={() => {
+            setPendingComments([]);
+          }}
+          onLocateComment={(item) => void handleLocateComment(item)}
+          flushEditRef={flushCommentEditRef}
+        />
+
+        {/* AGY-style Multi-Quote Tray (defaults to collapsed when >= 2 quotes) */}
+        <PendingQuotesTray
+          quotes={pendingQuotes}
+          expanded={quotesTrayExpanded}
+          onToggleExpanded={() => setQuotesTrayExpanded((v) => !v)}
+          onDeleteQuote={handleDeleteQuote}
+          onClearAll={handleClearQuotes}
+          onLocateQuote={(item) => void handleLocateQuote(item)}
+        />
+
         {/* Attachment preview chips */}
         {attachments.length > 0 && (
           <div className="flex flex-wrap gap-1.5">
@@ -691,10 +1198,18 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
           </div>
         )}
 
-        <div className="rounded-xl border border-slate-300 focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-100 bg-white transition-all">
+        <div
+          className={`rounded-xl border bg-white transition-all overflow-hidden ${
+            composerHighlight
+              ? 'border-blue-500 ring-2 ring-blue-200'
+              : 'border-slate-300 focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-100'
+          }`}
+        >
           <textarea
+            ref={textareaRef}
             rows={2}
             value={inputText}
+            onFocus={() => void syncLiveSelection('focus')}
             onChange={(e) => setInputText(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
@@ -702,11 +1217,17 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                 void handleSend();
               }
             }}
-            placeholder={`向 Gemini ${adapter.displayName} 下达指令（可拖入 PDF / 截图，Enter 发送）...`}
-            className="w-full px-3 pt-2.5 pb-1 bg-transparent text-[14.5px] text-black placeholder:text-neutral-600 focus:outline-none resize-none"
+            placeholder={
+              pendingComments.length > 0
+                ? `补充总体说明（可选，直接按 Enter 或点击发送提交全部 ${pendingComments.length} 条评论）...`
+                : pendingQuotes.length > 0
+                  ? `已引用 ${pendingQuotes.length} 处内容，输入问题或修改指令（Enter 发送）...`
+                  : `向 Gemini ${adapter.displayName} 下达指令（可拖入 PDF / 截图，Enter 发送）...`
+            }
+            className="w-full px-2.5 pt-2 pb-1 bg-transparent text-[13px] text-black placeholder:text-neutral-600 focus:outline-none resize-none"
           />
-          <div className="px-2 pb-2 flex items-center justify-between gap-1.5">
-            <div className="flex items-center gap-1 min-w-0 flex-1">
+          <div className="px-2 pb-1.5 flex items-center justify-between gap-1.5">
+            <div className="flex items-center gap-0.5 min-w-0 flex-1">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -722,7 +1243,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
                 title="添加图片 / PDF / CSV / 文本附件"
-                className="p-1.5 rounded-lg text-black hover:bg-slate-100 cursor-pointer shrink-0"
+                className="p-1 rounded-md text-black hover:bg-slate-100 cursor-pointer shrink-0"
               >
                 <Paperclip className="w-4 h-4" />
               </button>
@@ -731,7 +1252,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                 type="button"
                 onClick={() => setShowSkillsMenu((v) => !v)}
                 title="快捷技能模板"
-                className={`p-1.5 rounded-lg cursor-pointer shrink-0 ${
+                className={`p-1 rounded-md cursor-pointer shrink-0 ${
                   showSkillsMenu
                     ? 'bg-blue-100 text-black'
                     : 'text-black hover:bg-slate-100'
@@ -744,7 +1265,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                 type="button"
                 onClick={() => void handleToggleWebSearch()}
                 title="切换 Google 联网检索"
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[13px] font-medium cursor-pointer shrink-0 border transition-colors ${
+                className={`ml-0.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[12.5px] font-medium cursor-pointer shrink-0 border transition-colors ${
                   config?.enableWebSearch
                     ? 'bg-blue-100 border-blue-400 text-black'
                     : 'bg-white border-slate-300 text-black hover:bg-slate-100'
@@ -753,25 +1274,13 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                 <Globe className="w-3.5 h-3.5" />
                 <span>联网</span>
               </button>
-
-              {/* Antigravity-style Model + Thinking Effort Picker right in Composer Toolbar */}
-              {config && (
-                <ModelPickerPopover
-                  config={config}
-                  onConfigUpdated={(next) => {
-                    setConfig(next);
-                    showToast(`已切换：${next.activeModel} (${next.thinkingLevel})`);
-                  }}
-                  onOpenSettings={() => setShowSettings(true)}
-                />
-              )}
             </div>
 
             {isStreaming ? (
               <button
                 type="button"
                 onClick={handleStop}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[13.5px] font-medium cursor-pointer shrink-0"
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md border border-transparent bg-rose-600 hover:bg-rose-700 text-white text-[12.5px] font-medium cursor-pointer shrink-0"
               >
                 <Square className="w-3.5 h-3.5 fill-current" />
                 <span>停止</span>
@@ -780,11 +1289,17 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
               <button
                 type="button"
                 onClick={() => void handleSend()}
-                disabled={!inputText.trim() && attachments.length === 0}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:text-black text-white text-[13.5px] font-medium cursor-pointer shrink-0 transition-colors"
+                disabled={
+                  !inputText.trim() &&
+                  attachments.length === 0 &&
+                  pendingComments.length === 0
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md border border-transparent bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:text-black text-white text-[12.5px] font-medium cursor-pointer shrink-0 transition-colors"
               >
                 <Send className="w-3.5 h-3.5" />
-                <span>发送</span>
+                <span>
+                  {pendingComments.length > 0 ? `发送 (${pendingComments.length})` : '发送'}
+                </span>
               </button>
             )}
           </div>
@@ -843,7 +1358,6 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
           onClose={() => setShowSettings(false)}
           onSaved={(next) => {
             setConfig(next);
-            showToast('配置已保存至本机');
           }}
         />
       )}

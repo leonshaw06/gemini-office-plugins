@@ -21,12 +21,35 @@
 - **PowerPoint 代理（对标 Claude for PowerPoint）**：
   - 整套演示文稿大纲与形状坐标精确读取、就地改写文本框（含回滚快照）与添加原生形状/表格
   - **母版主题解析 + 原生幻灯片/图表合成引擎**：通过 `getFileAsync` 解析当前 PPT 的 `theme1.xml` 配色方案、字体与页面比例，使用 `PptxGenJS` 生成 100% 原生可编辑的柱状/折线/饼图、KPI 卡片、表格与演讲备注，经 `insertSlidesFromBase64` 无缝插入当前演示文稿
+- **原生 Windows 悬浮气泡伴侣（引用 / 评论 / 提问）**：
+  - 在 **Word / Excel / PowerPoint** 中选中文本、单元格或形状后自动弹出轻量悬浮条（`native/windows-bubble/`，基于 Windows 内置 `.NET Framework` + WPF 编译，零额外运行时依赖）
+  - **引用（多处累积）**：将多处选区连同位置锚点（Word 段落 / Excel 单元格地址 / PPT 页码与形状）暂存到侧边栏待引用托盘，支持点击直达原文、单独移除或清空，随对话一次性发送（单条直接展示，多条默认折叠）
+  - **评论（批注式汇总）**：悬浮框内录入评论或修改意见（`Enter` 添加、`Shift+Enter` 换行），暂存至侧边栏待发送评论托盘；支持展开编辑、点击定位、逐条删除或清空，可搭配补充总指令汇总提交 AI 逐条处理
+  - **提问（快捷追问）**：打开内联提问框，内置 **解释 / 润色 / 总结 / 翻译** 一键指令芯片，携带当前选区直接发起对话
+  - 侧边栏与本地 Hub 通过实时选区桥接（`/api/selection`、`/api/bubble/events` SSE + `selection_probe`）协同，支持同一宿主多文档窗口活动探测；未发送的引用与评论草稿按宿主保存于 `sessionStorage`
 - **跨应用共享工作区（Cross-App Shared Workspace）**：
   - 在 Excel 中分析汇总后推送到共享工作区，切到 PowerPoint 或 Word 中直接 `@引用` 自动生成原生图表汇报页或配套报告
 - **可控安全与多模态**：
   - 三档权限：`只读 Ask` | `确认 Review`（写入前弹出操作预览卡审批）| `自动 Auto`
+  - 紧凑顶栏设计：新建对话、共享工作区、设置、帮助，以及右上角向下展开的模型与思考深度选择器
   - 拖入图片 / PDF / CSV / TXT 多模态附件提问、动态拉取可用模型列表、深度思考折叠展示、Google Search 联网检索开关
   - 所有配置与 API Key 仅保存于本机 `~/.gemini-office/config.json`，支持 HTTP/HTTPS 网络代理
+
+---
+
+## 目录结构
+
+```text
+gemini-office-plugins/
+├── packages/
+│   ├── shared/              # 共享类型定义、Citation 协议与工具契约
+│   ├── server/              # 本地 HTTPS Hub、多模型网关、SSE 选区桥接与 PPT 合成引擎
+│   └── addin/               # Office.js 任务窗格（React + Vite，Word/Excel/PPT 适配器与托盘组件）
+├── native/
+│   └── windows-bubble/      # 原生 Windows 悬浮气泡伴侣源码（C# / WPF）与构建脚本
+├── manifests/               # 生成的三端 Manifest 与 catalog/ 受信任目录副本
+└── scripts/                 # 一键部署、守护自启、受信任目录安装与开发脚本
+```
 
 ---
 
@@ -42,8 +65,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup-windows.ps1
 
 该脚本会自动完成：
 1. 安装本机受信任 HTTPS 开发证书（首次会弹出 Windows 证书信任提示，点「是」即可）
-2. 生成高清 PNG 图标与三端合一 XML Manifest（`manifests/manifest.all.xml`）
-3. 编译 `shared` / `server` / `addin`
+2. 生成高清 PNG 图标与三端合一 XML Manifest（`manifests/manifest.all.xml`，同步输出至 `manifests/catalog/manifest.all.xml`）
+3. 编译 `shared` / `server` / `addin` 与原生悬浮气泡伴侣（`GeminiOfficeBubble.exe`）
 4. 将插件注册到本机 Microsoft 365 桌面版加载项目录
 
 ### 2. 开启无黑框开机自启动后台服务（推荐，配置一次永久免手动启动）
@@ -52,11 +75,15 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup-windows.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\autostart-windows.ps1 -Action Install
 ```
 
-执行后服务会在后台静默运行（无命令行黑框，自动崩溃重启，日志位于 `%USERPROFILE%\.gemini-office\logs\hub.log`），以后每次开机打开 Word / Excel / PowerPoint 即可直接使用！
+执行后守护进程会在后台静默拉起本地 Hub 与原生悬浮气泡伴侣（无命令行黑框，自动崩溃重启）：
+- Hub 日志：`%USERPROFILE%\.gemini-office\logs\hub.log`
+- 悬浮气泡日志：`%USERPROFILE%\.gemini-office\logs\bubble.log`
+
+以后每次开机打开 Word / Excel / PowerPoint 即可直接使用！
 
 常用管理命令：
 ```powershell
-# 查看后台服务与自启动状态
+# 查看后台服务、自启动与悬浮气泡状态
 powershell -ExecutionPolicy Bypass -File .\scripts\autostart-windows.ps1 -Action Status
 
 # 重启服务（更新代码或重新构建后）
@@ -73,10 +100,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\autostart-windows.ps1 -Action
 
 1. 打开 **Word / Excel / PowerPoint** 任意文档
 2. 在顶部 **「开始 (Home)」** 选项卡最右侧找到 **「Gemini 助手」** 按钮并点击
-3. 首次使用点击侧边栏右上角齿轮图标 **「设置」**：
+3. 首次使用点击侧边栏顶部齿轮图标 **「设置」**：
    - 选择 **Google Gemini API** 或 **OpenAI 兼容接口 / Anthropic 兼容接口**（也可点击「新增接口」）
    - 填写 API Key（以及可选的自定义 Base URL 和本地代理地址，如 `http://127.0.0.1:7890`）
-   - 点击 **「拉取可用模型列表」** 选择模型并保存即可开始使用！
+   - 点击 **「拉取可用模型列表」** 选择模型并保存，之后可在顶栏右侧模型选择器中快速切换模型与思考深度！
 
 ---
 
@@ -91,16 +118,19 @@ npm run sideload:word
 npm run sideload:excel
 npm run sideload:ppt
 
-# 重新生成并校验全部 Manifest
+# 重新生成并校验全部 Manifest（自动同步 manifests/catalog/manifest.all.xml）
 npm run manifests:generate
 npm run manifests:validate
+
+# 单独编译原生 Windows 悬浮气泡伴侣（输出至 native/windows-bubble/bin/，已被 .gitignore 忽略）
+npm run build:bubble
 
 # 全仓类型检查、构建与单元测试
 npm run typecheck
 npm run build
 npm test
 
-# 注销已注册的本地加载项
+# 注销已注册的本地开发人员加载项
 powershell -ExecutionPolicy Bypass -File .\scripts\setup-windows.ps1 -Unregister
 ```
 
@@ -108,9 +138,19 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup-windows.ps1 -Unregister
 
 启动服务后，可直接在 Chrome / Edge 访问 `https://localhost:3443/taskpane.html` 调试设置、模型拉取与聊天界面。
 
-### 若顶部「开始」选项卡未显示按钮（备选手动加载方式）
+### 若顶部「开始」选项卡未显示按钮（受信任共享文件夹目录）
 
-若公司电脑策略限制了注册表开发加载项，可使用 Office 官方「受信任加载项目录」方式：
-1. 打开 Word/Excel/PowerPoint → **文件 → 选项 → 信任中心 → 信任中心设置 → 受信任的加载项目录**
-2. 添加本项目的 `manifests` 文件夹的本地共享路径（如 `\\localhost\...`），勾选「在菜单中显示」并重启 Office
-3. 在 **加载项 → 共享文件夹** 中选择 **Gemini Office 助手** 即可。
+可使用内置脚本一键将 `manifests/catalog/manifest.all.xml` 注册为 Office 官方「受信任的加载项目录」（会自动创建本机只读 SMB 共享 `\\<计算机名>\GeminiOfficeCatalog`、写入注册表并清理旧的开发人员加载项注册以避免冲突；如需保留旧注册可加 `-KeepDeveloperRegistration`）：
+
+```powershell
+# 安装受信任共享文件夹目录（首次会弹出 UAC 提权提示）
+powershell -ExecutionPolicy Bypass -File .\scripts\install-trusted-catalog.ps1 -Action Install
+
+# 查看状态 / 卸载恢复
+powershell -ExecutionPolicy Bypass -File .\scripts\install-trusted-catalog.ps1 -Action Status
+powershell -ExecutionPolicy Bypass -File .\scripts\install-trusted-catalog.ps1 -Action Uninstall
+```
+
+安装后完全重启 Word / Excel / PowerPoint，在 **「开始」→「加载项」→「更多加载项」→「共享文件夹」** 中选择 **Gemini Office** 点击「添加」即可。
+
+> 若公司电脑策略限制了脚本或 SMB 共享，也可手动在 **文件 → 选项 → 信任中心 → 信任中心设置 → 受信任的加载项目录** 中添加本项目 `manifests/catalog` 的共享路径，勾选「在菜单中显示」并重启 Office。

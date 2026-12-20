@@ -4,7 +4,13 @@ import type {
   ToolCallResult,
   ToolDefinition,
 } from '@gemini-office/shared';
-import type { HostAdapter, HostContextSnapshot } from '../../core/hostAdapter';
+import {
+  getOfficeDocumentFileName,
+  subscribeOfficeSelectionChanged,
+  type HostAdapter,
+  type HostContextSnapshot,
+  type SelectionQuote,
+} from '../../core/hostAdapter';
 
 function supportsWordApi(version: string): boolean {
   try {
@@ -301,6 +307,113 @@ export class WordHostAdapter implements HostAdapter {
       if (supportsWordApi(v)) caps.push(`WordApi ${v}`);
     }
     return caps;
+  }
+
+  async getLiveSelection(): Promise<SelectionQuote | null> {
+    return Word.run(async (context) => {
+      const sel = context.document.getSelection();
+      sel.load('text');
+      await context.sync();
+      const text = sel.text
+        .replace(/\r\n/g, '\n')
+        .replace(/\r/g, '\n')
+        .replace(/\u0007/g, '')
+        .trim();
+      if (!text) return null;
+
+      const fileName = getOfficeDocumentFileName();
+      let source = 'word:selection';
+      let locationParts: string[] = [];
+
+      try {
+        const selParas = sel.paragraphs;
+        selParas.load('items/text,items/style');
+        const cell = sel.parentTableCellOrNullObject;
+        cell.load('isNullObject,rowIndex,cellIndex');
+        await context.sync();
+
+        let firstNonEmptyIdx = selParas.items.findIndex((p) => p.text.trim().length > 0);
+        if (firstNonEmptyIdx < 0) firstNonEmptyIdx = 0;
+        let lastNonEmptyIdx = firstNonEmptyIdx;
+        for (let i = selParas.items.length - 1; i >= firstNonEmptyIdx; i--) {
+          if (selParas.items[i]!.text.trim().length > 0) {
+            lastNonEmptyIdx = i;
+            break;
+          }
+        }
+        const effectiveParaCount = Math.max(1, lastNonEmptyIdx - firstNonEmptyIdx + 1);
+        const anchorPara = selParas.items[firstNonEmptyIdx];
+
+        let startParaIdx: number | null = null;
+        let nearestHeading = '';
+
+        if (anchorPara) {
+          try {
+            const prefixRange = context.document.body
+              .getRange(Word.RangeLocation.start)
+              .expandTo(anchorPara.getRange(Word.RangeLocation.content));
+            const prefixParas = prefixRange.paragraphs;
+            prefixParas.load('items/style,items/text');
+            await context.sync();
+
+            if (prefixParas.items.length > 0) {
+              startParaIdx = prefixParas.items.length - 1;
+              // Walk backward to locate the nearest heading above this paragraph
+              for (let i = startParaIdx - 1; i >= 0; i--) {
+                const p = prefixParas.items[i]!;
+                const pt = p.text.trim();
+                if (pt && /heading|标题|title/i.test(p.style)) {
+                  nearestHeading = pt.length > 18 ? `${pt.slice(0, 18)}…` : pt;
+                  break;
+                }
+              }
+            }
+          } catch {
+            // Selection may live outside main body story (e.g. header, footer, or text box)
+          }
+        }
+
+        if (startParaIdx !== null) {
+          const endParaIdx = startParaIdx + effectiveParaCount - 1;
+          source =
+            endParaIdx > startParaIdx
+              ? `word:p:${startParaIdx}-${endParaIdx}`
+              : `word:p:${startParaIdx}`;
+          locationParts.push(
+            endParaIdx > startParaIdx
+              ? `第 ${startParaIdx + 1}-${endParaIdx + 1} 段`
+              : `第 ${startParaIdx + 1} 段`,
+          );
+        }
+
+        if (!cell.isNullObject) {
+          locationParts.push(`表格 第${cell.rowIndex + 1}行第${cell.cellIndex + 1}列`);
+        }
+
+        if (nearestHeading) {
+          locationParts.push(nearestHeading);
+        }
+      } catch {
+        // Fallback cleanly if extended selection metadata cannot be queried
+      }
+
+      if (locationParts.length === 0) {
+        locationParts = [`Word 选区 · ${text.length} 字`];
+      }
+      if (fileName) {
+        locationParts.push(fileName);
+      }
+
+      return {
+        source,
+        label: locationParts.join(' · '),
+        text,
+      };
+    });
+  }
+
+  subscribeSelectionChanged(onChange: () => void): () => void {
+    return subscribeOfficeSelectionChanged(onChange);
   }
 
   async getContextSnapshot(): Promise<HostContextSnapshot> {

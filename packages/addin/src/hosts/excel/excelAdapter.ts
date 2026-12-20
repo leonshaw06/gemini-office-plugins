@@ -4,7 +4,14 @@ import type {
   ToolCallResult,
   ToolDefinition,
 } from '@gemini-office/shared';
-import type { HostAdapter, HostContextSnapshot, UndoCapability } from '../../core/hostAdapter';
+import {
+  getOfficeDocumentFileName,
+  subscribeOfficeSelectionChanged,
+  type HostAdapter,
+  type HostContextSnapshot,
+  type SelectionQuote,
+  type UndoCapability,
+} from '../../core/hostAdapter';
 
 const EXCEL_ERROR_TOKENS = new Set([
   '#REF!',
@@ -386,6 +393,65 @@ export class ExcelHostAdapter implements HostAdapter {
         message: `回退失败：${err instanceof Error ? err.message : String(err)}`,
       };
     }
+  }
+
+  async getLiveSelection(): Promise<SelectionQuote | null> {
+    return Excel.run(async (context) => {
+      const selection = context.workbook.getSelectedRange();
+      selection.load('address,rowCount,columnCount');
+      await context.sync();
+
+      const selAddr = selection.address;
+      const rowCount = selection.rowCount;
+      const colCount = selection.columnCount;
+      if (rowCount <= 0 || colCount <= 0) return null;
+
+      const cellTotal = rowCount * colCount;
+      const previewRowCount = Math.min(rowCount, 15);
+      const previewColCount = Math.min(colCount, 10);
+      const previewRange =
+        rowCount > 15 || colCount > 10
+          ? selection.getCell(0, 0).getResizedRange(previewRowCount - 1, previewColCount - 1)
+          : selection;
+      previewRange.load('values');
+      await context.sync();
+
+      const previewRows = previewRange.values;
+
+      const hasContent =
+        cellTotal > 1
+          ? previewRows.some((r) => r.some((cell) => String(cell ?? '').trim() !== ''))
+          : String(previewRows[0]?.[0] ?? '').trim() !== '';
+
+      if (!hasContent) return null;
+
+      const body =
+        cellTotal === 1
+          ? String(previewRows[0]?.[0] ?? '').trim()
+          : formatMatrixAsMarkdown(previewRows, 15, 10);
+
+      const truncatedNote =
+        rowCount > 15 || colCount > 10
+          ? `\n\n（仅预览前 ${Math.min(rowCount, 15)}×${Math.min(colCount, 10)}，共 ${rowCount}×${colCount}）`
+          : '';
+
+      const fileName = getOfficeDocumentFileName();
+      const sizeNote = cellTotal > 1 ? ` (${rowCount}×${colCount})` : '';
+      const labelParts = [`${selAddr}${sizeNote}`];
+      if (fileName) {
+        labelParts.push(fileName);
+      }
+
+      return {
+        source: selAddr,
+        label: labelParts.join(' · '),
+        text: `${body}${truncatedNote}`,
+      };
+    });
+  }
+
+  subscribeSelectionChanged(onChange: () => void): () => void {
+    return subscribeOfficeSelectionChanged(onChange);
   }
 
   async getContextSnapshot(): Promise<HostContextSnapshot> {

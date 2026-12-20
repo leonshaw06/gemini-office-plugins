@@ -5,8 +5,14 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { streamSSE } from 'hono/streaming';
 import type {
+  BubbleActionEvent,
+  BubbleActionType,
   ChatStreamRequest,
+  OfficeHostType,
   PptBuildRequest,
+  SelectionProbeEvent,
+  SelectionStateSnapshot,
+  SelectionSyncReason,
   StreamEvent,
 } from '@gemini-office/shared';
 import {
@@ -44,6 +50,59 @@ const MIME_TYPES: Record<string, string> = {
 
 export function createApp(): Hono {
   const app = new Hono();
+
+  let currentSelection: SelectionStateSnapshot | null = null;
+  let lastSelectionTimestamp = 0;
+  const selectionListeners = new Set<(snap: SelectionStateSnapshot) => void>();
+
+  interface BubbleClient {
+    host?: OfficeHostType;
+    clientId?: string;
+    sendAction: (ev: BubbleActionEvent) => void;
+    sendProbe: (ev: SelectionProbeEvent) => void;
+  }
+
+  const bubbleClients = new Set<BubbleClient>();
+  const lastActiveClientByHost = new Map<OfficeHostType, string>();
+  const lastActiveWindowByHost = new Map<OfficeHostType, string>();
+  const pendingWindowByHost = new Map<OfficeHostType, { windowKey: string; at: number }>();
+  const probePositiveClientByGesture = new Map<string, string>();
+
+  const nextMonotonicTimestamp = () => {
+    const now = Date.now();
+    lastSelectionTimestamp = now > lastSelectionTimestamp ? now : lastSelectionTimestamp + 1;
+    return lastSelectionTimestamp;
+  };
+
+  const getHostClients = (host: OfficeHostType): BubbleClient[] => {
+    const matches: BubbleClient[] = [];
+    for (const client of bubbleClients) {
+      if (client.host === host) {
+        matches.push(client);
+      }
+    }
+    return matches;
+  };
+
+  const broadcastSelection = (snap: SelectionStateSnapshot) => {
+    for (const listener of selectionListeners) {
+      try {
+        listener(snap);
+      } catch {
+        // ignore broken subscriber
+      }
+    }
+  };
+
+  const broadcastBubbleAction = (ev: BubbleActionEvent) => {
+    for (const client of bubbleClients) {
+      try {
+        client.sendAction(ev);
+      } catch {
+        // ignore broken subscriber
+      }
+    }
+  };
 
   app.use(
     '/api/*',
@@ -170,6 +229,366 @@ export function createApp(): Hono {
       const message = err instanceof Error ? err.message : String(err);
       return c.json({ ok: false, error: message }, 500);
     }
+  });
+
+  const waitForHeartbeat = (ms: number, onCancel: (cancel: () => void) => void) =>
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      onCancel(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+
+  // Live selection bridge between Office Add-in and native floating bubble
+  app.get('/api/selection', (c) => {
+    return c.json({ ok: true, selection: currentSelection });
+  });
+
+  app.post('/api/selection', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as Partial<SelectionStateSnapshot>;
+    const host: OfficeHostType =
+      body.host === 'word' || body.host === 'excel' || body.host === 'powerpoint'
+        ? body.host
+        : 'browser';
+    const hasSelection = Boolean(body.hasSelection && body.text && body.text.trim().length > 0);
+    const clientId =
+      typeof body.clientId === 'string' && body.clientId.trim()
+        ? body.clientId.trim().slice(0, 80)
+        : undefined;
+    const gestureId =
+      typeof body.gestureId === 'number' && Number.isFinite(body.gestureId) && body.gestureId > 0
+        ? Math.floor(body.gestureId)
+        : undefined;
+    const reason: SelectionSyncReason | undefined =
+      body.reason === 'init' ||
+      body.reason === 'selection_event' ||
+      body.reason === 'focus' ||
+      body.reason === 'manual' ||
+      body.reason === 'probe'
+        ? body.reason
+        : undefined;
+
+    // Track active taskpane client & window binding for multi-window hosts
+    if (host !== 'browser' && clientId) {
+      const hostClients = getHostClients(host);
+      if (reason === 'selection_event' || reason === 'manual' || hostClients.length <= 1) {
+        lastActiveClientByHost.set(host, clientId);
+        const pendingWin = pendingWindowByHost.get(host);
+        if (pendingWin && Date.now() - pendingWin.at <= 5000) {
+          lastActiveWindowByHost.set(host, pendingWin.windowKey);
+          if (reason === 'selection_event') {
+            pendingWindowByHost.delete(host);
+          }
+        }
+      }
+    }
+
+    // If multiple clients respond to the same gesture probe, don't let a background
+    // client's empty response overwrite a confirmed non-empty selection for that gesture.
+    if (gestureId && clientId && host !== 'browser') {
+      const gKey = `${host}:${gestureId}`;
+      if (hasSelection) {
+        probePositiveClientByGesture.set(gKey, clientId);
+        if (probePositiveClientByGesture.size > 64) {
+          const oldestKey = probePositiveClientByGesture.keys().next().value;
+          if (oldestKey) probePositiveClientByGesture.delete(oldestKey);
+        }
+      } else {
+        const winner = probePositiveClientByGesture.get(gKey);
+        if (winner && winner !== clientId) {
+          return c.json({ ok: true, selection: currentSelection, ignored: true });
+        }
+      }
+    }
+
+    const snap: SelectionStateSnapshot = {
+      host,
+      hasSelection,
+      source: hasSelection ? String(body.source || '').slice(0, 200) : undefined,
+      label: hasSelection ? String(body.label || '当前选区').slice(0, 120) : undefined,
+      text: hasSelection ? String(body.text || '').slice(0, 12000) : undefined,
+      updatedAt: nextMonotonicTimestamp(),
+      clientId,
+      gestureId,
+      reason,
+    };
+    currentSelection = snap;
+    broadcastSelection(snap);
+    return c.json({ ok: true, selection: snap });
+  });
+
+  app.post('/api/selection/probe', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      host?: string;
+      gestureId?: number;
+      windowKey?: string;
+    };
+    const host: OfficeHostType | null =
+      body.host === 'word' || body.host === 'excel' || body.host === 'powerpoint'
+        ? body.host
+        : null;
+    if (!host) {
+      return c.json({ ok: false, error: 'host 必须是 word、excel 或 powerpoint' }, 400);
+    }
+
+    const gestureId =
+      typeof body.gestureId === 'number' && Number.isFinite(body.gestureId) && body.gestureId > 0
+        ? Math.floor(body.gestureId)
+        : 0;
+    const windowKey =
+      typeof body.windowKey === 'string' && body.windowKey.trim()
+        ? body.windowKey.trim().slice(0, 64)
+        : '';
+
+    const hostClients = getHostClients(host);
+    if (hostClients.length === 0) {
+      return c.json({
+        ok: true,
+        listenerCount: 0,
+        probedCount: 0,
+        deferred: false,
+      });
+    }
+
+    const now = Date.now();
+    const probeEvent: SelectionProbeEvent = { host, gestureId, ts: now };
+
+    if (hostClients.length === 1) {
+      const only = hostClients[0]!;
+      if (windowKey) {
+        lastActiveWindowByHost.set(host, windowKey);
+        if (only.clientId) lastActiveClientByHost.set(host, only.clientId);
+      }
+      only.sendProbe(probeEvent);
+      return c.json({
+        ok: true,
+        listenerCount: 1,
+        probedCount: 1,
+        deferred: false,
+      });
+    }
+
+    // Multiple taskpanes open for the same host: only probe directly when we know
+    // the mouse gesture happened in the same top-level window as the last active client.
+    const activeClientId = lastActiveClientByHost.get(host);
+    const activeWindowKey = lastActiveWindowByHost.get(host);
+    const matchedClient = activeClientId
+      ? hostClients.find((cl) => cl.clientId === activeClientId)
+      : undefined;
+
+    if (matchedClient && windowKey && activeWindowKey === windowKey) {
+      matchedClient.sendProbe(probeEvent);
+      return c.json({
+        ok: true,
+        listenerCount: hostClients.length,
+        probedCount: 1,
+        deferred: false,
+      });
+    }
+
+    if (windowKey) {
+      pendingWindowByHost.set(host, { windowKey, at: now });
+    }
+    return c.json({
+      ok: true,
+      listenerCount: hostClients.length,
+      probedCount: 0,
+      deferred: true,
+    });
+  });
+
+  app.get('/api/selection/events', (c) => {
+    return streamSSE(c, async (stream) => {
+      let closed = false;
+      let cancelSleep: (() => void) | null = null;
+      const sendSnap = async (snap: SelectionStateSnapshot) => {
+        if (closed) return;
+        try {
+          await stream.writeSSE({
+            event: 'selection',
+            data: JSON.stringify(snap),
+          });
+        } catch {
+          closed = true;
+          cancelSleep?.();
+        }
+      };
+
+      const listener = (snap: SelectionStateSnapshot) => {
+        void sendSnap(snap);
+      };
+      selectionListeners.add(listener);
+
+      stream.onAbort(() => {
+        closed = true;
+        selectionListeners.delete(listener);
+        cancelSleep?.();
+      });
+
+      if (currentSelection) {
+        await sendSnap(currentSelection);
+      } else {
+        await sendSnap({
+          host: 'browser',
+          hasSelection: false,
+          updatedAt: Date.now(),
+        });
+      }
+
+      while (!closed) {
+        await waitForHeartbeat(20000, (fn) => {
+          cancelSleep = fn;
+        });
+        cancelSleep = null;
+        if (closed) break;
+        try {
+          await stream.writeSSE({ event: 'ping', data: '{}' });
+        } catch {
+          closed = true;
+        }
+      }
+      selectionListeners.delete(listener);
+    });
+  });
+
+  app.post('/api/bubble/action', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      action?: string;
+      prompt?: string;
+      host?: string;
+      selection?: {
+        source?: string;
+        label?: string;
+        text?: string;
+      };
+    };
+    const action: BubbleActionType =
+      body.action === 'ask'
+        ? 'ask'
+        : body.action === 'comment'
+          ? 'comment'
+          : 'quote';
+    const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 4000) : undefined;
+    const targetHost: OfficeHostType | undefined =
+      body.host === 'word' || body.host === 'excel' || body.host === 'powerpoint'
+        ? body.host
+        : currentSelection?.host;
+
+    const inlineSelText =
+      typeof body.selection?.text === 'string' ? body.selection.text.trim() : '';
+    const selectionMatchesHost =
+      currentSelection?.hasSelection &&
+      currentSelection.text &&
+      (!targetHost || currentSelection.host === targetHost);
+
+    const resolvedSelection = inlineSelText
+      ? {
+          source: String(body.selection?.source || '').slice(0, 200),
+          label: String(body.selection?.label || '当前选区').slice(0, 120),
+          text: inlineSelText.slice(0, 12000),
+        }
+      : selectionMatchesHost
+        ? {
+            source: currentSelection!.source || '',
+            label: currentSelection!.label || '当前选区',
+            text: currentSelection!.text!,
+          }
+        : undefined;
+
+    const ev: BubbleActionEvent = {
+      id: `ba_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      action,
+      host: targetHost,
+      prompt: action === 'ask' || action === 'comment' ? prompt : undefined,
+      selection: resolvedSelection,
+      createdAt: Date.now(),
+    };
+    broadcastBubbleAction(ev);
+    return c.json({ ok: true, event: ev, listenerCount: bubbleClients.size });
+  });
+
+  app.get('/api/bubble/events', (c) => {
+    const rawHost = c.req.query('host');
+    const clientHost: OfficeHostType | undefined =
+      rawHost === 'word' || rawHost === 'excel' || rawHost === 'powerpoint' ? rawHost : undefined;
+    const rawClientId = c.req.query('clientId');
+    const clientId =
+      typeof rawClientId === 'string' && rawClientId.trim()
+        ? rawClientId.trim().slice(0, 80)
+        : undefined;
+
+    return streamSSE(c, async (stream) => {
+      let closed = false;
+      let cancelSleep: (() => void) | null = null;
+      const client: BubbleClient = {
+        host: clientHost,
+        clientId,
+        sendAction: (ev: BubbleActionEvent) => {
+          if (closed) return;
+          void stream
+            .writeSSE({
+              event: 'action',
+              data: JSON.stringify(ev),
+            })
+            .catch(() => {
+              closed = true;
+              cancelSleep?.();
+            });
+        },
+        sendProbe: (ev: SelectionProbeEvent) => {
+          if (closed) return;
+          void stream
+            .writeSSE({
+              event: 'selection_probe',
+              data: JSON.stringify(ev),
+            })
+            .catch(() => {
+              closed = true;
+              cancelSleep?.();
+            });
+        },
+      };
+      bubbleClients.add(client);
+      if (clientHost && clientId && !lastActiveClientByHost.has(clientHost)) {
+        lastActiveClientByHost.set(clientHost, clientId);
+      }
+
+      stream.onAbort(() => {
+        closed = true;
+        bubbleClients.delete(client);
+        cancelSleep?.();
+      });
+
+      await stream.writeSSE({
+        event: 'ready',
+        data: JSON.stringify({ ok: true, timestamp: Date.now() }),
+      });
+
+      while (!closed) {
+        await waitForHeartbeat(20000, (fn) => {
+          cancelSleep = fn;
+        });
+        cancelSleep = null;
+        if (closed) break;
+        try {
+          await stream.writeSSE({ event: 'ping', data: '{}' });
+        } catch {
+          closed = true;
+        }
+      }
+      bubbleClients.delete(client);
+      if (clientHost && clientId && lastActiveClientByHost.get(clientHost) === clientId) {
+        const remaining = getHostClients(clientHost);
+        const nextClient = remaining.find((cl) => cl.clientId);
+        if (nextClient?.clientId) {
+          lastActiveClientByHost.set(clientHost, nextClient.clientId);
+        } else {
+          lastActiveClientByHost.delete(clientHost);
+          lastActiveWindowByHost.delete(clientHost);
+        }
+      }
+    });
   });
 
   // Cross-App Shared Workspace endpoints

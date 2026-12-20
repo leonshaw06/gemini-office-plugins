@@ -22,6 +22,7 @@ interface ModelPickerPopoverProps {
   config: AppConfigPublic;
   onConfigUpdated: (next: AppConfigPublic) => void;
   onOpenSettings: () => void;
+  placement?: 'down' | 'up';
 }
 
 const SHORT_LEVEL_LABELS: Record<ThinkingLevel, string> = {
@@ -73,19 +74,29 @@ const GeminiSparkleIcon: React.FC<{ className?: string }> = ({ className = 'w-4 
   </svg>
 );
 
-function ProviderModelIcon({ kind, modelId }: { kind: ProviderKind; modelId: string }) {
+function ProviderModelIcon({
+  kind,
+  modelId,
+  className = 'w-4 h-4',
+}: {
+  kind: ProviderKind;
+  modelId: string;
+  className?: string;
+}) {
   if (kind === 'gemini' || modelId.toLowerCase().includes('gemini')) {
-    return <GeminiSparkleIcon className="w-4 h-4" />;
+    return <GeminiSparkleIcon className={className} />;
   }
-  return <Cpu className="w-4 h-4 text-black shrink-0" />;
+  return <Cpu className={`${className} text-black shrink-0`} />;
 }
 
 export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   config,
   onConfigUpdated,
   onOpenSettings,
+  placement = 'down',
 }) => {
   const [open, setOpen] = useState(false);
+  const [popoverTop, setPopoverTop] = useState(50);
   const [browsingProviderId, setBrowsingProviderId] = useState(config.activeProviderId);
   const [expandedModelId, setExpandedModelId] = useState<string | null>(null);
   const [modelsByProvider, setModelsByProvider] = useState<Record<string, ModelInfo[]>>(() =>
@@ -134,6 +145,10 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   // Sync browsing provider when opening & auto-fetch once if cache is empty
   const handleToggleOpen = () => {
     if (!open) {
+      if (placement === 'down' && containerRef.current) {
+        const rect = containerRef.current.getBoundingClientRect();
+        setPopoverTop(Math.round(rect.bottom + 6));
+      }
       setBrowsingProviderId(config.activeProviderId);
       setExpandedModelId(activeModelId || null);
       setErrorMsg(null);
@@ -216,29 +231,42 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   };
 
   return (
-    <div ref={containerRef} className="relative min-w-0 flex-1 max-w-[230px]">
-      {/* Trigger Pill in Composer Toolbar (Red Box Area) */}
+    <div ref={containerRef} className="relative min-w-0 max-w-full flex justify-end">
+      {/* Trigger Pill */}
       <button
         type="button"
         onClick={handleToggleOpen}
         title={`${activeModelId}${activeCap.supported ? ` · ${SHORT_LEVEL_LABELS[effectiveActiveLevel]}` : ''}`}
-        className="w-full inline-flex items-center justify-between gap-1.5 px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-black text-[13px] font-medium cursor-pointer transition-colors"
+        className="max-w-full inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-black text-[12px] font-medium cursor-pointer transition-colors"
       >
-        <span className="inline-flex items-center gap-1.5 min-w-0">
-          <ProviderModelIcon kind={activeProvider?.kind || 'gemini'} modelId={activeModelId} />
+        <span className="inline-flex items-center gap-1 min-w-0">
+          <ProviderModelIcon
+            kind={activeProvider?.kind || 'gemini'}
+            modelId={activeModelId}
+            className="w-3.5 h-3.5"
+          />
           <span className="truncate">{activeModelId || '选择模型'}</span>
           {activeCap.supported && (
-            <span className="shrink-0 text-[12px] font-normal px-1.5 py-0.2 rounded bg-slate-100 border border-slate-300 text-black">
+            <span className="shrink-0 text-[11px] leading-tight font-normal px-1 py-px rounded bg-slate-100 border border-slate-300 text-black">
               {SHORT_LEVEL_LABELS[effectiveActiveLevel]}
             </span>
           )}
         </span>
-        <ChevronDown className="w-3.5 h-3.5 text-black shrink-0" />
+        <ChevronDown
+          className={`w-3.5 h-3.5 text-black shrink-0 transition-transform ${
+            open ? 'rotate-180' : ''
+          }`}
+        />
       </button>
 
-      {/* Antigravity-style Upward Model + Thinking Effort Popover (full-width safe for narrow sidebars) */}
+      {/* Model + Thinking Effort Popover (full-width safe for narrow sidebars) */}
       {open && browsingProvider && (
-        <div className="fixed bottom-[58px] left-2.5 right-2.5 max-w-[390px] mx-auto bg-white rounded-xl border border-slate-300 shadow-2xl z-40 flex flex-col overflow-hidden text-black">
+        <div
+          style={placement === 'down' ? { top: popoverTop } : undefined}
+          className={`fixed ${
+            placement === 'down' ? 'max-h-[calc(100vh-64px)]' : 'bottom-[58px]'
+          } left-2.5 right-2.5 max-w-[390px] mx-auto bg-white rounded-xl border border-slate-300 shadow-2xl z-40 flex flex-col overflow-hidden text-black`}
+        >
           {/* Header */}
           <div className="px-3 py-2 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2">
             <span className="text-[13.5px] font-semibold text-black">模型与思考深度</span>
@@ -313,7 +341,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
           )}
 
           {/* Model List with Per-Model Thinking Effort Sub-panel */}
-          <div className="max-h-[300px] overflow-y-auto p-1.5 space-y-1">
+          <div className="flex-1 min-h-0 max-h-[min(360px,calc(100vh-140px))] overflow-y-auto p-1.5 space-y-1">
             {displayedModels.length === 0 ? (
               <div className="py-6 text-center text-[13px] text-black">
                 点击右上角刷新按钮拉取模型列表

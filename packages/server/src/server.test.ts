@@ -104,3 +104,277 @@ test('POST /api/workspace and GET /api/workspace round-trip works', async () => 
   const delRes = await app.request('/api/workspace/ws_unit_test_1', { method: 'DELETE' });
   assert.equal(delRes.status, 200);
 });
+
+test('POST /api/selection and POST /api/bubble/action carry host-matched quote', async () => {
+  const app = createApp();
+  const selRes = await app.request('/api/selection', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      host: 'word',
+      hasSelection: true,
+      source: 'word:selection',
+      label: '当前选区',
+      text: '这是一段用于测试悬浮气泡的 Word 文本。',
+    }),
+  });
+  assert.equal(selRes.status, 200);
+
+  const getRes = await app.request('/api/selection');
+  assert.equal(getRes.status, 200);
+  const getJson = (await getRes.json()) as {
+    ok: boolean;
+    selection: { hasSelection: boolean; host: string; text: string };
+  };
+  assert.equal(getJson.selection.hasSelection, true);
+  assert.equal(getJson.selection.host, 'word');
+
+  const actWordRes = await app.request('/api/bubble/action', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: 'ask',
+      host: 'word',
+      prompt: '请解释这段话',
+    }),
+  });
+  assert.equal(actWordRes.status, 200);
+  const actWordJson = (await actWordRes.json()) as {
+    ok: boolean;
+    event: { action: string; host: string; prompt: string; selection?: { text: string } };
+  };
+  assert.equal(actWordJson.event.action, 'ask');
+  assert.equal(actWordJson.event.host, 'word');
+  assert.equal(actWordJson.event.prompt, '请解释这段话');
+  assert.equal(actWordJson.event.selection?.text, '这是一段用于测试悬浮气泡的 Word 文本。');
+
+  // Different host should not receive Word's selection snapshot
+  const actExcelRes = await app.request('/api/bubble/action', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: 'quote',
+      host: 'excel',
+    }),
+  });
+  const actExcelJson = (await actExcelRes.json()) as {
+    event: { selection?: { text: string } };
+  };
+  assert.equal(actExcelJson.event.selection, undefined);
+
+  // Comment action preserves explicit selection snapshot even if live selection changed
+  const actCommentRes = await app.request('/api/bubble/action', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: 'comment',
+      host: 'word',
+      prompt: '这里语气太生硬，改得委婉一点',
+      selection: {
+        source: 'Word 选区',
+        label: 'Word 选区 · 8 字',
+        text: '必须立即无条件执行',
+      },
+    }),
+  });
+  assert.equal(actCommentRes.status, 200);
+  const actCommentJson = (await actCommentRes.json()) as {
+    ok: boolean;
+    event: {
+      action: string;
+      host: string;
+      prompt: string;
+      selection?: { source: string; label: string; text: string };
+    };
+  };
+  assert.equal(actCommentJson.event.action, 'comment');
+  assert.equal(actCommentJson.event.host, 'word');
+  assert.equal(actCommentJson.event.prompt, '这里语气太生硬，改得委婉一点');
+  assert.equal(actCommentJson.event.selection?.text, '必须立即无条件执行');
+
+  // Clearing selection clears state
+  await app.request('/api/selection', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host: 'word', hasSelection: false }),
+  });
+  const clearedJson = (await (await app.request('/api/selection')).json()) as {
+    selection: { hasSelection: boolean };
+  };
+  assert.equal(clearedJson.selection.hasSelection, false);
+});
+
+async function readSseEvent(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  targetEvent: string,
+  timeoutMs = 1500,
+): Promise<string | null> {
+  const decoder = new TextDecoder();
+  let buf = '';
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const remaining = Math.max(50, deadline - Date.now());
+    const result = await Promise.race([
+      reader.read(),
+      new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), remaining)),
+    ]);
+    if (result === 'timeout' || result.done) break;
+    buf += decoder.decode(result.value, { stream: true });
+    const frames = buf.split('\n\n');
+    buf = frames.pop() ?? '';
+    for (const frame of frames) {
+      let evName = '';
+      const dataLines: string[] = [];
+      for (const line of frame.split('\n')) {
+        if (line.startsWith('event:')) evName = line.slice(6).trim();
+        else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+      }
+      if (evName === targetEvent) {
+        return dataLines.join('\n');
+      }
+    }
+  }
+  return null;
+}
+
+test('POST /api/selection/probe routes to single client, defers on multi-window switch, and preserves gesture metadata', async () => {
+  const app = createApp();
+
+  // No listeners connected
+  const emptyProbe = (await (
+    await app.request('/api/selection/probe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: 'word', gestureId: 1, windowKey: '1001' }),
+    })
+  ).json()) as { ok: boolean; listenerCount: number; probedCount: number; deferred: boolean };
+  assert.equal(emptyProbe.ok, true);
+  assert.equal(emptyProbe.listenerCount, 0);
+  assert.equal(emptyProbe.probedCount, 0);
+  assert.equal(emptyProbe.deferred, false);
+
+  // Connect first Word client
+  const ac1 = new AbortController();
+  const sseRes1 = await app.request('/api/bubble/events?host=word&clientId=c1', {
+    signal: ac1.signal,
+  });
+  assert.equal(sseRes1.status, 200);
+  const reader1 = sseRes1.body!.getReader();
+  const ready1 = await readSseEvent(reader1, 'ready');
+  assert.ok(ready1);
+
+  // Single listener receives probe immediately
+  const probe1 = (await (
+    await app.request('/api/selection/probe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: 'word', gestureId: 11, windowKey: '1001' }),
+    })
+  ).json()) as { ok: boolean; listenerCount: number; probedCount: number; deferred: boolean };
+  assert.equal(probe1.listenerCount, 1);
+  assert.equal(probe1.probedCount, 1);
+  assert.equal(probe1.deferred, false);
+
+  const probePayload1 = await readSseEvent(reader1, 'selection_probe');
+  assert.ok(probePayload1);
+  assert.equal((JSON.parse(probePayload1!) as { gestureId: number }).gestureId, 11);
+
+  // Connect second Word client (different document window)
+  const ac2 = new AbortController();
+  const sseRes2 = await app.request('/api/bubble/events?host=word&clientId=c2', {
+    signal: ac2.signal,
+  });
+  const reader2 = sseRes2.body!.getReader();
+  assert.ok(await readSseEvent(reader2, 'ready'));
+
+  // Same windowKey (1001) probes active client c1
+  const probeSameWin = (await (
+    await app.request('/api/selection/probe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: 'word', gestureId: 12, windowKey: '1001' }),
+    })
+  ).json()) as { listenerCount: number; probedCount: number; deferred: boolean };
+  assert.equal(probeSameWin.listenerCount, 2);
+  assert.equal(probeSameWin.probedCount, 1);
+  assert.equal(probeSameWin.deferred, false);
+  const probePayload12 = await readSseEvent(reader1, 'selection_probe');
+  assert.equal((JSON.parse(probePayload12!) as { gestureId: number }).gestureId, 12);
+
+  // Different windowKey (2002) defers rather than leaking stale selection from c1
+  const probeOtherWin = (await (
+    await app.request('/api/selection/probe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: 'word', gestureId: 13, windowKey: '2002' }),
+    })
+  ).json()) as { listenerCount: number; probedCount: number; deferred: boolean };
+  assert.equal(probeOtherWin.listenerCount, 2);
+  assert.equal(probeOtherWin.probedCount, 0);
+  assert.equal(probeOtherWin.deferred, true);
+
+  // Real selection_event from c2 binds windowKey 2002 to c2
+  const selC2 = (await (
+    await app.request('/api/selection', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        host: 'word',
+        hasSelection: true,
+        text: '来自第二个文档的选区',
+        clientId: 'c2',
+        reason: 'selection_event',
+      }),
+    })
+  ).json()) as { ok: boolean; selection: { updatedAt: number; reason: string } };
+  assert.equal(selC2.ok, true);
+  assert.equal(selC2.selection.reason, 'selection_event');
+
+  // Next probe on 2002 targets c2 directly
+  const probeBoundC2 = (await (
+    await app.request('/api/selection/probe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: 'word', gestureId: 14, windowKey: '2002' }),
+    })
+  ).json()) as { probedCount: number; deferred: boolean };
+  assert.equal(probeBoundC2.probedCount, 1);
+  assert.equal(probeBoundC2.deferred, false);
+  const probePayload14 = await readSseEvent(reader2, 'selection_probe');
+  assert.equal((JSON.parse(probePayload14!) as { gestureId: number }).gestureId, 14);
+
+  // Empty probe response from another client cannot overwrite confirmed true for same gestureId
+  await app.request('/api/selection', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      host: 'word',
+      hasSelection: true,
+      text: '确认选中',
+      clientId: 'c2',
+      gestureId: 14,
+      reason: 'probe',
+    }),
+  });
+  const ignoredRes = (await (
+    await app.request('/api/selection', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        host: 'word',
+        hasSelection: false,
+        clientId: 'c1',
+        gestureId: 14,
+        reason: 'probe',
+      }),
+    })
+  ).json()) as { ignored?: boolean; selection: { hasSelection: boolean; text: string } };
+  assert.equal(ignoredRes.ignored, true);
+  assert.equal(ignoredRes.selection.hasSelection, true);
+  assert.equal(ignoredRes.selection.text, '确认选中');
+
+  await reader1.cancel().catch(() => {});
+  await reader2.cancel().catch(() => {});
+  ac1.abort();
+  ac2.abort();
+});

@@ -29,8 +29,12 @@ Write-Host '[2/4] 生成三端 Manifest 与高清 PNG 图标...' -ForegroundColo
 node scripts/generate-manifests.mjs
 
 if (-not $SkipBuild) {
-  Write-Host '[3/4] 构建 shared / server / addin...' -ForegroundColor Yellow
+  Write-Host '[3/4] 构建 shared / server / addin 与原生悬浮气泡伴侣...' -ForegroundColor Yellow
   npm run build
+  $bubbleBuildScript = Join-Path $RootDir 'native\windows-bubble\build-windows.ps1'
+  if (Test-Path $bubbleBuildScript) {
+    & $bubbleBuildScript
+  }
 }
 
 $manifestFile = Join-Path $RootDir "manifests\manifest.$Target.xml"

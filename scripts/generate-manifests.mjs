@@ -325,9 +325,15 @@ ${overrideHosts}
 
 generateIcons();
 fs.mkdirSync(manifestsDir, { recursive: true });
+const catalogDir = path.join(manifestsDir, 'catalog');
+fs.mkdirSync(catalogDir, { recursive: true });
 for (const target of MANIFEST_TARGETS) {
   const xml = renderManifest(target);
   fs.writeFileSync(path.join(manifestsDir, target.file), xml, 'utf8');
+  if (target.file === 'manifest.all.xml') {
+    fs.writeFileSync(path.join(catalogDir, target.file), xml, 'utf8');
+  }
 }
 console.log(`Generated Gemini 4-color PNG icons in ${assetsDir}`);
 console.log(`Generated ${MANIFEST_TARGETS.length} manifests in ${manifestsDir} (baseUrl=${BASE_URL})`);
+console.log(`Synced Trusted Catalog manifest to ${path.join(catalogDir, 'manifest.all.xml')}`);

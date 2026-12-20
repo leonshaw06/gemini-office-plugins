@@ -42,6 +42,11 @@ function Stop-HubService {
     $stopped++
   }
 
+  Get-Process -Name 'GeminiOfficeBubble' -ErrorAction SilentlyContinue | ForEach-Object {
+    Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+    $stopped++
+  }
+
   Start-Sleep -Milliseconds 400
   if ($stopped -gt 0) {
     Write-Host "[Gemini Office] 已停止现有后台/前台服务进程 ($stopped 个)。" -ForegroundColor Yellow
@@ -61,9 +66,15 @@ function Start-HubService {
   Set-Location $RootDir
   $serverEntry = Join-Path $RootDir 'packages\server\dist\index.js'
   $addinHtml = Join-Path $RootDir 'packages\addin\dist\taskpane.html'
+  $bubbleExe = Join-Path $RootDir 'native\windows-bubble\bin\GeminiOfficeBubble.exe'
+  $bubbleBuildScript = Join-Path $RootDir 'native\windows-bubble\build-windows.ps1'
   if (-not (Test-Path $serverEntry) -or -not (Test-Path $addinHtml)) {
     Write-Host '[Gemini Office] 正在构建服务端与前端...' -ForegroundColor Yellow
     npm run build
+  }
+  if ((-not (Test-Path $bubbleExe)) -and (Test-Path $bubbleBuildScript)) {
+    Write-Host '[Gemini Office] 正在编译原生悬浮气泡伴侣...' -ForegroundColor Yellow
+    & $bubbleBuildScript -Quiet
   }
 
   $certPath = Join-Path $env:USERPROFILE '.office-addin-dev-certs\localhost.crt'
@@ -133,10 +144,12 @@ switch ($Action) {
     $autoItem = Get-ItemProperty -Path $RunKeyPath -Name $RunValueName -ErrorAction SilentlyContinue
     $healthy = Test-HubHealth
     $procs = @(Get-HubNodeProcesses)
+    $bubbleProcs = @(Get-Process -Name 'GeminiOfficeBubble' -ErrorAction SilentlyContinue)
     Write-Host '=== Gemini Office 后台服务状态 ===' -ForegroundColor Cyan
     Write-Host ("  开机自启动: " + ($(if ($autoItem) { '已启用' } else { '未启用' })))
     Write-Host ("  服务健康状态: " + ($(if ($healthy) { '运行中 (https://localhost:3443)' } else { '未运行' })))
     Write-Host ("  后台进程数: " + $procs.Count)
+    Write-Host ("  悬浮气泡伴侣: " + ($(if ($bubbleProcs.Count -gt 0) { "运行中 (PID $($bubbleProcs[0].Id))" } else { '未运行' })))
     Write-Host ("  日志文件: " + $LogFile)
   }
 }

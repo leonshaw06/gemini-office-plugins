@@ -7,7 +7,14 @@ import type {
   ToolDefinition,
 } from '@gemini-office/shared';
 import { buildPptSlidesApi, parsePptThemeApi } from '../../core/api';
-import type { HostAdapter, HostContextSnapshot, UndoCapability } from '../../core/hostAdapter';
+import {
+  getOfficeDocumentFileName,
+  subscribeOfficeSelectionChanged,
+  type HostAdapter,
+  type HostContextSnapshot,
+  type SelectionQuote,
+  type UndoCapability,
+} from '../../core/hostAdapter';
 
 function supportsPptApi(version: string): boolean {
   try {
@@ -456,6 +463,143 @@ export class PowerPointHostAdapter implements HostAdapter {
     } catch {
       return this.cachedTheme;
     }
+  }
+
+  async getLiveSelection(): Promise<SelectionQuote | null> {
+    const fileName = getOfficeDocumentFileName();
+    if (supportsPptApi('1.5')) {
+      try {
+        const fromPpt = await PowerPoint.run(async (context) => {
+          const slides = context.presentation.slides;
+          slides.load('items/id');
+          const selectedSlides = context.presentation.getSelectedSlides();
+          selectedSlides.load('items/id');
+          const textRange = context.presentation.getSelectedTextRangeOrNullObject();
+          textRange.load('isNullObject,text');
+          const selectedShapes = context.presentation.getSelectedShapes();
+          selectedShapes.load('items/id,items/name');
+          await context.sync();
+
+          const selectedSlideId = selectedSlides.items[0]?.id;
+          const slideIdxZero = selectedSlideId
+            ? slides.items.findIndex((s) => s.id === selectedSlideId)
+            : -1;
+          const slideNum = slideIdxZero >= 0 ? slideIdxZero + 1 : null;
+          const firstShape = selectedShapes.items[0];
+          const shapeLocationPart =
+            selectedShapes.items.length === 1
+              ? firstShape?.name || ''
+              : selectedShapes.items.length > 1
+                ? `${selectedShapes.items.length} 个形状`
+                : '';
+
+          const buildLocation = (fallbackLabel: string): { source: string; label: string } => {
+            const source =
+              slideNum !== null
+                ? firstShape?.id
+                  ? `ppt:slide:${slideNum}:${firstShape.id}`
+                  : `ppt:slide:${slideNum}`
+                : 'PowerPoint 选区';
+            const parts: string[] = [];
+            if (slideNum !== null) parts.push(`第 ${slideNum} 页`);
+            if (shapeLocationPart) parts.push(shapeLocationPart);
+            if (parts.length === 0) parts.push(fallbackLabel);
+            if (fileName) parts.push(fileName);
+            return { source, label: parts.join(' · ') };
+          };
+
+          if (!textRange.isNullObject) {
+            const text = textRange.text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+            if (text) {
+              const loc = buildLocation(`PPT 选中文本 · ${text.length} 字`);
+              return {
+                source: loc.source,
+                label: loc.label,
+                text,
+              };
+            }
+          }
+
+          if (selectedShapes.items.length > 0) {
+            for (const sh of selectedShapes.items) {
+              try {
+                sh.textFrame.load('hasText');
+              } catch {
+                // non-text shape
+              }
+            }
+            await context.sync().catch(() => {});
+
+            const ranges: PowerPoint.TextRange[] = [];
+            for (const sh of selectedShapes.items) {
+              try {
+                if (sh.textFrame && sh.textFrame.hasText) {
+                  sh.textFrame.textRange.load('text');
+                  ranges.push(sh.textFrame.textRange);
+                }
+              } catch {
+                // ignore
+              }
+            }
+            if (ranges.length > 0) {
+              await context.sync().catch(() => {});
+              const parts = ranges
+                .map((r) => r.text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim())
+                .filter(Boolean);
+              const joined = parts.join('\n\n');
+              if (joined) {
+                const loc = buildLocation(
+                  parts.length === 1
+                    ? `PPT 选中形状 · ${joined.length} 字`
+                    : `PPT 选中 ${parts.length} 个形状 · ${joined.length} 字`,
+                );
+                return {
+                  source: loc.source,
+                  label: loc.label,
+                  text: joined,
+                };
+              }
+            }
+          }
+
+          return null;
+        });
+
+        if (fromPpt) return fromPpt;
+      } catch {
+        // fall through to Common API fallback
+      }
+    }
+
+    if (typeof Office !== 'undefined' && Office?.context?.document?.getSelectedDataAsync) {
+      return new Promise((resolve) => {
+        Office.context.document.getSelectedDataAsync(Office.CoercionType.Text, (res) => {
+          if (res.status === Office.AsyncResultStatus.Succeeded) {
+            const text = String(res.value || '')
+              .replace(/\r\n/g, '\n')
+              .replace(/\r/g, '\n')
+              .trim();
+            if (text) {
+              const labelParts = [`PPT 选区 · ${text.length} 字`];
+              if (fileName) labelParts.push(fileName);
+              resolve({
+                source: 'PowerPoint 选区',
+                label: labelParts.join(' · '),
+                text,
+              });
+              return;
+            }
+          }
+          resolve(null);
+        });
+      });
+    }
+
+    return null;
+  }
+
+  subscribeSelectionChanged(onChange: () => void): () => void {
+    return subscribeOfficeSelectionChanged(onChange);
   }
 
   async getContextSnapshot(): Promise<HostContextSnapshot> {
