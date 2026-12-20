@@ -133,33 +133,72 @@ function formatUserMessageForWire(msg: UIMessage): string {
     );
   }
 
-  if (msg.quotes && msg.quotes.length === 1) {
-    const q = msg.quotes[0]!;
+  const inlineQuoteIds = new Set<string>();
+  const inlineQuoteOrder: PendingQuoteItem[] = [];
+  let inlinePromptText = '';
+
+  if (msg.segments && msg.segments.length > 0 && msg.quotes && msg.quotes.length > 0) {
+    const quoteById = new Map(msg.quotes.map((q) => [q.id, q]));
+    const indexById = new Map<string, number>();
+    const parts: string[] = [];
+    for (const seg of msg.segments) {
+      if (seg.type === 'text') {
+        parts.push(seg.text);
+      } else {
+        const q = quoteById.get(seg.quoteId);
+        if (!q) continue;
+        let idx = indexById.get(q.id);
+        if (idx === undefined) {
+          inlineQuoteOrder.push(q);
+          idx = inlineQuoteOrder.length;
+          indexById.set(q.id, idx);
+          inlineQuoteIds.add(q.id);
+        }
+        parts.push(`[引用 #${idx}]`);
+      }
+    }
+    if (inlineQuoteIds.size > 0) {
+      inlinePromptText = parts.join('').trim();
+    }
+  }
+
+  const remainingQuotes = (msg.quotes || []).filter((q) => !inlineQuoteIds.has(q.id));
+
+  if (remainingQuotes.length === 1) {
+    const q = remainingQuotes[0]!;
     const quotedLines = formatBlockquote(q.text, MAX_QUOTE_WIRE_CHARS);
     if (quotedLines) {
-      sections.push(`[用户引用的文档选区：${formatQuoteLocationForWire(q)}]\n${quotedLines}`);
+      const header =
+        q.source === 'chat:quote'
+          ? '[用户引用的对话内容]'
+          : `[用户引用的文档选区：${formatQuoteLocationForWire(q)}]`;
+      sections.push(`${header}\n${quotedLines}`);
     }
-  } else if (msg.quotes && msg.quotes.length > 1) {
+  } else if (remainingQuotes.length > 1) {
     const perQuoteLimit = Math.max(
       2000,
-      Math.floor(MAX_QUOTE_WIRE_CHARS / msg.quotes.length),
+      Math.floor(MAX_QUOTE_WIRE_CHARS / remainingQuotes.length),
     );
-    const itemsText = msg.quotes
+    const itemsText = remainingQuotes
       .map((q, idx) => {
         const quotedLines = formatBlockquote(q.text, perQuoteLimit);
         if (!quotedLines) return '';
-        return `### 引用 #${idx + 1}（${formatQuoteLocationForWire(q)}）\n${quotedLines}`;
+        const heading =
+          q.source === 'chat:quote'
+            ? `### 引用 #${idx + 1}（对话引用）`
+            : `### 引用 #${idx + 1}（${formatQuoteLocationForWire(q)}）`;
+        return `${heading}\n${quotedLines}`;
       })
       .filter(Boolean)
       .join('\n\n');
     if (itemsText) {
       sections.push(
-        `[用户引用了 ${msg.quotes.length} 处文档内容，请结合各自位置与原文回应]\n\n${itemsText}`,
+        `[用户引用了 ${remainingQuotes.length} 处内容，请结合各自来源与原文回应]\n\n${itemsText}`,
       );
     }
   }
 
-  const userText = msg.text.trim();
+  const userText = inlinePromptText || msg.text.trim();
   if (userText) {
     if (msg.comments && msg.comments.length > 0) {
       sections.push(`补充总指令：\n${userText}`);
@@ -168,6 +207,28 @@ function formatUserMessageForWire(msg: UIMessage): string {
     }
   } else if (msg.comments && msg.comments.length > 0) {
     sections.push('请逐条结合上述文档评论与对应原文进行回应或按要求修改文档。');
+  }
+
+  if (inlineQuoteOrder.length > 0) {
+    const perQuoteLimit = Math.max(
+      2000,
+      Math.floor(MAX_QUOTE_WIRE_CHARS / inlineQuoteOrder.length),
+    );
+    const refBlocks = inlineQuoteOrder
+      .map((q, idx) => {
+        const quotedLines = formatBlockquote(q.text, perQuoteLimit);
+        if (!quotedLines) return '';
+        const heading =
+          q.source === 'chat:quote'
+            ? `### 引用 #${idx + 1}（对话引用）`
+            : `### 引用 #${idx + 1}（${formatQuoteLocationForWire(q)}）`;
+        return `${heading}\n${quotedLines}`;
+      })
+      .filter(Boolean)
+      .join('\n\n');
+    if (refBlocks) {
+      sections.push(`[以下为正文中内联引用的原文内容]\n\n${refBlocks}`);
+    }
   }
 
   return sections.join('\n\n');

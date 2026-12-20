@@ -36,7 +36,8 @@
 - **可控安全、多模态与交互细节**：
   - 顶部栏左侧精简为「新建对话 / 历史对话 / 共享工作区 | 设置 / 帮助」，去除冗余上下文状态文字，右侧模型选择器拥有更充足宽度
   - **悬停式思考深度子菜单**：鼠标悬停在支持思考深度的模型上，右侧自适应弹出「思考深度」竖排菜单（超窄侧边栏自动降级为行内展开），默认以 `Gemini` / `OpenAI` / `Anthropic` 分组标签与两行模型名清晰展示
-  - **三档权限（置于输入框底栏「联网」旁）**：`只读`（锁）/ `确认`（盾牌）/ `自动`（警示盾牌 + 淡琥珀底色风险提醒），统一 `h-[26px]` 与 `8px` 等距布局；输入框默认单行（`Enter 发送，Shift+Enter 换行`），随输入自动增高至 `180px`
+  - **三档权限（置于输入框底栏「联网」旁）**：`只读`（锁）/ `确认`（盾牌）/ `自动`（警示盾牌 + 淡琥珀底色风险提醒），统一 `h-[26px]` 与 `8px` 等距布局；输入框默认 `min-h-[42px]`（`Enter 发送，Shift+Enter 换行`），随输入自动增高至 `180px`
+  - **对话划词内联引用（支持多引用混排）**：在聊天消息区划选文字并松开鼠标后弹出「引用」按钮，点击即可把原子引用芯片插入输入框当前光标处（支持在每个引用前、中、后自由输入文字，兼容中文输入法 `composition`）；点击芯片可展开/收起全文预览，支持 `Backspace` 或 `×` 移除，发送后在用户气泡和模型上下文中保留原有混排顺序
   - **分级设置面板**：分为「模型接口 / 网络 / 会话存储 / 系统提示词」四组，冗长说明收敛到图标悬停提示；支持绿色对勾标识已配置接口、API Key 眼睛显隐切换（`GET /api/config/key`，仅限本机同源访问）、已配置 Key 后自动加载模型列表并支持模糊搜索（与顶栏共享缓存）、原生选文件夹按钮（`POST /api/system/pick-folder`，仅限本机同源访问）与自动增高系统提示词输入框
   - 拖入图片 / PDF / CSV / TXT 多模态附件提问、深度思考折叠展示、Google Search 联网检索开关；所有配置与 API Key 仅保存于本机 `~/.gemini-office/config.json`，支持 HTTP/HTTPS 网络代理
 
@@ -49,7 +50,7 @@ gemini-office-plugins/
 ├── packages/
 │   ├── shared/              # 共享类型定义、Citation 协议与工具契约
 │   ├── server/              # 本地 HTTPS Hub、多模型网关、会话历史存储、原生目录选择、SSE 选区桥接与 PPT 合成引擎
-│   └── addin/               # Office.js 任务窗格（React + Vite，Word/Excel/PPT 适配器、历史抽屉与托盘组件）
+│   └── addin/               # Office.js 任务窗格（React + Vite，Word/Excel/PPT 适配器、内联引用输入框、历史抽屉与托盘组件）
 ├── native/
 │   └── windows-bubble/      # 原生 Windows 悬浮气泡伴侣源码（C# / WPF）与构建脚本
 ├── manifests/               # 生成的三端 Manifest 与 catalog/ 受信任目录副本
@@ -158,5 +159,3 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-trusted-catalog.ps1 -
 ```
 
 安装后完全重启 Word / Excel / PowerPoint，在 **「开始」→「加载项」→「更多加载项」→「共享文件夹」** 中选择 **Gemini Office** 点击「添加」即可。
-
-> 若公司电脑策略限制了脚本或 SMB 共享，也可手动在 **文件 → 选项 → 信任中心 → 信任中心设置 → 受信任的加载项目录** 中添加本项目 `manifests/catalog` 的共享路径，勾选「在菜单中显示」并重启 Office。

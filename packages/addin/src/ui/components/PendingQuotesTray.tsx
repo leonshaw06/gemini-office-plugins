@@ -9,14 +9,79 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { PendingQuoteItem } from '@gemini-office/shared';
+import type { ComposerSegment, PendingQuoteItem } from '@gemini-office/shared';
+
+export const CHAT_QUOTE_SOURCE = 'chat:quote';
+
+export function isChatQuote(item: PendingQuoteItem): boolean {
+  return item.source === CHAT_QUOTE_SOURCE;
+}
+
+function summarizeQuoteText(text: string): string {
+  const singleLine = text.replace(/\s+/g, ' ').trim();
+  return singleLine || 'Quote';
+}
 
 function canLocateQuote(item: PendingQuoteItem, hasHandler: boolean): boolean {
-  if (!hasHandler) return false;
+  if (!hasHandler || isChatQuote(item)) return false;
   if (item.host === 'word' || item.host === 'excel') return true;
   if (item.host === 'powerpoint' && /^ppt:slide:\d+/.test(item.source)) return true;
   return false;
 }
+
+interface MessageInlineSegmentsProps {
+  segments: ComposerSegment[];
+  quotes: PendingQuoteItem[];
+}
+
+/**
+ * Renders sent user prose interleaved with clickable Antigravity-style inline quote chips.
+ */
+export const MessageInlineSegments: React.FC<MessageInlineSegmentsProps> = ({
+  segments,
+  quotes,
+}) => {
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const quoteById = new Map(quotes.map((q) => [q.id, q]));
+  const expandedQuote = expandedId ? quoteById.get(expandedId) : undefined;
+
+  return (
+    <div className="space-y-1.5">
+      <div className="whitespace-pre-wrap break-words leading-relaxed">
+        {segments.map((seg, idx) => {
+          if (seg.type === 'text') {
+            return <React.Fragment key={`t_${idx}`}>{seg.text}</React.Fragment>;
+          }
+          const q = quoteById.get(seg.quoteId);
+          if (!q) return null;
+          const isOpen = expandedId === q.id;
+          return (
+            <button
+              key={`q_${q.id}_${idx}`}
+              type="button"
+              onClick={() => setExpandedId(isOpen ? null : q.id)}
+              title={`${q.text}\n（点击${isOpen ? '收起' : '展开'}完整引用）`}
+              className={`inline-flex items-center gap-1 max-w-[210px] mx-0.5 align-baseline rounded-md border px-1.5 py-px text-[12px] leading-[18px] transition-colors cursor-pointer ${
+                isOpen
+                  ? 'bg-white/25 border-white/50 text-white'
+                  : 'bg-white/15 hover:bg-white/22 border-white/25 text-white/95'
+              }`}
+            >
+              <Quote className="w-3 h-3 text-white/85 shrink-0" />
+              <span className="truncate font-medium">{summarizeQuoteText(q.text)}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {expandedQuote && (
+        <div className="rounded-md bg-white/12 border-l-2 border-white/75 px-2 py-1 text-[12px] leading-snug text-white/95 whitespace-pre-wrap break-words max-h-28 overflow-y-auto">
+          {expandedQuote.text}
+        </div>
+      )}
+    </div>
+  );
+};
 
 interface PendingQuotesTrayProps {
   quotes: PendingQuoteItem[];
@@ -256,95 +321,144 @@ export const MessageQuotesBlock: React.FC<MessageQuotesBlockProps> = ({
   onLocateQuote,
 }) => {
   const [expanded, setExpanded] = useState(false);
+  const [expandedChatQuoteId, setExpandedChatQuoteId] = useState<string | null>(null);
 
   if (quotes.length === 0) return null;
 
-  if (quotes.length === 1) {
-    const q = quotes[0]!;
-    const locLabel = q.label || q.source || '引用';
-    const canLocate = canLocateQuote(q, Boolean(onLocateQuote));
-
-    return (
-      <div className="rounded-lg bg-white/15 border-l-2 border-white/85 px-2.5 py-1.5 text-[12.5px] space-y-1">
-        <div className="flex items-center gap-1 text-[11.5px] font-medium opacity-95 min-w-0">
-          <Quote className="w-3 h-3 shrink-0" />
-          <MapPin className="w-3 h-3 shrink-0 opacity-85" />
-          {canLocate ? (
-            <button
-              type="button"
-              onClick={() => onLocateQuote?.(q)}
-              title={`${locLabel}（点击定位到文档）`}
-              className="truncate text-left hover:underline cursor-pointer"
-            >
-              {locLabel}
-            </button>
-          ) : (
-            <span title={locLabel} className="truncate">
-              {locLabel}
-            </span>
-          )}
-        </div>
-        <div className="whitespace-pre-wrap break-words line-clamp-3 opacity-95">{q.text}</div>
-      </div>
-    );
-  }
+  const chatQuotes = quotes.filter(isChatQuote);
+  const docQuotes = quotes.filter((q) => !isChatQuote(q));
+  const activeChatQuote = expandedChatQuoteId
+    ? chatQuotes.find((q) => q.id === expandedChatQuoteId)
+    : undefined;
 
   return (
     <div className="space-y-1.5">
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
-        className="w-full flex items-center justify-between gap-2 rounded-lg bg-white/15 hover:bg-white/20 px-2.5 py-1.5 text-[12px] font-semibold transition-colors cursor-pointer"
-        title={expanded ? '收起引用列表' : '展开查看全部引用'}
-      >
-        <span className="inline-flex items-center gap-1.5 min-w-0">
-          <Quote className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate">已引用（{quotes.length} 处）</span>
-        </span>
-        {expanded ? (
-          <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-90" />
-        ) : (
-          <ChevronRight className="w-3.5 h-3.5 shrink-0 opacity-90" />
-        )}
-      </button>
-
-      {expanded && (
-        <div className="space-y-1.5">
-          {quotes.map((q, idx) => {
-            const locLabel = q.label || q.source || '当前选区';
-            const canLocate = canLocateQuote(q, Boolean(onLocateQuote));
-
-            return (
-              <div
-                key={q.id}
-                className="rounded-lg bg-white/15 border-l-2 border-white/85 px-2.5 py-1.5 text-[12.5px] space-y-1"
-              >
-                <div className="flex items-center gap-1.5 text-[11.5px] font-medium opacity-95 min-w-0">
-                  <span className="px-1 rounded bg-white/20 text-[11px] font-semibold shrink-0">
-                    #{idx + 1}
+      {/* Inline chat quote chips (Antigravity-style) */}
+      {chatQuotes.length > 0 && (
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-1">
+            {chatQuotes.map((q) => {
+              const isOpen = expandedChatQuoteId === q.id;
+              return (
+                <button
+                  key={q.id}
+                  type="button"
+                  onClick={() => setExpandedChatQuoteId(isOpen ? null : q.id)}
+                  title={`${q.text}\n（点击${isOpen ? '收起' : '展开'}完整引用）`}
+                  className={`inline-flex items-center gap-1 max-w-full rounded-md border px-1.5 py-0.5 text-[12px] leading-[18px] transition-colors cursor-pointer ${
+                    isOpen
+                      ? 'bg-white/25 border-white/45 text-white'
+                      : 'bg-white/15 hover:bg-white/22 border-white/25 text-white/95'
+                  }`}
+                >
+                  <Quote className="w-3 h-3 text-white/85 shrink-0" />
+                  <span className="truncate max-w-[210px] font-medium">
+                    {summarizeQuoteText(q.text)}
                   </span>
-                  <MapPin className="w-3 h-3 shrink-0 opacity-85" />
-                  {canLocate ? (
-                    <button
-                      type="button"
-                      onClick={() => onLocateQuote?.(q)}
-                      title={`${locLabel}（点击定位到文档）`}
-                      className="truncate text-left hover:underline cursor-pointer"
-                    >
-                      {locLabel}
-                    </button>
-                  ) : (
-                    <span title={locLabel} className="truncate">
-                      {locLabel}
-                    </span>
-                  )}
-                </div>
-                <div className="whitespace-pre-wrap break-words line-clamp-3 opacity-90 text-[12px]">
-                  {q.text}
-                </div>
+                </button>
+              );
+            })}
+          </div>
+          {activeChatQuote && (
+            <div className="rounded-md bg-white/12 border-l-2 border-white/75 px-2 py-1 text-[12px] leading-snug text-white/95 whitespace-pre-wrap break-words max-h-28 overflow-y-auto">
+              {activeChatQuote.text}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Document quotes with source location & click-to-locate */}
+      {docQuotes.length === 1 &&
+        (() => {
+          const q = docQuotes[0]!;
+          const locLabel = q.label || q.source || '引用';
+          const canLocate = canLocateQuote(q, Boolean(onLocateQuote));
+
+          return (
+            <div className="rounded-lg bg-white/15 border-l-2 border-white/85 px-2.5 py-1.5 text-[12.5px] space-y-1">
+              <div className="flex items-center gap-1 text-[11.5px] font-medium opacity-95 min-w-0">
+                <Quote className="w-3 h-3 shrink-0" />
+                <MapPin className="w-3 h-3 shrink-0 opacity-85" />
+                {canLocate ? (
+                  <button
+                    type="button"
+                    onClick={() => onLocateQuote?.(q)}
+                    title={`${locLabel}（点击定位到文档）`}
+                    className="truncate text-left hover:underline cursor-pointer"
+                  >
+                    {locLabel}
+                  </button>
+                ) : (
+                  <span title={locLabel} className="truncate">
+                    {locLabel}
+                  </span>
+                )}
               </div>
-            );
-          })}
+              <div className="whitespace-pre-wrap break-words line-clamp-3 opacity-95">
+                {q.text}
+              </div>
+            </div>
+          );
+        })()}
+
+      {docQuotes.length > 1 && (
+        <div className="space-y-1.5">
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            className="w-full flex items-center justify-between gap-2 rounded-lg bg-white/15 hover:bg-white/20 px-2.5 py-1.5 text-[12px] font-semibold transition-colors cursor-pointer"
+            title={expanded ? '收起引用列表' : '展开查看全部引用'}
+          >
+            <span className="inline-flex items-center gap-1.5 min-w-0">
+              <Quote className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">已引用（{docQuotes.length} 处）</span>
+            </span>
+            {expanded ? (
+              <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-90" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5 shrink-0 opacity-90" />
+            )}
+          </button>
+
+          {expanded && (
+            <div className="space-y-1.5">
+              {docQuotes.map((q, idx) => {
+                const locLabel = q.label || q.source || '当前选区';
+                const canLocate = canLocateQuote(q, Boolean(onLocateQuote));
+
+                return (
+                  <div
+                    key={q.id}
+                    className="rounded-lg bg-white/15 border-l-2 border-white/85 px-2.5 py-1.5 text-[12.5px] space-y-1"
+                  >
+                    <div className="flex items-center gap-1.5 text-[11.5px] font-medium opacity-95 min-w-0">
+                      <span className="px-1 rounded bg-white/20 text-[11px] font-semibold shrink-0">
+                        #{idx + 1}
+                      </span>
+                      <MapPin className="w-3 h-3 shrink-0 opacity-85" />
+                      {canLocate ? (
+                        <button
+                          type="button"
+                          onClick={() => onLocateQuote?.(q)}
+                          title={`${locLabel}（点击定位到文档）`}
+                          className="truncate text-left hover:underline cursor-pointer"
+                        >
+                          {locLabel}
+                        </button>
+                      ) : (
+                        <span title={locLabel} className="truncate">
+                          {locLabel}
+                        </span>
+                      )}
+                    </div>
+                    <div className="whitespace-pre-wrap break-words line-clamp-3 opacity-90 text-[12px]">
+                      {q.text}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
     </div>

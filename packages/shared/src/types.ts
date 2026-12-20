@@ -280,10 +280,15 @@ export interface UIMessageToolRecord {
   result?: ToolCallResult;
 }
 
+export type ComposerSegment =
+  | { type: 'text'; text: string }
+  | { type: 'quote'; quoteId: string };
+
 export interface UIMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  segments?: ComposerSegment[];
   quotes?: PendingQuoteItem[];
   comments?: PendingCommentItem[];
   thinking?: string;

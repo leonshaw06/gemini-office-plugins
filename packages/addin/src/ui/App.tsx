@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -12,6 +12,7 @@ import {
   MessageSquareText,
   Paperclip,
   Plus,
+  Quote,
   RotateCcw,
   Send,
   Settings,
@@ -57,7 +58,18 @@ import { MarkdownWithCitations } from './components/MarkdownWithCitations';
 import { ExecutionTracePanel } from './components/ExecutionTracePanel';
 import { ModelPickerPopover } from './components/ModelPickerPopover';
 import { PendingCommentsTray } from './components/PendingCommentsTray';
-import { MessageQuotesBlock, PendingQuotesTray } from './components/PendingQuotesTray';
+import {
+  CHAT_QUOTE_SOURCE,
+  MessageInlineSegments,
+  MessageQuotesBlock,
+  PendingQuotesTray,
+  isChatQuote,
+} from './components/PendingQuotesTray';
+import {
+  RichComposerInput,
+  type RichComposerChangePayload,
+  type RichComposerHandle,
+} from './components/RichComposerInput';
 import { HistoryDrawer } from './components/HistoryDrawer';
 import { SettingsModal } from './components/SettingsModal';
 import { WorkspaceDrawer } from './components/WorkspaceDrawer';
@@ -67,7 +79,6 @@ interface AppProps {
 }
 
 const MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024; // 12 MB
-const MAX_TEXTAREA_HEIGHT_PX = 180;
 
 const PERMISSION_MODE_OPTIONS: ReadonlyArray<{
   id: PermissionMode;
@@ -104,7 +115,9 @@ function loadPendingQuotes(host: HostAdapter['host']): PendingQuoteItem[] {
     const raw = sessionStorage.getItem(getQuotesStorageKey(host));
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? (parsed as PendingQuoteItem[]) : [];
+    return Array.isArray(parsed)
+      ? (parsed as PendingQuoteItem[]).filter((q) => q.source !== CHAT_QUOTE_SOURCE)
+      : [];
   } catch {
     return [];
   }
@@ -169,12 +182,19 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [undoVersion, setUndoVersion] = useState(0);
   const [composerHighlight, setComposerHighlight] = useState(false);
+  const [chatSelectionBubble, setChatSelectionBubble] = useState<{
+    text: string;
+    top: number;
+    left: number;
+  } | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const approvalResolversRef = useRef<Map<string, (d: ApprovalDecision) => void>>(new Map());
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const messageFeedRef = useRef<HTMLElement | null>(null);
+  const isDraggingInFeedRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerRef = useRef<RichComposerHandle | null>(null);
   const permissionMenuRef = useRef<HTMLDivElement | null>(null);
   const flushCommentEditRef = useRef<(() => PendingCommentItem[]) | null>(null);
   const lastReportedSelectionKeyRef = useRef<string | null>(null);
@@ -384,10 +404,125 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     });
   }, []);
 
-  const handleClearQuotes = useCallback(() => {
-    setPendingQuotes([]);
+  const chatQuotes = useMemo(
+    () => pendingQuotes.filter(isChatQuote),
+    [pendingQuotes],
+  );
+  const docQuotes = useMemo(
+    () => pendingQuotes.filter((q) => !isChatQuote(q)),
+    [pendingQuotes],
+  );
+
+  const handleClearDocQuotes = useCallback(() => {
+    setPendingQuotes((prev) => prev.filter(isChatQuote));
     setQuotesTrayExpanded(false);
   }, []);
+
+  const updateChatSelectionBubble = useCallback(() => {
+    const feed = messageFeedRef.current;
+    const sel = window.getSelection();
+    if (!feed || !sel || sel.isCollapsed || sel.rangeCount === 0) {
+      setChatSelectionBubble(null);
+      return;
+    }
+    const text = sel.toString().trim();
+    if (!text) {
+      setChatSelectionBubble(null);
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    if (!feed.contains(range.commonAncestorContainer)) {
+      setChatSelectionBubble(null);
+      return;
+    }
+    const rect = range.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) {
+      setChatSelectionBubble(null);
+      return;
+    }
+    const top =
+      rect.top >= 44
+        ? Math.max(8, Math.round(rect.top - 34))
+        : Math.min(window.innerHeight - 40, Math.round(rect.bottom + 6));
+    const desiredLeft = Math.round(rect.left + rect.width / 2 - 30);
+    const left = Math.max(8, Math.min(desiredLeft, window.innerWidth - 76));
+    setChatSelectionBubble({ text, top, left });
+  }, []);
+
+  const handleAddChatQuote = useCallback(() => {
+    if (!chatSelectionBubble) return;
+    const trimmed = chatSelectionBubble.text.trim();
+    if (!trimmed) {
+      setChatSelectionBubble(null);
+      return;
+    }
+    const newQuote: PendingQuoteItem = {
+      id: `qt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      host: adapter.host,
+      source: CHAT_QUOTE_SOURCE,
+      label: '对话引用',
+      text: trimmed,
+      createdAt: Date.now(),
+    };
+    setPendingQuotes((prev) => [...prev, newQuote]);
+    window.getSelection()?.removeAllRanges();
+    setChatSelectionBubble(null);
+    setComposerHighlight(true);
+    window.setTimeout(() => setComposerHighlight(false), 600);
+    composerRef.current?.insertQuote(newQuote);
+  }, [adapter.host, chatSelectionBubble]);
+
+  const handleComposerChange = useCallback((payload: RichComposerChangePayload) => {
+    setInputText(payload.plainText);
+    const keepIds = new Set(payload.quoteIds);
+    setPendingQuotes((prev) => {
+      const next = prev.filter((q) => !isChatQuote(q) || keepIds.has(q.id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const onSelectionChange = () => {
+      if (isDraggingInFeedRef.current) return;
+      const feed = messageFeedRef.current;
+      const sel = window.getSelection();
+      if (
+        !feed ||
+        !sel ||
+        sel.isCollapsed ||
+        sel.rangeCount === 0 ||
+        !sel.toString().trim() ||
+        !feed.contains(sel.getRangeAt(0).commonAncestorContainer)
+      ) {
+        setChatSelectionBubble(null);
+      }
+    };
+    const onMouseUp = () => {
+      if (!isDraggingInFeedRef.current) return;
+      isDraggingInFeedRef.current = false;
+      window.requestAnimationFrame(() => {
+        updateChatSelectionBubble();
+      });
+    };
+    const onResize = () => {
+      setChatSelectionBubble(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setChatSelectionBubble(null);
+      }
+    };
+    document.addEventListener('selectionchange', onSelectionChange);
+    window.addEventListener('mouseup', onMouseUp);
+    window.addEventListener('resize', onResize);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange);
+      window.removeEventListener('mouseup', onMouseUp);
+      window.removeEventListener('resize', onResize);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [updateChatSelectionBubble]);
 
   useEffect(() => {
     void (async () => {
@@ -444,24 +579,6 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     isStreamingRef.current = isStreaming;
   }, [isStreaming]);
 
-  const syncTextareaHeight = useCallback(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    const nextHeight = Math.min(el.scrollHeight, MAX_TEXTAREA_HEIGHT_PX);
-    el.style.height = `${nextHeight}px`;
-    el.style.overflowY = el.scrollHeight > MAX_TEXTAREA_HEIGHT_PX ? 'auto' : 'hidden';
-  }, []);
-
-  useLayoutEffect(() => {
-    syncTextareaHeight();
-  }, [inputText, syncTextareaHeight]);
-
-  useEffect(() => {
-    window.addEventListener('resize', syncTextareaHeight);
-    return () => window.removeEventListener('resize', syncTextareaHeight);
-  }, [syncTextareaHeight]);
-
   useEffect(() => {
     if (!showPermissionMenu) return;
     const handlePointerDown = (e: MouseEvent) => {
@@ -505,10 +622,11 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   useEffect(() => {
     try {
       const key = getQuotesStorageKey(adapter.host);
-      if (pendingQuotes.length === 0) {
+      const docOnly = pendingQuotes.filter((q) => !isChatQuote(q));
+      if (docOnly.length === 0) {
         sessionStorage.removeItem(key);
       } else {
-        sessionStorage.setItem(key, JSON.stringify(pendingQuotes));
+        sessionStorage.setItem(key, JSON.stringify(docOnly));
       }
     } catch {
       // ignore storage quota errors
@@ -521,12 +639,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     const focusComposer = () => {
       setComposerHighlight(true);
       window.setTimeout(() => {
-        const el = textareaRef.current;
-        if (el) {
-          el.focus();
-          const len = el.value.length;
-          el.setSelectionRange(len, len);
-        }
+        composerRef.current?.focus();
       }, 30);
       window.setTimeout(() => setComposerHighlight(false), 900);
     };
@@ -577,6 +690,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
               appendPendingQuote(resolvedQuote);
             }
             setInputText(ev.prompt.trim());
+            composerRef.current?.setText(ev.prompt.trim());
             focusComposer();
           } else {
             await handleSendRef.current(ev.prompt.trim(), undefined, resolvedQuote || undefined);
@@ -770,8 +884,13 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     const committedComments = isManualComposerSend
       ? (flushCommentEditRef.current ? flushCommentEditRef.current() : pendingComments)
       : [];
+    const liveSegments = isManualComposerSend ? composerRef.current?.getSegments() || [] : [];
+    const hasInlineQuotes = isManualComposerSend && liveSegments.some((s) => s.type === 'quote');
     const text = (overrideText ?? inputText).trim();
-    if ((!text && attachments.length === 0 && committedComments.length === 0) || isStreaming) {
+    if (
+      (!text && !hasInlineQuotes && attachments.length === 0 && committedComments.length === 0) ||
+      isStreaming
+    ) {
       return;
     }
 
@@ -813,7 +932,8 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     const userMsg: UIMessage = {
       id: `u_${Date.now().toString(36)}`,
       role: 'user',
-      text: text || (commentsToSend ? '' : '请分析我上传的附件内容。'),
+      text: text || (commentsToSend || hasInlineQuotes ? '' : '请分析我上传的附件内容。'),
+      segments: hasInlineQuotes ? liveSegments : undefined,
       quotes: quotesToSend,
       comments: commentsToSend,
       attachments: attachments.length > 0 ? [...attachments] : undefined,
@@ -844,6 +964,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     setMessages([...nextHistory, assistantMsg]);
     if (isManualComposerSend) {
       setInputText('');
+      composerRef.current?.clear();
       setAttachments([]);
     }
     if (quotesToSend && !overrideQuote) {
@@ -958,6 +1079,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
               setMessages([]);
               setPendingQuotes([]);
               setQuotesTrayExpanded(false);
+              composerRef.current?.clear();
             }}
             title="开启新对话"
             className="p-1 rounded-md text-black hover:bg-slate-100 cursor-pointer"
@@ -1059,7 +1181,16 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       )}
 
       {/* Main Message Feed */}
-      <main className="flex-1 overflow-y-auto px-3 py-3 space-y-3">
+      <main
+        ref={messageFeedRef}
+        onMouseDown={() => {
+          isDraggingInFeedRef.current = true;
+          setChatSelectionBubble(null);
+        }}
+        onKeyUp={updateChatSelectionBubble}
+        onScroll={() => setChatSelectionBubble(null)}
+        className="flex-1 overflow-y-auto px-3 py-3 space-y-3"
+      >
         {messages.map((msg) => {
             if (msg.role === 'user') {
               return (
@@ -1095,26 +1226,52 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                         </div>
                       </div>
                     )}
-                    {msg.quotes && msg.quotes.length > 0 && (
-                      <MessageQuotesBlock
-                        quotes={msg.quotes}
-                        onLocateQuote={(item) => void handleLocateQuote(item)}
-                      />
-                    )}
-                    {msg.attachments && msg.attachments.length > 0 && (
-                      <div className="flex flex-wrap gap-1">
-                        {msg.attachments.map((att) => (
-                          <span
-                            key={att.id}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/20 text-[12.5px]"
-                          >
-                            <Paperclip className="w-3 h-3" />
-                            <span className="truncate max-w-[160px]">{att.name}</span>
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    {msg.text && <div className="whitespace-pre-wrap break-words">{msg.text}</div>}
+                    {(() => {
+                      const hasInlineSegments = Boolean(
+                        msg.segments?.some((s) => s.type === 'quote'),
+                      );
+                      const inlineIds = new Set(
+                        (msg.segments || [])
+                          .filter((s): s is { type: 'quote'; quoteId: string } => s.type === 'quote')
+                          .map((s) => s.quoteId),
+                      );
+                      const separateQuotes = (msg.quotes || []).filter(
+                        (q) => !inlineIds.has(q.id),
+                      );
+                      return (
+                        <>
+                          {separateQuotes.length > 0 && (
+                            <MessageQuotesBlock
+                              quotes={separateQuotes}
+                              onLocateQuote={(item) => void handleLocateQuote(item)}
+                            />
+                          )}
+                          {msg.attachments && msg.attachments.length > 0 && (
+                            <div className="flex flex-wrap gap-1">
+                              {msg.attachments.map((att) => (
+                                <span
+                                  key={att.id}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/20 text-[12.5px]"
+                                >
+                                  <Paperclip className="w-3 h-3" />
+                                  <span className="truncate max-w-[160px]">{att.name}</span>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                          {hasInlineSegments && msg.segments && msg.quotes ? (
+                            <MessageInlineSegments
+                              segments={msg.segments}
+                              quotes={msg.quotes}
+                            />
+                          ) : (
+                            msg.text && (
+                              <div className="whitespace-pre-wrap break-words">{msg.text}</div>
+                            )
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
                 </div>
               );
@@ -1257,13 +1414,28 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
           flushEditRef={flushCommentEditRef}
         />
 
-        {/* AGY-style Multi-Quote Tray (defaults to collapsed when >= 2 quotes) */}
+        {/* Floating quote button when user selects text in chat history */}
+        {chatSelectionBubble && (
+          <button
+            type="button"
+            style={{ top: chatSelectionBubble.top, left: chatSelectionBubble.left }}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={handleAddChatQuote}
+            title="将选中文字加入当前会话引用"
+            className="fixed z-40 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-slate-300 shadow-lg hover:bg-slate-50 text-[12px] font-medium text-slate-800 cursor-pointer whitespace-nowrap"
+          >
+            <Quote className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+            <span>引用</span>
+          </button>
+        )}
+
+        {/* AGY-style Multi-Quote Tray for document quotes (defaults to collapsed when >= 2 quotes) */}
         <PendingQuotesTray
-          quotes={pendingQuotes}
+          quotes={docQuotes}
           expanded={quotesTrayExpanded}
           onToggleExpanded={() => setQuotesTrayExpanded((v) => !v)}
           onDeleteQuote={handleDeleteQuote}
-          onClearAll={handleClearQuotes}
+          onClearAll={handleClearDocQuotes}
           onLocateQuote={(item) => void handleLocateQuote(item)}
         />
 
@@ -1298,18 +1470,13 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
               : 'border-slate-300 focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-100'
           }`}
         >
-          <textarea
-            ref={textareaRef}
-            rows={1}
-            value={inputText}
+          <RichComposerInput
+            ref={composerRef}
+            quotes={chatQuotes}
             onFocus={() => void syncLiveSelection('focus')}
-            onChange={(e) => setInputText(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                void handleSend();
-              }
-            }}
+            onSubmit={() => void handleSend()}
+            onChange={handleComposerChange}
+            onRemoveQuote={handleDeleteQuote}
             placeholder={
               pendingComments.length > 0
                 ? `补充说明，Enter 提交 ${pendingComments.length} 条评论，Shift+Enter 换行`
@@ -1317,9 +1484,6 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                   ? `已引用 ${pendingQuotes.length} 处，Enter 发送，Shift+Enter 换行`
                   : '输入指令，Enter 发送，Shift+Enter 换行'
             }
-            className={`block w-full min-h-[42px] rounded-t-xl px-2.5 pt-2.5 pb-2 bg-transparent text-[13px] leading-[22px] text-black placeholder:text-neutral-600 focus:outline-none resize-none overflow-y-hidden ${
-              inputText ? '' : 'whitespace-nowrap'
-            }`}
           />
           <div className="px-2.5 pt-1 pb-2 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -1456,6 +1620,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                 onClick={() => void handleSend()}
                 disabled={
                   !inputText.trim() &&
+                  chatQuotes.length === 0 &&
                   attachments.length === 0 &&
                   pendingComments.length === 0
                 }
@@ -1574,8 +1739,8 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
           selectionText={contextSnap.selectionText}
           onRefresh={refreshWorkspace}
           onInsertReference={(artifact) => {
-            setInputText((prev) =>
-              `${prev}${prev && !prev.endsWith(' ') ? ' ' : ''}请参考共享工作区素材 @「${artifact.title}」(id:${artifact.id}) `,
+            composerRef.current?.appendText(
+              `请参考共享工作区素材 @「${artifact.title}」(id:${artifact.id}) `,
             );
           }}
           onClose={() => setShowWorkspace(false)}
