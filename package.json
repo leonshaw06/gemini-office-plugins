@@ -22,7 +22,9 @@
     "sideload:excel": "npx office-addin-debugging start manifests/manifest.excel.xml desktop --app excel --no-debug",
     "sideload:ppt": "npx office-addin-debugging start manifests/manifest.ppt.xml desktop --app powerpoint --no-debug",
     "register:all": "npx office-addin-dev-settings register manifests/manifest.all.xml",
-    "unregister:all": "npx office-addin-dev-settings unregister manifests/manifest.all.xml"
+    "unregister:all": "npx office-addin-dev-settings unregister manifests/manifest.all.xml",
+    "readme:update": "node scripts/update-readme.mjs",
+    "readme:check": "node scripts/update-readme.mjs --check"
   },
   "devDependencies": {
     "office-addin-debugging": "^7.0.1",

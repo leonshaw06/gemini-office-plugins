@@ -159,3 +159,57 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-trusted-catalog.ps1 -
 ```
 
 安装后完全重启 Word / Excel / PowerPoint，在 **「开始」→「加载项」→「更多加载项」→「共享文件夹」** 中选择 **Gemini Office** 点击「添加」即可。
+
+---
+
+## 项目索引（自动维护）
+
+<!-- AUTO:PROJECT_INDEX_START -->
+> 本区块由 `scripts/update-readme.mjs` 自动生成（也可通过 GitHub Actions 在推送后自动同步），请勿手动修改此区块内内容。
+
+- **当前版本**：`v0.1.0`
+
+### 工作区子包
+
+| 路径 | 包名 | 版本 | 说明 |
+| --- | --- | --- | --- |
+| `packages/addin` | `@gemini-office/addin` | `0.1.0` | Office.js 任务窗格（React + Vite，Word/Excel/PPT 适配器、内联引用输入框、历史抽屉与托盘组件） |
+| `packages/server` | `@gemini-office/server` | `0.1.0` | 本地 HTTPS Hub、多模型网关、会话历史存储、原生目录选择、SSE 选区桥接与 PPT 合成引擎 |
+| `packages/shared` | `@gemini-office/shared` | `0.1.0` | 共享类型定义、Citation 协议与工具契约 |
+
+### 可用 npm 脚本
+
+| 命令 | 说明 |
+| --- | --- |
+| `npm run build` | 按顺序编译 `shared`、`server` 与 `addin` |
+| `npm run build:bubble` | 编译原生 Windows 悬浮气泡伴侣 |
+| `npm run typecheck` | 全仓 TypeScript 类型检查 |
+| `npm run test` | 运行 `shared` 与 `server` 单元测试 |
+| `npm run dev` | 启动热更新开发模式（Vite HTTPS + Node API） |
+| `npm run start` | 启动已编译的本地 Hub 服务 |
+| `npm run certs:install` | 安装本地 HTTPS 开发证书 |
+| `npm run certs:verify` | 校验本地 HTTPS 开发证书 |
+| `npm run manifests:generate` | 生成三端 Manifest 与受信任目录副本 |
+| `npm run manifests:validate` | 校验全部 XML Manifest 文件 |
+| `npm run sideload:word` | 在 Word 桌面版启动侧载调试 |
+| `npm run sideload:excel` | 在 Excel 桌面版启动侧载调试 |
+| `npm run sideload:ppt` | 在 PowerPoint 桌面版启动侧载调试 |
+| `npm run register:all` | 注册三端合一开发人员加载项 |
+| `npm run unregister:all` | 注销三端合一开发人员加载项 |
+| `npm run readme:update` | 自动同步更新 README 中的项目索引区块 |
+| `npm run readme:check` | 检查 README 中的自动区块是否与仓库最新状态一致 |
+
+### `scripts/` 目录清单
+
+| 文件 | 说明 |
+| --- | --- |
+| `scripts/autostart-windows.ps1` | Windows 无黑框开机自启动后台服务管理 |
+| `scripts/daemon-runner.mjs` | 后台守护进程运行器（自动崩溃重启） |
+| `scripts/dev.mjs` | 本地开发模式并发启动脚本 |
+| `scripts/generate-manifests.mjs` | 生成高清图标与三端 Manifest XML |
+| `scripts/install-trusted-catalog.ps1` | 一键安装/卸载 Office 受信任共享文件夹目录 |
+| `scripts/launch-hidden.vbs` | Windows 静默无窗口启动辅助脚本 |
+| `scripts/setup-windows.ps1` | Windows 首次一键安装、编译与注册脚本 |
+| `scripts/start-office-hub.ps1` | 前台调试启动本地 Hub 与悬浮气泡 |
+| `scripts/update-readme.mjs` | 自动同步 README 项目索引区块的脚本 |
+<!-- AUTO:PROJECT_INDEX_END -->
