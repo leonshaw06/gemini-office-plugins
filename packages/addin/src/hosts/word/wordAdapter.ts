@@ -34,6 +34,7 @@ import {
   type ToolExecutionContext,
   type UndoCapability,
 } from '../../core/hostAdapter';
+import { renderDiagramToPng } from '../../core/diagramRender';
 
 function supportsWordApi(version: string): boolean {
   try {
@@ -440,6 +441,50 @@ const WORD_TOOLS: ToolDefinition[] = [
           description: '可选：插入在图片正下方的图注文字',
         },
       },
+    },
+  },
+  {
+    name: 'word_insert_diagram',
+    description:
+      '【流程图/架构图/时序图引擎】将 Mermaid 语法代码或纯净 SVG 矢量代码在本地高清渲染为 2× PNG 并插入 Word 文档（末尾、当前选区或指定段落后），可选附带居中图注。离线可用、无水印。',
+    category: 'write',
+    host: 'word',
+    parameters: {
+      type: 'object',
+      properties: {
+        format: {
+          type: 'string',
+          enum: ['mermaid', 'svg'],
+          description: '图表源码类型：mermaid（默认）或 svg',
+        },
+        code: {
+          type: 'string',
+          description: 'Mermaid 图表源码或完整 <svg>...</svg>',
+        },
+        theme: {
+          type: 'string',
+          enum: ['default', 'neutral', 'forest', 'dark'],
+          description: '可选：Mermaid 主题（默认 default）',
+        },
+        background: {
+          type: 'string',
+          enum: ['white', 'transparent'],
+          description: '可选：背景（默认 white）',
+        },
+        location: {
+          type: 'string',
+          enum: ['end', 'selection', 'after_paragraph'],
+          description: '插入位置（默认 end）',
+        },
+        paragraphIndex: {
+          type: 'integer',
+          description: 'location=after_paragraph 时必填（0-based）',
+        },
+        widthPt: { type: 'number', description: '可选：宽度 (pt，默认自适应不超过 420 pt)' },
+        heightPt: { type: 'number', description: '可选：高度 (pt，仅填一项自动等比)' },
+        caption: { type: 'string', description: '可选：插入在图表下方的居中图注' },
+      },
+      required: ['code'],
     },
   },
 ];
@@ -910,7 +955,7 @@ export class WordHostAdapter implements HostAdapter {
       '1. 修改正文时优先调用 `word_propose_edit` 并保持 `trackChanges: true`，以 Word 原生红线修订（Tracked Changes）形式提交建议，让用户可逐条接受或拒绝。',
       '2. 局部改词优先用 `operation: "replace_text"`（配合 `paragraphIndex` 与精确 `searchText`），避免整段重写导致原有加粗/斜体/编号样式丢失。',
       '3. 审阅风险条款或学术批注时，可同时结合 `word_add_comment` 留评与 `word_propose_edit` 给修改案。',
-      '4. **图片插图与裁剪**：插入配图或 AI 生成插画时调用 `word_insert_image`；要求裁掉 Word 图片空白边框、去白边/透明边或按比例裁剪现有图片时，直接调用 `word_crop_image`（Windows 桌面版通过 Word COM `PictureFormat.Crop` 执行原生无损裁剪，支持撤销）。',
+      '4. **图片插图、图表与裁剪**：插入配图或 AI 生成插画时调用 `word_insert_image`；插入流程图/架构图/时序图调用 `word_insert_diagram`（支持 Mermaid / SVG）；要求裁掉 Word 图片空白边框、去白边/透明边或按比例裁剪现有图片时，直接调用 `word_crop_image`（Windows 桌面版通过 Word COM `PictureFormat.Crop` 执行原生无损裁剪，支持撤销）。',
       '5. **表格编辑**：修改文档中现有表格的单元格、增删行列时先调 `word_read_tables` 确认索引，再调用 `word_edit_table`（勿重复插入整张新表替代局部编辑）。',
       '6. 在总结和答复中请务必附带可点击段落引用，例如 `[[word:p:5|第6段]]` 或 `[[word:search:违约责任|违约条款]]`。',
     ].join('\n');
@@ -973,6 +1018,8 @@ export class WordHostAdapter implements HostAdapter {
         const verb = typeof a.prompt === 'string' && a.prompt.trim() && !a.imageId ? '生成并插入图片到' : '插入图片到';
         return `${verb}${target}`;
       }
+      case 'word_insert_diagram':
+        return `渲染并插入 ${a.format === 'svg' ? 'SVG' : 'Mermaid'} 图表到 Word`;
       default:
         return call.name;
     }
@@ -1012,6 +1059,8 @@ export class WordHostAdapter implements HostAdapter {
           return await this.execEditTable(call);
         case 'word_insert_image':
           return await this.execInsertImage(call, execContext);
+        case 'word_insert_diagram':
+          return await this.execInsertDiagram(call, execContext);
         default:
           return {
             callId: call.id,
@@ -1924,6 +1973,111 @@ export class WordHostAdapter implements HostAdapter {
         paragraphIndex,
         widthPt: targetW,
         heightPt: targetH,
+        caption: caption || undefined,
+      },
+    };
+  }
+
+  private async execInsertDiagram(
+    call: ToolCallRequest,
+    execContext?: ToolExecutionContext,
+  ): Promise<ToolCallResult> {
+    const code = String(call.args.code || '').trim();
+    if (!code) {
+      return { callId: call.id, name: call.name, ok: false, error: '图表 code 不能为空' };
+    }
+    const format: 'mermaid' | 'svg' = call.args.format === 'svg' ? 'svg' : 'mermaid';
+    const theme =
+      call.args.theme === 'neutral' || call.args.theme === 'forest' || call.args.theme === 'dark'
+        ? call.args.theme
+        : 'default';
+    const background: 'white' | 'transparent' =
+      call.args.background === 'transparent' ? 'transparent' : 'white';
+
+    const rendered = await renderDiagramToPng({ format, code, theme, background, scale: 2 });
+    const imageItem: GeneratedImageItem = {
+      id: `diag_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      mimeType: rendered.mimeType,
+      dataBase64: rendered.dataBase64,
+      prompt: `${format.toUpperCase()} 图表`,
+      sizeBytes: estimateBase64Bytes(rendered.dataBase64),
+    };
+    execContext?.registerGeneratedImage(imageItem);
+
+    const reqW =
+      typeof call.args.widthPt === 'number' && Number.isFinite(call.args.widthPt) && call.args.widthPt > 0
+        ? call.args.widthPt
+        : undefined;
+    const reqH =
+      typeof call.args.heightPt === 'number' && Number.isFinite(call.args.heightPt) && call.args.heightPt > 0
+        ? call.args.heightPt
+        : undefined;
+    const ratio = rendered.heightPx > 0 ? rendered.widthPx / rendered.heightPx : 1;
+    let targetW: number;
+    let targetH: number;
+    if (reqW !== undefined && reqH !== undefined) {
+      targetW = reqW;
+      targetH = reqH;
+    } else if (reqW !== undefined) {
+      targetW = reqW;
+      targetH = Math.round((reqW / ratio) * 10) / 10;
+    } else if (reqH !== undefined) {
+      targetH = reqH;
+      targetW = Math.round(reqH * ratio * 10) / 10;
+    } else {
+      targetW = Math.min(420, Math.max(180, Math.round(rendered.widthPx * 0.45)));
+      targetH = Math.round((targetW / ratio) * 10) / 10;
+    }
+
+    const location = String(call.args.location || 'end');
+    const paragraphIndex =
+      call.args.paragraphIndex !== undefined ? Math.floor(Number(call.args.paragraphIndex)) : undefined;
+    const caption = typeof call.args.caption === 'string' ? call.args.caption.trim() : '';
+
+    await Word.run(async (context) => {
+      let pic: Word.InlinePicture;
+      let anchorPara: Word.Paragraph | null = null;
+      if (location === 'selection') {
+        pic = context.document.getSelection().insertInlinePictureFromBase64(rendered.dataBase64, Word.InsertLocation.replace);
+      } else if (location === 'after_paragraph' && paragraphIndex !== undefined) {
+        const paras = context.document.body.paragraphs;
+        paras.load('items');
+        await context.sync();
+        const targetPara = paras.items[paragraphIndex];
+        if (!targetPara) throw new Error(`段落索引 ${paragraphIndex} 越界（共 ${paras.items.length} 段）`);
+        anchorPara = targetPara.insertParagraph('', Word.InsertLocation.after);
+        pic = anchorPara.insertInlinePictureFromBase64(rendered.dataBase64, Word.InsertLocation.start);
+      } else {
+        anchorPara = context.document.body.insertParagraph('', Word.InsertLocation.end);
+        pic = anchorPara.insertInlinePictureFromBase64(rendered.dataBase64, Word.InsertLocation.start);
+      }
+
+      pic.width = targetW;
+      pic.height = targetH;
+      if (anchorPara && caption) {
+        anchorPara.alignment = Word.Alignment.centered;
+        const capPara = anchorPara.insertParagraph(caption, Word.InsertLocation.after);
+        capPara.alignment = Word.Alignment.centered;
+        capPara.font.size = 10;
+        capPara.font.italic = true;
+      }
+      await context.sync();
+    });
+
+    execContext?.markImageInserted(imageItem.id);
+    return {
+      callId: call.id,
+      name: call.name,
+      ok: true,
+      summary: `已渲染 ${format.toUpperCase()} 图表并插入 Word（${Math.round(targetW)}×${Math.round(targetH)} pt）`,
+      output: {
+        imageId: imageItem.id,
+        format,
+        widthPx: rendered.widthPx,
+        heightPx: rendered.heightPx,
+        widthPt: targetW,
+        heightPt: targetH,
+        location,
         caption: caption || undefined,
       },
     };

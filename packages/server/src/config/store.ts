@@ -119,6 +119,8 @@ export interface SaveConfigPatch {
   proxyUrl?: string;
   thinkingLevel?: AppConfig['thinkingLevel'];
   enableWebSearch?: boolean;
+  webSearchBackend?: AppConfig['webSearchBackend'];
+  webSearchApiKey?: string;
   customSystemPrompt?: string;
   brandMemory?: string;
   customSkills?: AppConfig['customSkills'];
@@ -214,6 +216,13 @@ export function saveConfig(patch: SaveConfigPatch): AppConfig {
     proxyUrl: patch.proxyUrl !== undefined ? patch.proxyUrl.trim() || undefined : current.proxyUrl,
     thinkingLevel: patch.thinkingLevel ?? current.thinkingLevel,
     enableWebSearch: patch.enableWebSearch ?? current.enableWebSearch,
+    webSearchBackend: patch.webSearchBackend ?? current.webSearchBackend ?? 'auto',
+    webSearchApiKey:
+      typeof patch.webSearchApiKey === 'string' && patch.webSearchApiKey.length > 0
+        ? patch.webSearchApiKey.trim()
+        : patch.webSearchApiKey === ''
+          ? undefined
+          : current.webSearchApiKey,
     customSystemPrompt:
       patch.customSystemPrompt !== undefined ? patch.customSystemPrompt : current.customSystemPrompt,
     brandMemory:
@@ -264,6 +273,9 @@ export function toPublicConfig(config: AppConfig): AppConfigPublic {
     proxyUrl: config.proxyUrl,
     thinkingLevel: config.thinkingLevel,
     enableWebSearch: config.enableWebSearch,
+    webSearchBackend: config.webSearchBackend ?? 'auto',
+    hasWebSearchApiKey: Boolean(config.webSearchApiKey),
+    webSearchApiKeyMasked: maskKey(config.webSearchApiKey || ''),
     customSystemPrompt: config.customSystemPrompt,
     brandMemory: config.brandMemory,
     customSkills: config.customSkills,

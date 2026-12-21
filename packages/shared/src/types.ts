@@ -6,6 +6,8 @@ export type ProviderKind = 'gemini' | 'openai-compatible' | 'anthropic-compatibl
 
 export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
 
+export type WebSearchBackend = 'auto' | 'gemini' | 'tavily' | 'exa' | 'duckduckgo';
+
 export interface ProviderProfile {
   id: string;
   name: string;
@@ -28,14 +30,18 @@ export interface AppConfig {
   proxyUrl?: string;
   thinkingLevel: ThinkingLevel;
   enableWebSearch: boolean;
+  webSearchBackend?: WebSearchBackend;
+  webSearchApiKey?: string;
   customSystemPrompt?: string;
   brandMemory?: string;
   customSkills?: PromptSkill[];
   chatHistoryDir?: string;
 }
 
-export interface AppConfigPublic extends Omit<AppConfig, 'providers'> {
+export interface AppConfigPublic extends Omit<AppConfig, 'providers' | 'webSearchApiKey'> {
   providers: ProviderProfilePublic[];
+  hasWebSearchApiKey?: boolean;
+  webSearchApiKeyMasked?: string;
 }
 
 export interface ModelInfo {

@@ -25,6 +25,7 @@ import {
   type PromptSkill,
   type ProviderKind,
   type ThinkingLevel,
+  type WebSearchBackend,
 } from '@gemini-office/shared';
 import {
   fetchModels,
@@ -93,6 +94,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
   const [proxyUrl, setProxyUrl] = useState<string>(config.proxyUrl || '');
   const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>(config.thinkingLevel);
   const [enableWebSearch, setEnableWebSearch] = useState<boolean>(config.enableWebSearch);
+  const [webSearchBackend, setWebSearchBackend] = useState<WebSearchBackend>(
+    config.webSearchBackend || 'auto',
+  );
+  const [webSearchApiKeyInput, setWebSearchApiKeyInput] = useState('');
   const [customSystemPrompt, setCustomSystemPrompt] = useState<string>(
     config.customSystemPrompt || '',
   );
@@ -166,6 +171,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
     if (proxyUrl.trim() !== (config.proxyUrl || '').trim()) return true;
     if (thinkingLevel !== initialThinkingLevel) return true;
     if (enableWebSearch !== config.enableWebSearch) return true;
+    if (webSearchBackend !== (config.webSearchBackend || 'auto')) return true;
+    if (webSearchApiKeyInput.trim().length > 0) return true;
     if (customSystemPrompt !== (config.customSystemPrompt || '')) return true;
     if (brandMemory !== (config.brandMemory || '')) return true;
     if (JSON.stringify(customSkills) !== JSON.stringify(config.customSkills || [])) return true;
@@ -191,6 +198,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
     thinkingLevel,
     initialThinkingLevel,
     enableWebSearch,
+    webSearchBackend,
+    webSearchApiKeyInput,
     customSystemPrompt,
     brandMemory,
     customSkills,
@@ -380,6 +389,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
       proxyUrl: proxyUrl.trim(),
       thinkingLevel,
       enableWebSearch,
+      webSearchBackend,
+      webSearchApiKey: webSearchApiKeyInput.trim() ? webSearchApiKeyInput.trim() : undefined,
       customSystemPrompt,
       brandMemory,
       customSkills,
@@ -909,7 +920,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
                     </select>
                   </div>
                   <label
-                    title="允许模型调用 Google 搜索获取实时信息"
+                    title="允许模型调用联网搜索（Gemini / Tavily / Exa / DuckDuckGo 免 Key）与网页正文抓取"
                     className="h-[32px] flex items-center gap-1.5 px-2.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 cursor-pointer"
                   >
                     <input
@@ -918,7 +929,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
                       onChange={(e) => setEnableWebSearch(e.target.checked)}
                       className="rounded border-slate-300 text-blue-600 shrink-0"
                     />
-                    <span className="text-[12.5px] text-black truncate">Google 联网搜索</span>
+                    <span className="text-[12.5px] text-black truncate">联网搜索与抓取</span>
                   </label>
                 </div>
               </div>
@@ -928,18 +939,56 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
           {/* Group 2: Standalone Network Configuration */}
           <section className="space-y-1.5">
             <div className="px-0.5 text-[11.5px] font-semibold text-slate-500">网络</div>
-            <div className="p-2.5 rounded-lg bg-slate-50/80 border border-slate-200 space-y-1">
-              <label className={LABEL_CLASS}>
-                网络代理
-                <FieldHint text="可选，例如 http://127.0.0.1:7890；留空则直连并自动读取系统 HTTPS_PROXY" />
-              </label>
-              <input
-                type="text"
-                value={proxyUrl}
-                onChange={(e) => setProxyUrl(e.target.value)}
-                placeholder="留空直连（可选）"
-                className={INPUT_CLASS}
-              />
+            <div className="p-2.5 rounded-lg bg-slate-50/80 border border-slate-200 space-y-2">
+              <div className="space-y-1">
+                <label className={LABEL_CLASS}>
+                  网络代理
+                  <FieldHint text="可选，例如 http://127.0.0.1:7890；留空则直连并自动读取系统 HTTPS_PROXY" />
+                </label>
+                <input
+                  type="text"
+                  value={proxyUrl}
+                  onChange={(e) => setProxyUrl(e.target.value)}
+                  placeholder="留空直连（可选）"
+                  className={INPUT_CLASS}
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div className="space-y-1">
+                  <label className={LABEL_CLASS}>
+                    联网检索引擎
+                    <FieldHint text="自动模式优先 Gemini，否则用 Tavily/Exa（若填 Key），最后免 Key DuckDuckGo 兜底" />
+                  </label>
+                  <select
+                    value={webSearchBackend}
+                    onChange={(e) => setWebSearchBackend(e.target.value as WebSearchBackend)}
+                    className={INPUT_CLASS}
+                  >
+                    <option value="auto">自动（推荐）</option>
+                    <option value="gemini">Gemini Grounding</option>
+                    <option value="tavily">Tavily API</option>
+                    <option value="exa">Exa API</option>
+                    <option value="duckduckgo">DuckDuckGo（免 Key）</option>
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className={LABEL_CLASS}>
+                    搜索 API Key
+                    <FieldHint text="仅选择 Tavily / Exa 时必填；留空保持不变" />
+                  </label>
+                  <input
+                    type="password"
+                    value={webSearchApiKeyInput}
+                    onChange={(e) => setWebSearchApiKeyInput(e.target.value)}
+                    placeholder={
+                      config.hasWebSearchApiKey
+                        ? `已保存 ${config.webSearchApiKeyMasked || '••••'}`
+                        : 'Tavily / Exa Key（可选）'
+                    }
+                    className={INPUT_CLASS}
+                  />
+                </div>
+              </div>
             </div>
           </section>
 

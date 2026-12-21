@@ -1130,3 +1130,75 @@ test('conversation storage externalizes large media blobs into .media/ with dedu
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('webTools SSRF guard blocks private/loopback/metadata targets and htmlToReadableMarkdown strips scripts', async () => {
+  const { htmlToReadableMarkdown, isDisallowedIp } = await import('./system/webTools.js');
+
+  assert.equal(isDisallowedIp('127.0.0.1'), true);
+  assert.equal(isDisallowedIp('10.2.3.4'), true);
+  assert.equal(isDisallowedIp('172.16.0.1'), true);
+  assert.equal(isDisallowedIp('192.168.1.10'), true);
+  assert.equal(isDisallowedIp('169.254.169.254'), true);
+  assert.equal(isDisallowedIp('::1'), true);
+  assert.equal(isDisallowedIp('::ffff:127.0.0.1'), true);
+  assert.equal(isDisallowedIp('fc00::1'), true);
+  assert.equal(isDisallowedIp('fe80::1'), true);
+  assert.equal(isDisallowedIp('8.8.8.8'), false);
+  assert.equal(isDisallowedIp('1.1.1.1'), false);
+
+  const md = htmlToReadableMarkdown(
+    '<html><head><title>测试 &amp; 标题</title><style>body{color:red}</style></head><body><script>alert(1)</script><h1>主标题</h1><p>正文 <a href="https://example.com">链接</a></p><ul><li>条目一</li></ul></body></html>',
+  );
+  assert.equal(md.title, '测试 & 标题');
+  assert.equal(md.content.includes('alert'), false);
+  assert.equal(md.content.includes('color:red'), false);
+  assert.ok(md.content.includes('# 主标题'));
+  assert.ok(md.content.includes('[链接](https://example.com)'));
+  assert.ok(md.content.includes('- 条目一'));
+
+  const app = createApp();
+  for (const badUrl of [
+    'http://127.0.0.1:3443/api/health',
+    'http://localhost/secret',
+    'http://169.254.169.254/latest/meta-data/',
+    'file:///C:/Windows/win.ini',
+  ]) {
+    const res = await app.request('/api/tools/web-fetch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: badUrl }),
+    });
+    assert.equal(res.status, 400, `Expected 400 for ${badUrl}`);
+  }
+
+  // GET /api/config must never expose raw webSearchApiKey
+  const cfg = (await (await app.request('/api/config')).json()) as Record<string, unknown>;
+  assert.equal('webSearchApiKey' in cfg, false);
+});
+
+test('PPTX buildNativeSlidesBase64 preserves ultra-wide PNG aspect ratio on image slides', async () => {
+  // Craft a minimal valid PNG header claiming 1548x118 dimensions (like a Mermaid LR flowchart)
+  const pngHeader = Buffer.alloc(32);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(pngHeader, 0);
+  pngHeader.writeUInt32BE(13, 8);
+  pngHeader.write('IHDR', 12, 'ascii');
+  pngHeader.writeUInt32BE(1548, 16);
+  pngHeader.writeUInt32BE(118, 20);
+  const base64Pptx = await buildNativeSlidesBase64({
+    slides: [
+      {
+        layout: 'image',
+        title: 'Aspect Ratio Test',
+        image: { mimeType: 'image/png', dataBase64: pngHeader.toString('base64') },
+      },
+    ],
+  });
+  const zip = await JSZip.loadAsync(Buffer.from(base64Pptx, 'base64'));
+  const slideXml = await zip.file('ppt/slides/slide1.xml')!.async('string');
+  const picMatch = /<p:pic>[\s\S]*?<a:ext cx="(\d+)" cy="(\d+)"\/>/.exec(slideXml);
+  assert.ok(picMatch, 'Expected <p:pic> with <a:ext>');
+  const cx = Number(picMatch[1]);
+  const cy = Number(picMatch[2]);
+  const ratio = cx / cy;
+  assert.ok(Math.abs(ratio - 1548 / 118) < 0.2, `Expected ratio ~13.12, got ${ratio}`);
+});

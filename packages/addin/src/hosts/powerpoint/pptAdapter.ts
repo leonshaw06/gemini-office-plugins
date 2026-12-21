@@ -29,6 +29,7 @@ import {
   type ToolExecutionContext,
   type UndoCapability,
 } from '../../core/hostAdapter';
+import { renderDiagramToPng } from '../../core/diagramRender';
 
 function supportsPptApi(version: string): boolean {
   try {
@@ -700,6 +701,45 @@ const PPT_TOOLS: ToolDefinition[] = [
         },
       },
       required: ['shapeId'],
+    },
+  },
+  {
+    name: 'ppt_insert_diagram',
+    description:
+      '【流程图/架构图/时序图引擎】将 Mermaid 语法代码或纯净 SVG 矢量代码在本地高清渲染为 2× PNG 并插入当前/指定幻灯片（或新建页面）。离线可用、无水印、不依赖外部 CDN。适合画系统架构图、业务流程图、泳道/时序图、甘特图与思维导图。',
+    category: 'write',
+    host: 'powerpoint',
+    parameters: {
+      type: 'object',
+      properties: {
+        format: {
+          type: 'string',
+          enum: ['mermaid', 'svg'],
+          description: '图表源码类型：mermaid（默认）或 svg',
+        },
+        code: {
+          type: 'string',
+          description: 'Mermaid 图表源码（如 flowchart LR; A-->B）或完整 <svg>...</svg>',
+        },
+        theme: {
+          type: 'string',
+          enum: ['default', 'neutral', 'forest', 'dark'],
+          description: '可选：Mermaid 配色主题（默认 default）',
+        },
+        background: {
+          type: 'string',
+          enum: ['white', 'transparent'],
+          description: '可选：背景（默认 white）',
+        },
+        slideIndex: { type: 'integer', description: '可选：1-based 目标页码（省略为当前页）' },
+        left: { type: 'number', description: '可选：左边距 (pt)' },
+        top: { type: 'number', description: '可选：上边距 (pt)' },
+        width: { type: 'number', description: '可选：宽度 (pt，等比缩放)' },
+        height: { type: 'number', description: '可选：高度 (pt，等比缩放)' },
+        insertAsNewSlide: { type: 'boolean', description: '可选：是否新建一页图表页插入' },
+        title: { type: 'string', description: '可选：仅在 insertAsNewSlide 为 true 时作为新页标题' },
+      },
+      required: ['code'],
     },
   },
 ];
@@ -2112,7 +2152,7 @@ export class PowerPointHostAdapter implements HostAdapter {
       '1. **就地微调优先**：如果用户只是修改现有页面的文案或排版，先调 `ppt_read_slide` 获取 `shapeId`，再用 `ppt_update_shape_text` 精准就地改写（支持 `fontName`、`fontSize`、`bold`、`italic`、`fontColor`），不破坏原有母版。',
       '2. **批量修改字体**：如果用户要求把某几页或整套 PPT 的字体改为指定字体（如「微软雅黑」/ `Microsoft YaHei`），直接调用 `ppt_apply_font`（无需重写原文，自动覆盖文本框、几何形状、组合形状与表格单元格并支持撤销）。注意：Office.js 暂不支持直接改写母版 XML 的 `fontScheme`，请直接通过 `ppt_apply_font` 把字体批量应用到目标页面的文字上，不要声称无法修改文字字体。',
       '3. **新建汇报页/图表页用原生合成引擎**：需要新增含图表、KPI 指标卡片、表格、双栏对比的高审美幻灯片时，直接调用 `ppt_generate_native_slides`——它会自动解析当前 PPT 的母版主题色板、字体与尺寸，生成 100% 原生可编辑的 PowerPoint 对象与图表！',
-      '4. **AI 绘图与插图**：用户要求画图、插画、配图或把图片放到 PPT 时，直接调用 `ppt_insert_image`（若本轮已直接生成了图片，可省略 `imageId`/`prompt` 自动贴入当前页；否则传入清晰的 `prompt`、`aspectRatio` 与 `background`）。严禁用基础几何形状拼凑复杂插画，也不要只改文字而漏掉插图。',
+      '4. **AI 绘图与插图**：用户要求画图、插画、配图或把图片放到 PPT 时，直接调用 `ppt_insert_image`（若本轮已直接生成了图片，可省略 `imageId`/`prompt` 自动贴入当前页；否则传入清晰的 `prompt`、`aspectRatio` 与 `background`）。如需流程图、架构图、时序图等结构化图表，优先调用 `ppt_insert_diagram`（支持 Mermaid / SVG 本地高清转图）。严禁用基础几何形状拼凑复杂插画，也不要只改文字而漏掉插图。',
       '5. **图片裁剪**：用户要求裁掉图片空白边框、去白边/透明边或按比例裁剪现有图片时，直接调用 `ppt_crop_image`（Windows 桌面版默认执行原生无损裁剪 `PictureFormat.Crop`，保留画质、动画与层级）。不要声称无法裁剪图片。',
       '6. **视觉自检闭环**：新建页面、批量调整排版、移动缩放元素（`ppt_move_resize_shape`）或插图裁剪后，可调用 `ppt_render_slide` 导出当前页 PNG 亲自目视检查文字是否溢出、元素是否重叠遮挡、对齐与对比度是否美观，如有问题立即修正。',
       '7. **演讲者备注**：需要查看或撰写/修改已有幻灯片的演讲备注时，直接调用 `ppt_read_notes` 与 `ppt_set_notes`（支持撤销）。',
@@ -2175,6 +2215,8 @@ export class PowerPointHostAdapter implements HostAdapter {
         return `${a.mode === 'append' ? '追加' : '写入'}第 ${String(a.slideIndex || '当前')} 页演讲备注`;
       case 'ppt_move_resize_shape':
         return `调整第 ${String(a.slideIndex || '当前')} 页形状位置/尺寸/层级 (${String(a.shapeId || '')})`;
+      case 'ppt_insert_diagram':
+        return `渲染并插入 ${a.format === 'svg' ? 'SVG' : 'Mermaid'} 图表到${a.insertAsNewSlide ? '新页面' : `第 ${String(a.slideIndex || '当前')} 页`}`;
       default:
         return call.name;
     }
@@ -2216,6 +2258,8 @@ export class PowerPointHostAdapter implements HostAdapter {
           return await this.execSetNotes(call);
         case 'ppt_move_resize_shape':
           return await this.execMoveResizeShape(call);
+        case 'ppt_insert_diagram':
+          return await this.execInsertDiagram(call, execContext);
         default:
           return {
             callId: call.id,
@@ -3533,6 +3577,58 @@ export class PowerPointHostAdapter implements HostAdapter {
       ok: true,
       summary: `已更新第 ${out.slideIndex} 页形状「${out.shapeName || out.shapeId}」：${parts.join('，')}`,
       output: out,
+    };
+  }
+
+  private async execInsertDiagram(
+    call: ToolCallRequest,
+    execContext?: ToolExecutionContext,
+  ): Promise<ToolCallResult> {
+    const code = String(call.args.code || '').trim();
+    if (!code) {
+      return { callId: call.id, name: call.name, ok: false, error: '图表 code 不能为空' };
+    }
+    const format: 'mermaid' | 'svg' = call.args.format === 'svg' ? 'svg' : 'mermaid';
+    const theme =
+      call.args.theme === 'neutral' || call.args.theme === 'forest' || call.args.theme === 'dark'
+        ? call.args.theme
+        : 'default';
+    const background: 'white' | 'transparent' =
+      call.args.background === 'transparent' ? 'transparent' : 'white';
+
+    const rendered = await renderDiagramToPng({ format, code, theme, background, scale: 2 });
+    const imageItem: GeneratedImageItem = {
+      id: `diag_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      mimeType: rendered.mimeType,
+      dataBase64: rendered.dataBase64,
+      prompt: `${format.toUpperCase()} 图表`,
+      sizeBytes: estimateBase64Bytes(rendered.dataBase64),
+    };
+    execContext?.registerGeneratedImage(imageItem);
+
+    const placed = await this.placeImageOnSlide(imageItem, {
+      slideIndex: call.args.slideIndex !== undefined ? Number(call.args.slideIndex) : undefined,
+      left: typeof call.args.left === 'number' ? call.args.left : undefined,
+      top: typeof call.args.top === 'number' ? call.args.top : undefined,
+      width: typeof call.args.width === 'number' ? call.args.width : undefined,
+      height: typeof call.args.height === 'number' ? call.args.height : undefined,
+      insertAsNewSlide: Boolean(call.args.insertAsNewSlide),
+      title: typeof call.args.title === 'string' ? call.args.title : undefined,
+    });
+    execContext?.markImageInserted(imageItem.id);
+
+    return {
+      callId: call.id,
+      name: call.name,
+      ok: true,
+      summary: `已渲染 ${format.toUpperCase()} 图表（${rendered.widthPx}×${rendered.heightPx}px）并插入第 ${placed.slideIndex} 页`,
+      output: {
+        imageId: imageItem.id,
+        format,
+        widthPx: rendered.widthPx,
+        heightPx: rendered.heightPx,
+        ...placed,
+      },
     };
   }
 

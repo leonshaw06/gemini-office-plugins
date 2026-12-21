@@ -279,5 +279,23 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
     );
   }
 
+  if (request.name === 'ppt_insert_diagram' || request.name === 'word_insert_diagram') {
+    const fmt = a.format === 'svg' ? 'SVG' : 'Mermaid';
+    return (
+      <div className="space-y-1 text-[12px]">
+        <div className="flex flex-wrap items-center gap-1">
+          <Badge tone="blue">{fmt} 图表</Badge>
+          {typeof a.theme === 'string' && a.theme && <Badge tone="slate">{a.theme}</Badge>}
+          {typeof a.caption === 'string' && a.caption && <Badge tone="slate">图注：{a.caption}</Badge>}
+        </div>
+        {typeof a.code === 'string' && a.code && (
+          <pre className="text-[11px] bg-slate-900 text-slate-100 px-2 py-1.5 rounded overflow-x-auto max-h-28">
+            {a.code.slice(0, 600)}
+          </pre>
+        )}
+      </div>
+    );
+  }
+
   return null;
 };

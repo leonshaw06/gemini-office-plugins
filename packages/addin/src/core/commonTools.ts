@@ -8,6 +8,7 @@ import {
   getWorkspaceArtifact,
   listWorkspaceArtifacts,
   pushWorkspaceArtifact,
+  runWebFetchTool,
   runWebSearchTool,
 } from './api';
 
@@ -75,7 +76,7 @@ export function getCommonTools(enableWebSearch: boolean): ToolDefinition[] {
   if (enableWebSearch) {
     tools.push({
       name: 'web_search',
-      description: '通过 Gemini Google Search 联网检索最新公开信息、行业数据、法规条文与新闻事实。',
+      description: '联网检索最新公开信息、行业数据、法规条文与新闻事实（支持 Gemini / Tavily / Exa / DuckDuckGo 免 Key 兜底）。',
       category: 'read',
       host: 'common',
       parameters: {
@@ -89,6 +90,22 @@ export function getCommonTools(enableWebSearch: boolean): ToolDefinition[] {
         required: ['query'],
       },
     });
+    tools.push({
+      name: 'web_fetch',
+      description: '抓取指定公开 http/https 网页的正文并转换为精简可读 Markdown/文本（自动阻断内网地址）。适合在 web_search 找到链接后深入阅读原文。',
+      category: 'read',
+      host: 'common',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: {
+            type: 'string',
+            description: '要读取的公开网页完整 URL（https://...）',
+          },
+        },
+        required: ['url'],
+      },
+    });
   }
 
   return tools;
@@ -99,7 +116,8 @@ export function isCommonTool(name: string): boolean {
     name === 'workspace_list_artifacts' ||
     name === 'workspace_read_artifact' ||
     name === 'workspace_push_artifact' ||
-    name === 'web_search'
+    name === 'web_search' ||
+    name === 'web_fetch'
   );
 }
 
@@ -174,7 +192,22 @@ export async function executeCommonTool(
         callId: call.id,
         name: call.name,
         ok: true,
-        summary: `联网检索完成（${res.sources.length} 条来源）`,
+        summary: `联网检索完成（${res.sources.length} 条来源${res.backend ? ` · ${res.backend}` : ''}）`,
+        output: res,
+      };
+    }
+
+    if (call.name === 'web_fetch') {
+      const url = String(call.args.url || '').trim();
+      if (!url) {
+        return { callId: call.id, name: call.name, ok: false, error: '缺少 url 参数' };
+      }
+      const res = await runWebFetchTool(url);
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: true,
+        summary: `已抓取网页${res.title ? `「${res.title.slice(0, 28)}」` : ''}（${res.content.length} 字）`,
         output: res,
       };
     }

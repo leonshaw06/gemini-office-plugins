@@ -242,6 +242,85 @@ function addChartToSlide(
   });
 }
 
+function readImageDimensionsFromBuffer(
+  buf: Buffer,
+): { width: number; height: number } | null {
+  if (buf.length < 24) return null;
+  // PNG: 8-byte signature + IHDR chunk (width at 16, height at 20, big-endian uint32)
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    if (width > 0 && height > 0) return { width, height };
+  }
+  // JPEG: scan SOF0..SOF3/SOF5..SOF7/SOF9..SOF11/SOF13..SOF15 markers
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < buf.length) {
+      if (buf[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      const marker = buf[offset + 1]!;
+      offset += 2;
+      if (marker === 0xd8 || marker === 0xd9) continue;
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      if (offset + 2 > buf.length) break;
+      const segLen = buf.readUInt16BE(offset);
+      if (segLen < 2 || offset + segLen > buf.length) break;
+      if (
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        if (offset + 7 <= buf.length) {
+          const height = buf.readUInt16BE(offset + 3);
+          const width = buf.readUInt16BE(offset + 5);
+          if (width > 0 && height > 0) return { width, height };
+        }
+        break;
+      }
+      offset += segLen;
+    }
+  }
+  return null;
+}
+
+function addContainedImage(
+  slide: PptxGenJS.Slide,
+  image: NonNullable<PptSlideSpec['image']>,
+  boxX: number,
+  boxY: number,
+  boxW: number,
+  boxH: number,
+): void {
+  const cleanMime = image.mimeType.startsWith('image/') ? image.mimeType : 'image/png';
+  const rawBase64 = image.dataBase64.replace(/^data:[^;]+;base64,/, '');
+  const dims = readImageDimensionsFromBuffer(Buffer.from(rawBase64, 'base64'));
+
+  let x = boxX;
+  let y = boxY;
+  let w = boxW;
+  let h = boxH;
+
+  if (dims && dims.width > 0 && dims.height > 0) {
+    const scale = Math.min(boxW / dims.width, boxH / dims.height);
+    w = dims.width * scale;
+    h = dims.height * scale;
+    x = boxX + (boxW - w) / 2;
+    y = boxY + (boxH - h) / 2;
+  }
+
+  // Pass exact contained geometry instead of PptxGenJS sizing:'contain' which stretches ultra-wide PNGs
+  slide.addImage({
+    data: `${cleanMime};base64,${rawBase64}`,
+    x,
+    y,
+    w,
+    h,
+  });
+}
+
 function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
   const slide = pptx.addSlide();
   const W = theme.slideWidthInches;
@@ -318,18 +397,7 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
     const imgY = spec.image.y ?? pad;
     const imgW = spec.image.w ?? W - pad * 2;
     const imgH = spec.image.h ?? H - pad * 2;
-    const cleanMime = spec.image.mimeType.startsWith('image/')
-      ? spec.image.mimeType
-      : 'image/png';
-    const rawBase64 = spec.image.dataBase64.replace(/^data:[^;]+;base64,/, '');
-    slide.addImage({
-      data: `${cleanMime};base64,${rawBase64}`,
-      x: imgX,
-      y: imgY,
-      w: imgW,
-      h: imgH,
-      sizing: { type: 'contain', w: imgW, h: imgH },
-    });
+    addContainedImage(slide, spec.image, imgX, imgY, imgW, imgH);
     if (spec.footer) {
       slide.addText(spec.footer, {
         x: padX,
@@ -388,18 +456,7 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
     const imgY = spec.image.y ?? bodyY;
     const imgW = spec.image.w ?? contentW;
     const imgH = spec.image.h ?? bodyH;
-    const cleanMime = spec.image.mimeType.startsWith('image/')
-      ? spec.image.mimeType
-      : 'image/png';
-    const rawBase64 = spec.image.dataBase64.replace(/^data:[^;]+;base64,/, '');
-    slide.addImage({
-      data: `${cleanMime};base64,${rawBase64}`,
-      x: imgX,
-      y: imgY,
-      w: imgW,
-      h: imgH,
-      sizing: { type: 'contain', w: imgW, h: imgH },
-    });
+    addContainedImage(slide, spec.image, imgX, imgY, imgW, imgH);
   } else if (layout === 'chart' && spec.chart) {
     addChartToSlide(pptx, slide, spec.chart, theme, {
       x: padX,

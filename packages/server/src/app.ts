@@ -24,7 +24,8 @@ import {
   toPublicConfig,
   type SaveConfigPatch,
 } from './config/store.js';
-import { generateGeminiImage, getProviderAdapter, runGeminiWebSearch } from './providers/index.js';
+import { generateGeminiImage, getProviderAdapter } from './providers/index.js';
+import { fetchWebPageMarkdown, runPluggableWebSearch } from './system/webTools.js';
 import {
   clearArtifacts,
   deleteArtifact,
@@ -479,35 +480,38 @@ export function createApp(): Hono {
     }
   });
 
-  // Dedicated web search tool powered by Gemini Google Search Grounding
+  // Pluggable web search tool (Gemini / Tavily / Exa / keyless DuckDuckGo)
   app.post('/api/tools/web-search', async (c) => {
-    const body = (await c.req.json()) as { query?: string; providerId?: string };
+    const body = (await c.req.json().catch(() => ({}))) as { query?: string; providerId?: string };
     const query = body.query?.trim();
     if (!query) {
       return c.json({ ok: false, error: 'query 不能为空' }, 400);
     }
     try {
       const config = loadConfig();
-      const requested = body.providerId ? resolveProvider(body.providerId) : undefined;
-      const geminiProfile =
-        (requested?.kind === 'gemini' ? requested : undefined) ||
-        config.providers.find((p) => p.kind === 'gemini' && p.apiKey);
-
-      if (!geminiProfile) {
-        return c.json(
-          {
-            ok: false,
-            error: '联网搜索工具需要配置至少一个有效的 Google Gemini API Key。',
-          },
-          400,
-        );
-      }
-
-      const result = await runGeminiWebSearch(geminiProfile, query);
+      const result = await runPluggableWebSearch(config, query, body.providerId);
       return c.json({ ok: true, ...result });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return c.json({ ok: false, error: message }, 500);
+    }
+  });
+
+  // Safe external web page reader with SSRF protection
+  app.post('/api/tools/web-fetch', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { url?: string };
+    const url = body.url?.trim();
+    if (!url) {
+      return c.json({ ok: false, error: 'url 不能为空' }, 400);
+    }
+    try {
+      const result = await fetchWebPageMarkdown(url);
+      return c.json({ ok: true, ...result });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const isPolicyErr =
+        message.includes('禁止访问') || message.includes('无效的 URL') || message.includes('仅支持');
+      return c.json({ ok: false, error: message }, isPolicyErr ? 400 : 500);
     }
   });
 

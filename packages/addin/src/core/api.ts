@@ -26,6 +26,8 @@ export interface SaveConfigPayload {
   proxyUrl?: string;
   thinkingLevel?: AppConfigPublic['thinkingLevel'];
   enableWebSearch?: boolean;
+  webSearchBackend?: AppConfigPublic['webSearchBackend'];
+  webSearchApiKey?: string;
   customSystemPrompt?: string;
   brandMemory?: string;
   customSkills?: AppConfigPublic['customSkills'];
@@ -269,13 +271,36 @@ export async function generateImageApi(input: {
 export async function runWebSearchTool(
   query: string,
   providerId?: string,
-): Promise<{ answer: string; sources: GroundingSource[] }> {
+): Promise<{ answer: string; sources: GroundingSource[]; backend?: string }> {
   const res = await fetch('/api/tools/web-search', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ query, providerId }),
   });
-  return jsonOrThrow<{ answer: string; sources: GroundingSource[] }>(res);
+  return jsonOrThrow<{ answer: string; sources: GroundingSource[]; backend?: string }>(res);
+}
+
+export async function runWebFetchTool(url: string): Promise<{
+  url: string;
+  finalUrl: string;
+  title: string;
+  contentType: string;
+  content: string;
+  truncated: boolean;
+}> {
+  const res = await fetch('/api/tools/web-fetch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url }),
+  });
+  return jsonOrThrow<{
+    url: string;
+    finalUrl: string;
+    title: string;
+    contentType: string;
+    content: string;
+    truncated: boolean;
+  }>(res);
 }
 
 export async function listWorkspaceArtifacts(): Promise<WorkspaceArtifact[]> {

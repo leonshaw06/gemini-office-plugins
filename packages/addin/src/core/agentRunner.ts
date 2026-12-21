@@ -538,7 +538,9 @@ function describeCommonTool(call: ToolCallRequest): string {
     case 'workspace_push_artifact':
       return `推送「${String(call.args.title || '素材')}」到跨应用工作区`;
     case 'web_search':
-      return `Google 联网检索：${String(call.args.query || '')}`;
+      return `联网检索：${String(call.args.query || '')}`;
+    case 'web_fetch':
+      return `抓取网页正文：${String(call.args.url || '')}`;
     default:
       return call.name;
   }
