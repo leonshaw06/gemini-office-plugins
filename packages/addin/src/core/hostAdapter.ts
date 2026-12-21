@@ -1,7 +1,11 @@
 import type {
+  AttachmentItem,
   CitationTarget,
   GeneratedImageItem,
   OfficeHostType,
+  SelectionBoundsPt,
+  SelectionKind,
+  SelectionSyncReason,
   ToolCallRequest,
   ToolCallResult,
   ToolDefinition,
@@ -11,6 +15,8 @@ export interface SelectionQuote {
   source: string;
   label: string;
   text: string;
+  kind?: SelectionKind;
+  boundsPt?: SelectionBoundsPt;
 }
 
 /**
@@ -32,6 +38,82 @@ export function getOfficeDocumentFileName(): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Reads the compressed OOXML package (.docx / .xlsx / .pptx) of the currently open
+ * Office document as Base64 via Office.context.document.getFileAsync.
+ */
+export function readCurrentOfficeFileBase64(): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (typeof Office === 'undefined' || !Office?.context?.document?.getFileAsync) {
+      reject(new Error('当前宿主不支持 getFileAsync'));
+      return;
+    }
+
+    Office.context.document.getFileAsync(
+      Office.FileType.Compressed,
+      { sliceSize: 4 * 1024 * 1024 },
+      (asyncResult) => {
+        if (asyncResult.status !== Office.AsyncResultStatus.Succeeded) {
+          reject(new Error(asyncResult.error?.message || '读取当前文档文件失败'));
+          return;
+        }
+
+        const file = asyncResult.value;
+        const sliceCount = file.sliceCount;
+        const slices: Uint8Array[] = [];
+        let received = 0;
+
+        const finish = (base64: string) => {
+          file.closeAsync(() => resolve(base64));
+        };
+
+        const readSlice = (index: number) => {
+          file.getSliceAsync(index, (sliceResult) => {
+            if (sliceResult.status !== Office.AsyncResultStatus.Succeeded) {
+              file.closeAsync(() => {
+                reject(new Error(sliceResult.error?.message || `读取文件分片 ${index} 失败`));
+              });
+              return;
+            }
+            const raw = sliceResult.value.data;
+            const arr =
+              raw instanceof Uint8Array
+                ? raw
+                : Array.isArray(raw)
+                  ? new Uint8Array(raw)
+                  : new Uint8Array(0);
+            slices[index] = arr;
+            received++;
+            if (received === sliceCount) {
+              const totalLen = slices.reduce((sum, s) => sum + s.length, 0);
+              const merged = new Uint8Array(totalLen);
+              let offset = 0;
+              for (const s of slices) {
+                merged.set(s, offset);
+                offset += s.length;
+              }
+              const chunkSize = 0x8000;
+              const parts: string[] = [];
+              for (let i = 0; i < merged.length; i += chunkSize) {
+                parts.push(String.fromCharCode(...merged.subarray(i, i + chunkSize)));
+              }
+              finish(btoa(parts.join('')));
+            } else {
+              readSlice(index + 1);
+            }
+          });
+        };
+
+        if (sliceCount === 0) {
+          finish('');
+        } else {
+          readSlice(0);
+        }
+      },
+    );
+  });
 }
 
 export interface HostContextSnapshot {
@@ -59,7 +141,8 @@ export interface HostAdapter {
   readonly displayName: string;
   detectCapabilities(): Promise<string[]>;
   getContextSnapshot(): Promise<HostContextSnapshot>;
-  getLiveSelection?(): Promise<SelectionQuote | null>;
+  getLiveSelection?(options?: { reason?: SelectionSyncReason }): Promise<SelectionQuote | null>;
+  captureSelectionImages?(quote: SelectionQuote): Promise<AttachmentItem[]>;
   subscribeSelectionChanged?(onChange: () => void): () => void;
   getSystemPromptAddon(): string;
   getTools(): ToolDefinition[];

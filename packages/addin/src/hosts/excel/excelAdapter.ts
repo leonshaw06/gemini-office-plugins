@@ -1,17 +1,58 @@
 import type {
+  AttachmentItem,
   CitationTarget,
+  SelectionSyncReason,
   ToolCallRequest,
   ToolCallResult,
   ToolDefinition,
 } from '@gemini-office/shared';
 import {
+  cropOfficeImageComApi,
+  extractOfficeVisualImageApi,
+  inspectOfficeVisualSelectionApi,
+  type PptComCropState,
+} from '../../core/api';
+import {
+  cropImageRegionToPng,
+  detectBlankBorderTrim,
+  normalizeExtractedImageToAttachment,
+  sanitizeImageFileName,
+  stripDataUrlPrefix,
+} from '../../core/imageTrim';
+import {
   getOfficeDocumentFileName,
+  readCurrentOfficeFileBase64,
   subscribeOfficeSelectionChanged,
   type HostAdapter,
   type HostContextSnapshot,
   type SelectionQuote,
   type UndoCapability,
 } from '../../core/hostAdapter';
+
+function supportsExcelApi(version: string): boolean {
+  try {
+    return Boolean(Office?.context?.requirements?.isSetSupported('ExcelApi', version));
+  } catch {
+    return false;
+  }
+}
+
+function encodeExcelVisualSource(sheetName: string, shapeIdOrName: string): string {
+  return `excel:visual:${encodeURIComponent(sheetName)}:${encodeURIComponent(shapeIdOrName)}`;
+}
+
+function decodeExcelVisualSource(source: string): { sheetName: string; shapeId: string } | null {
+  const m = /^excel:visual:([^:]+):(.+)$/.exec(source || '');
+  if (!m) return null;
+  try {
+    return {
+      sheetName: decodeURIComponent(m[1]!),
+      shapeId: decodeURIComponent(m[2]!),
+    };
+  } catch {
+    return null;
+  }
+}
 
 const EXCEL_ERROR_TOKENS = new Set([
   '#REF!',
@@ -80,12 +121,23 @@ function getWorksheet(context: Excel.RequestContext, sheetName?: string): Excel.
     : context.workbook.worksheets.getActiveWorksheet();
 }
 
-interface ExcelUndoSnapshot {
-  sheetName: string;
-  address: string;
-  previousFormulas: unknown[][];
-  label: string;
-}
+type ExcelUndoSnapshot =
+  | {
+      kind?: 'range';
+      sheetName: string;
+      address: string;
+      previousFormulas: unknown[][];
+      label: string;
+    }
+  | {
+      kind: 'crop-com';
+      sheetName?: string;
+      shapeId?: string;
+      shapeName?: string;
+      fileName?: string;
+      previousCrop: PptComCropState;
+      label: string;
+    };
 
 const EXCEL_TOOLS: ToolDefinition[] = [
   {
@@ -334,6 +386,51 @@ const EXCEL_TOOLS: ToolDefinition[] = [
       required: ['name', 'sourceAddress', 'rowFields', 'dataFields'],
     },
   },
+  {
+    name: 'excel_crop_image',
+    description:
+      '裁剪 Excel 工作表中的现有图片（Windows 桌面版通过 Excel COM PictureFormat.Crop 原生无损裁剪，保留画质、层级与「取消裁剪」能力）。支持自动去除四周透明/纯白/纯色空白边框（可调留白 paddingPt 与容差 tolerance），也支持手动指定四边裁剪比例。',
+    category: 'write',
+    host: 'excel',
+    parameters: {
+      type: 'object',
+      properties: {
+        sheetName: {
+          type: 'string',
+          description: '可选：图片所在工作表名称（省略为当前工作表）',
+        },
+        shapeId: {
+          type: 'string',
+          description: '可选：目标图片 shapeId（省略则使用当前选中的图片）',
+        },
+        shapeName: {
+          type: 'string',
+          description: '可选：目标图片名称',
+        },
+        mode: {
+          type: 'string',
+          enum: ['auto', 'manual'],
+          description: '裁剪模式：auto 自动去白边/透明边（默认）；manual 手动按比例裁剪',
+        },
+        paddingPt: {
+          type: 'number',
+          description: '可选：auto 模式下保留的安全留白 (pt)，默认 6',
+        },
+        tolerance: {
+          type: 'number',
+          description: '可选：auto 模式背景色/透明度容差 (0-80)，默认 18',
+        },
+        bgColor: {
+          type: 'string',
+          description: '可选：auto 模式指定背景色（如 "#FFFFFF"），省略则自动从四角采样',
+        },
+        cropLeft: { type: 'number', description: '可选：manual 模式左侧裁剪比例 (0-0.49)' },
+        cropTop: { type: 'number', description: '可选：manual 模式顶部裁剪比例 (0-0.49)' },
+        cropRight: { type: 'number', description: '可选：manual 模式右侧裁剪比例 (0-0.49)' },
+        cropBottom: { type: 'number', description: '可选：manual 模式底部裁剪比例 (0-0.49)' },
+      },
+    },
+  },
 ];
 
 function coerceCellInput(raw: unknown): string | number | boolean {
@@ -379,6 +476,20 @@ export class ExcelHostAdapter implements HostAdapter {
     if (!snap) {
       return { ok: false, message: '暂无可回退的 AI 写入记录' };
     }
+    if (snap.kind === 'crop-com') {
+      const res = await cropOfficeImageComApi({
+        host: 'excel',
+        sheetName: snap.sheetName,
+        shapeId: snap.shapeId,
+        shapeName: snap.shapeName,
+        fileName: snap.fileName,
+        restoreCrop: snap.previousCrop,
+      });
+      if (!res.ok) {
+        return { ok: false, message: `回退裁剪失败：${res.error || 'COM 恢复失败'}` };
+      }
+      return { ok: true, message: `已回退 ${snap.label}` };
+    }
     try {
       await Excel.run(async (context) => {
         const ws = context.workbook.worksheets.getItem(snap.sheetName);
@@ -395,11 +506,95 @@ export class ExcelHostAdapter implements HostAdapter {
     }
   }
 
-  async getLiveSelection(): Promise<SelectionQuote | null> {
+  async getLiveSelection(options?: { reason?: SelectionSyncReason }): Promise<SelectionQuote | null> {
+    const fileName = getOfficeDocumentFileName();
+
+    // On mouse gesture probes (double-click / right-click / drag), check Excel COM first so
+    // pictures, charts, icons, SmartArt, groups, and non-text shapes floating over populated cells
+    // are accurately recognized instead of the hidden cell range underneath.
+    if (options?.reason === 'probe') {
+      const visual = await inspectOfficeVisualSelectionApi({ host: 'excel', fileName });
+      if (visual) {
+        const sheetName = visual.sheetName || '';
+        const wbLabel = visual.fileName || fileName;
+        const labelParts: string[] = [];
+        if (sheetName) labelParts.push(sheetName);
+        if (visual.count > 1) {
+          labelParts.push(`${visual.count} 个${visual.typeLabel}`);
+        } else {
+          labelParts.push(visual.typeLabel);
+          if (visual.shapeName?.trim()) labelParts.push(visual.shapeName.trim());
+        }
+        if (wbLabel) labelParts.push(wbLabel);
+
+        const wPt = Math.round(visual.widthPt || 0);
+        const hPt = Math.round(visual.heightPt || 0);
+        const sizePart = wPt > 0 && hPt > 0 ? `（${wPt}×${hPt} pt）` : '';
+        const locPart = sheetName ? `${sheetName}` : '当前工作表';
+        const namePart = visual.shapeName?.trim() ? ` · ${visual.shapeName.trim()}` : '';
+        const lines = [
+          visual.count > 1
+            ? `[Excel 选中 ${visual.count} 个图形对象] ${locPart}${namePart}${sizePart}`
+            : `[Excel ${visual.typeLabel}] ${locPart}${namePart}${sizePart}`,
+        ];
+        if (visual.altText) lines.push(`替代文本：${visual.altText}`);
+        if (visual.shapeId) lines.push(`shapeId: ${visual.shapeId}`);
+
+        const boundsPt =
+          typeof visual.leftPt === 'number' &&
+          typeof visual.topPt === 'number' &&
+          visual.widthPt > 0 &&
+          visual.heightPt > 0
+            ? {
+                left: visual.leftPt,
+                top: visual.topPt,
+                width: visual.widthPt,
+                height: visual.heightPt,
+              }
+            : undefined;
+
+        return {
+          source: encodeExcelVisualSource(sheetName, visual.shapeId || visual.shapeName || 'chart'),
+          label: labelParts.join(' · '),
+          text: lines.join('\n'),
+          kind: 'visual',
+          boundsPt,
+        };
+      }
+    }
+
     return Excel.run(async (context) => {
+      const activeChart = context.workbook.getActiveChartOrNullObject();
+      activeChart.load('isNullObject,name,left,top,width,height');
       const selection = context.workbook.getSelectedRange();
       selection.load('address,rowCount,columnCount');
       await context.sync();
+
+      if (!activeChart.isNullObject && activeChart.name) {
+        const activeWs = context.workbook.worksheets.getActiveWorksheet();
+        activeWs.load('name');
+        await context.sync();
+        const sheetName = activeWs.name || '';
+        const labelParts = [sheetName, '图表', activeChart.name];
+        if (fileName) labelParts.push(fileName);
+        const wPt = Math.round(activeChart.width || 0);
+        const hPt = Math.round(activeChart.height || 0);
+        return {
+          source: encodeExcelVisualSource(sheetName, activeChart.name),
+          label: labelParts.filter(Boolean).join(' · '),
+          text: `[Excel 图表] ${sheetName} · ${activeChart.name}${wPt > 0 && hPt > 0 ? `（${wPt}×${hPt} pt）` : ''}`,
+          kind: 'visual' as const,
+          boundsPt:
+            activeChart.width > 0 && activeChart.height > 0
+              ? {
+                  left: Number(activeChart.left || 0),
+                  top: Number(activeChart.top || 0),
+                  width: Number(activeChart.width),
+                  height: Number(activeChart.height),
+                }
+              : undefined,
+        };
+      }
 
       const selAddr = selection.address;
       const rowCount = selection.rowCount;
@@ -435,7 +630,6 @@ export class ExcelHostAdapter implements HostAdapter {
           ? `\n\n（仅预览前 ${Math.min(rowCount, 15)}×${Math.min(colCount, 10)}，共 ${rowCount}×${colCount}）`
           : '';
 
-      const fileName = getOfficeDocumentFileName();
       const sizeNote = cellTotal > 1 ? ` (${rowCount}×${colCount})` : '';
       const labelParts = [`${selAddr}${sizeNote}`];
       if (fileName) {
@@ -446,8 +640,104 @@ export class ExcelHostAdapter implements HostAdapter {
         source: selAddr,
         label: labelParts.join(' · '),
         text: `${body}${truncatedNote}`,
+        kind: 'text' as const,
       };
     });
+  }
+
+  async captureSelectionImages(quote: SelectionQuote): Promise<AttachmentItem[]> {
+    if (quote.kind !== 'visual') return [];
+
+    const parsed = decodeExcelVisualSource(quote.source);
+    const sheetName = parsed?.sheetName || undefined;
+    const shapeId = parsed?.shapeId || undefined;
+    const labelParts = (quote.label || '').split('·').map((s) => s.trim()).filter(Boolean);
+    const shapeName = labelParts.length >= 3 ? labelParts[2] : shapeId;
+
+    // Tier 1: Office.js Chart.getImage() (ExcelApi 1.2+) or Shape.getAsImage('PNG') (ExcelApi 1.9+)
+    try {
+      const exported = await Excel.run(async (context) => {
+        const ws = getWorksheet(context, sheetName);
+        ws.load('name');
+        const activeChart = context.workbook.getActiveChartOrNullObject();
+        activeChart.load('isNullObject,name');
+        await context.sync();
+
+        if (!activeChart.isNullObject && (!shapeName || activeChart.name === shapeName)) {
+          const chartImg = activeChart.getImage(1024, undefined, Excel.ImageFittingMode.fit);
+          await context.sync();
+          const b64 = stripDataUrlPrefix(chartImg.value || '');
+          if (b64) {
+            return { b64, name: activeChart.name || 'chart', sheet: ws.name };
+          }
+        }
+
+        if (supportsExcelApi('1.9')) {
+          let shape: Excel.Shape | null = null;
+          if (shapeName) {
+            const byName = ws.shapes.getItemOrNullObject(shapeName);
+            byName.load('isNullObject,id,name');
+            await context.sync();
+            if (!byName.isNullObject) shape = byName;
+          }
+          if (!shape && shapeId) {
+            const allShapes = ws.shapes;
+            allShapes.load('items/id,items/name');
+            await context.sync();
+            shape =
+              allShapes.items.find(
+                (s) => String(s.id) === shapeId || String(s.name) === shapeId,
+              ) || null;
+          }
+          if (shape) {
+            const shImg = shape.getAsImage(Excel.PictureFormat.png);
+            await context.sync();
+            const b64 = stripDataUrlPrefix(shImg.value || '');
+            if (b64) {
+              return { b64, name: shape.name || 'shape', sheet: ws.name };
+            }
+          }
+        }
+        return null;
+      });
+      if (exported?.b64) {
+        const att = await normalizeExtractedImageToAttachment(
+          { mimeType: 'image/png', dataBase64: exported.b64, fileName: `${exported.name}.png` },
+          `excel-${sanitizeImageFileName(exported.sheet)}-${sanitizeImageFileName(exported.name)}`,
+          'att_excel',
+        );
+        if (att) return [att];
+      }
+    } catch {
+      // Fall through to Tier 2 OOXML xl/media extraction
+    }
+
+    // Tier 2: OOXML xl/media extraction (handles Excel < 1.9 pictures with srcRect crop)
+    try {
+      const base64File = await readCurrentOfficeFileBase64();
+      if (base64File) {
+        const extracted = await extractOfficeVisualImageApi({
+          host: 'excel',
+          base64File,
+          sheetName,
+          shapeId,
+          shapeName,
+        });
+        if (extracted?.dataBase64) {
+          const att = await normalizeExtractedImageToAttachment(
+            extracted,
+            `excel-${sanitizeImageFileName(shapeName || extracted.fileName.replace(/\.[^.]+$/, ''))}`,
+            'att_excel',
+          );
+          if (att) return [att];
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    console.warn('[excel-bubble] 未能导出选区图形', quote.source);
+    return [];
   }
 
   subscribeSelectionChanged(onChange: () => void): () => void {
@@ -501,7 +791,8 @@ export class ExcelHostAdapter implements HostAdapter {
       '1. **先读结构再行动**：复杂多 Sheet 工作簿先调 `excel_get_workbook_overview`，再按需用 `excel_read_range` 读取必要区域，绝不凭空编造数据。',
       '2. **公式优先（严禁硬编码计算结果）**：合计、均值、同比/环比、占比、查找匹配一律写入标准英文 Excel 公式（如 `=SUM(...)`、`=SUMIFS(...)`、`=XLOOKUP(...)`、`=IFERROR(...)`），保留动态联动。',
       '3. **报错自修复闭环**：每次调用 `excel_write_range` 后检查返回的 `formulaErrors`，只要出现 `#REF!` / `#DIV/0!` / `#NAME?` / `#VALUE!` / `#N/A` 必须立即查明并修复，直到零错误再向用户汇报。',
-      '4. **可点击单元格引用**：引用关键数据或问题单元格时务必使用 `[[excel:SheetName!A1:D10]]` 或 `[[excel:SheetName!B4|标签]]`。',
+      '4. **图片裁剪**：用户要求裁掉工作表图片空白边框、去白边/透明边或按比例裁剪现有图片时，直接调用 `excel_crop_image`（Windows 桌面版通过 Excel COM `PictureFormat.Crop` 执行原生无损裁剪，支持撤销）。',
+      '5. **可点击单元格引用**：引用关键数据或问题单元格时务必使用 `[[excel:SheetName!A1:D10]]` 或 `[[excel:SheetName!B4|标签]]`。',
     ].join('\n');
   }
 
@@ -536,6 +827,8 @@ export class ExcelHostAdapter implements HostAdapter {
         return `创建原生图表 (${String(a.chartType || '')})：${String(a.title || a.sourceAddress || '')}`;
       case 'excel_create_pivot_table':
         return `创建数据透视表「${String(a.name || '')}」`;
+      case 'excel_crop_image':
+        return a.mode === 'manual' ? '按比例无损裁剪 Excel 图片' : '自动裁掉 Excel 图片空白边框';
       default:
         return call.name;
     }
@@ -564,6 +857,8 @@ export class ExcelHostAdapter implements HostAdapter {
           return await this.execCreateChart(call);
         case 'excel_create_pivot_table':
           return await this.execCreatePivotTable(call);
+        case 'excel_crop_image':
+          return await this.execCropImage(call);
         default:
           return {
             callId: call.id,
@@ -905,6 +1200,7 @@ export class ExcelHostAdapter implements HostAdapter {
         ? target.address.split('!').slice(1).join('!')
         : target.address;
       this.undoStack.push({
+        kind: 'range',
         sheetName: ws.name,
         address: pureAddr,
         previousFormulas: target.formulas,
@@ -1229,6 +1525,195 @@ export class ExcelHostAdapter implements HostAdapter {
       ok: true,
       summary: `已创建数据透视表「${name}」于 ${destSheetName}!${destCell}`,
       output: out,
+    };
+  }
+
+  private async execCropImage(call: ToolCallRequest): Promise<ToolCallResult> {
+    const fileName = getOfficeDocumentFileName();
+    let sheetName =
+      typeof call.args.sheetName === 'string' && call.args.sheetName.trim()
+        ? call.args.sheetName.trim()
+        : undefined;
+    let shapeId =
+      typeof call.args.shapeId === 'string' && call.args.shapeId.trim()
+        ? call.args.shapeId.trim()
+        : undefined;
+    let shapeName =
+      typeof call.args.shapeName === 'string' && call.args.shapeName.trim()
+        ? call.args.shapeName.trim()
+        : undefined;
+    const mode = call.args.mode === 'manual' ? 'manual' : 'auto';
+    const paddingPt =
+      typeof call.args.paddingPt === 'number' && Number.isFinite(call.args.paddingPt)
+        ? call.args.paddingPt
+        : 6;
+    const tolerance =
+      typeof call.args.tolerance === 'number' && Number.isFinite(call.args.tolerance)
+        ? call.args.tolerance
+        : 18;
+    const bgColor =
+      typeof call.args.bgColor === 'string' && call.args.bgColor.trim()
+        ? call.args.bgColor.trim()
+        : undefined;
+
+    let widthPt = 0;
+    let heightPt = 0;
+    if (!shapeId && !shapeName) {
+      const visual = await inspectOfficeVisualSelectionApi({ host: 'excel', fileName });
+      if (!visual) {
+        return {
+          callId: call.id,
+          name: call.name,
+          ok: false,
+          error: '未检测到选中的 Excel 图片，请先选中图片或传入 sheetName + shapeId / shapeName。',
+        };
+      }
+      sheetName = sheetName || visual.sheetName;
+      shapeId = visual.shapeId;
+      shapeName = visual.shapeName;
+      widthPt = visual.widthPt || 0;
+      heightPt = visual.heightPt || 0;
+    }
+
+    let crop: { left: number; top: number; right: number; bottom: number };
+    let detectedBg: string | undefined;
+
+    if (mode === 'manual') {
+      const clamp = (v: unknown) => {
+        const n = Number(v ?? 0);
+        return Number.isFinite(n) ? Math.max(0, Math.min(0.49, n)) : 0;
+      };
+      crop = {
+        left: clamp(call.args.cropLeft),
+        top: clamp(call.args.cropTop),
+        right: clamp(call.args.cropRight),
+        bottom: clamp(call.args.cropBottom),
+      };
+      if (crop.left + crop.right >= 0.95 || crop.top + crop.bottom >= 0.95) {
+        return { callId: call.id, name: call.name, ok: false, error: '相对两边裁剪之和须小于 0.95。' };
+      }
+    } else {
+      let scanImg: { mimeType: string; dataBase64: string } | null = null;
+      try {
+        const base64File = await readCurrentOfficeFileBase64();
+        if (base64File) {
+          const extracted = await extractOfficeVisualImageApi({
+            host: 'excel',
+            base64File,
+            sheetName,
+            shapeId,
+            shapeName,
+          });
+          if (extracted?.dataBase64) {
+            if (extracted.crop) {
+              scanImg = await cropImageRegionToPng(
+                stripDataUrlPrefix(extracted.dataBase64),
+                extracted.mimeType,
+                extracted.crop,
+                0,
+                1600,
+              );
+            } else {
+              scanImg = {
+                mimeType: extracted.mimeType,
+                dataBase64: stripDataUrlPrefix(extracted.dataBase64),
+              };
+            }
+          }
+        }
+      } catch {
+        scanImg = null;
+      }
+
+      if (!scanImg) {
+        const captured = await this.captureSelectionImages({
+          source: encodeExcelVisualSource(sheetName || '', shapeId || shapeName || ''),
+          label: [sheetName || '', '图片', shapeName || shapeId || ''].filter(Boolean).join(' · '),
+          text: shapeName || '图片',
+          kind: 'visual',
+        });
+        if (captured[0]?.dataBase64) {
+          scanImg = { mimeType: captured[0].mimeType, dataBase64: captured[0].dataBase64 };
+        }
+      }
+
+      if (!scanImg) {
+        return {
+          callId: call.id,
+          name: call.name,
+          ok: false,
+          error: '未能读取目标 Excel 图片像素，请改用 mode: "manual" 指定四边比例。',
+        };
+      }
+
+      const detected = await detectBlankBorderTrim(scanImg.dataBase64, scanImg.mimeType, {
+        shapeWidthPt: widthPt,
+        shapeHeightPt: heightPt,
+        paddingPt,
+        tolerance,
+        bgColor,
+      });
+      if (!detected.ok) {
+        return { callId: call.id, name: call.name, ok: false, error: detected.reason };
+      }
+      crop = detected.crop;
+      detectedBg = detected.detectedBg;
+      if (crop.left < 0.005 && crop.top < 0.005 && crop.right < 0.005 && crop.bottom < 0.005) {
+        return {
+          callId: call.id,
+          name: call.name,
+          ok: true,
+          summary: `目标图片四周无明显空白边框（检测背景：${detectedBg}），未做裁剪。`,
+          output: { crop, detectedBg, unchanged: true },
+        };
+      }
+    }
+
+    const res = await cropOfficeImageComApi({
+      host: 'excel',
+      fileName,
+      sheetName,
+      shapeId,
+      shapeName,
+      crop,
+    });
+    if (!res.ok || !res.previousCrop) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: `Excel 无损 COM 裁剪失败：${res.error || '未知错误'}`,
+      };
+    }
+
+    const label = `裁剪 Excel 图片 (${res.shapeName || shapeName || shapeId})`;
+    this.undoStack.push({
+      kind: 'crop-com',
+      sheetName,
+      shapeId: res.shapeId || shapeId,
+      shapeName: res.shapeName || shapeName,
+      fileName,
+      previousCrop: res.previousCrop,
+      label,
+    });
+    if (this.undoStack.length > 20) this.undoStack.shift();
+
+    const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
+    return {
+      callId: call.id,
+      name: call.name,
+      ok: true,
+      summary: `已无损裁剪 Excel 图片（左 ${pct(crop.left)}、上 ${pct(crop.top)}、右 ${pct(crop.right)}、下 ${pct(crop.bottom)}${detectedBg ? `，背景 ${detectedBg}` : ''}）`,
+      output: {
+        method: 'com-lossless',
+        sheetName,
+        shapeId: res.shapeId,
+        shapeName: res.shapeName,
+        crop,
+        detectedBg,
+        previousCrop: res.previousCrop,
+        appliedCrop: res.appliedCrop,
+      },
     };
   }
 }

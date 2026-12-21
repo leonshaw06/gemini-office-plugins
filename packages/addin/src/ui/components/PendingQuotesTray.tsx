@@ -24,7 +24,12 @@ function summarizeQuoteText(text: string): string {
 
 function canLocateQuote(item: PendingQuoteItem, hasHandler: boolean): boolean {
   if (!hasHandler || isChatQuote(item)) return false;
-  if (item.host === 'word' || item.host === 'excel') return true;
+  if (item.host === 'word') {
+    return !/^word:(inline|shape):/.test(item.source);
+  }
+  if (item.host === 'excel') {
+    return !/^excel:visual:/.test(item.source);
+  }
   if (item.host === 'powerpoint' && /^ppt:slide:\d+/.test(item.source)) return true;
   return false;
 }

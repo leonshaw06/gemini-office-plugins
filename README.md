@@ -12,22 +12,26 @@
   - 全文档大纲、段落分页、表格、批注与修订读取
   - **原生修订模式（Tracked Changes 红线修改）**：默认自动开启 Word 修订，精准局部改词或改写段落，用户可逐条接受/拒绝
   - 原生审阅批注（Comments）、原生表格插入、格式化 HTML 章节起草、修订批量审批
+  - **视觉对象选中与原生图片无损裁剪 (`word_crop_image`)**：支持选中嵌入式/浮动图片、图表与形状并自动提取图像作为多模态附件；Windows 桌面版通过 Word COM `PictureFormat.Crop` 原生无损裁剪（保留画质、布局与「取消裁剪」能力），支持自动去除四周透明/纯白/纯色空白边框（可调 `paddingPt` 与 `tolerance`）及手动指定四边比例
   - **可点击段落引用**：回复中的 `段落芯片` 点击直达并选中原文
 - **Excel 代理（对标 Claude for Excel）**：
   - 多工作表目录懒加载，支持超大表格按需读取
   - **公式优先 + 写入后自动错误审计**：自动对齐写入维度、写入动态公式并重算扫描 `#REF!` / `#DIV/0!` / `#VALUE!` / `#NAME?` / `#N/A` / `#SPILL!` 错误，触发自修复闭环
   - 公式前后继依赖追踪、财务数字格式、条件格式（色阶/数据条/阈值）、原生图表与数据透视表创建
+  - **视觉对象选中与原生图片无损裁剪 (`excel_crop_image`)**：支持选中工作表图片、图表与形状并自动提取图像作为多模态附件；Windows 桌面版通过 Excel COM `PictureFormat.Crop` 原生无损裁剪，支持自动去白边与手动比例裁剪并保留层级与「取消裁剪」能力
   - **单元格点击跳转 + 一键回滚 AI 写入快照**
 - **PowerPoint 代理（对标 Claude for PowerPoint）**：
   - 整套演示文稿大纲与形状坐标精确读取、就地改写文本框（含回滚快照）与添加原生形状/表格
   - **AI 绘图与图片插入（支持 Nano Banana 3）**：完整接收 Gemini 原生图片模型流式返回的 `inlineData` 图片并提供 `POST /api/images/generate`；新增 `ppt_insert_image` 工具（自动复用本轮已生成图、保持原图比例、WebP 自动转 PNG、防覆盖占位符并智能选位，支持 `insertAsNewSlide: true` 新建 `layout: 'image'` 图片页）；消息区支持透明网格底预览、一键「插入到当前页」与下载
+  - **原生图片无损裁剪 (`ppt_crop_image`)与视觉提取**：Windows 桌面版默认通过 COM `PictureFormat.Crop` 原生无损裁剪现有图片（保留原图画质、动画、层级与「取消裁剪」能力；非 Windows 环境自动兜底像素裁切原位替换），支持自动去白边（`paddingPt` / `tolerance`）与手动四边比例裁剪；旧版 PowerPoint 自动通过 `POST /api/ppt/extract-shape-image` 从 OOXML `.pptx` 包提取 `<a:blip>` 媒体并按裁剪框还原
   - **批量字体样式调整 (`ppt_apply_font`)**：支持对指定页或整套演示文稿批量修改字体名称、字号、加粗、斜体与颜色，覆盖文本框、几何形状、组合形状（`PowerPointApi 1.8+`）与表格单元格（`PowerPointApi 1.9+`），并记录可一键撤销的快照
   - **母版主题解析 + 原生幻灯片/图表合成引擎**：通过 `getFileAsync` 解析当前 PPT 的 `theme1.xml` 配色方案、字体与页面比例，使用 `PptxGenJS` 生成 100% 原生可编辑的柱状/折线/饼图、KPI 卡片、表格、图片页与演讲备注，经 `insertSlidesFromBase64` 无缝插入当前演示文稿
 - **原生 Windows 悬浮气泡伴侣（引用 / 评论 / 提问）**：
-  - 在 **Word / Excel / PowerPoint** 中选中文本、单元格或形状后自动弹出轻量悬浮条（`native/windows-bubble/`，基于 Windows 内置 `.NET Framework` + WPF 编译，零额外运行时依赖）
-  - **引用（多处累积）**：将多处选区连同位置锚点（Word 段落 / Excel 单元格地址 / PPT 页码与形状）暂存到侧边栏待引用托盘，支持点击直达原文、单独移除或清空，随对话一次性发送（单条直接展示，多条默认折叠）
+  - 在 **Word / Excel / PowerPoint** 中选中文本、单元格、图片、图表或形状后自动弹出轻量悬浮条（`native/windows-bubble/`，基于 Windows 内置 `.NET Framework` + WPF 编译，零额外运行时依赖）
+  - **视觉对象双击 / 右键触发与智能避让**：针对图片、图表与图形支持左键双击或右键弹出悬浮条（右键仅对视觉对象触发，避免干扰普通文本原生菜单），基于 Office.js `boundsPt` 与 COM 坐标解析图形屏幕包围盒（含 Excel DPI/缩放修正与 PowerPoint 组合形状回退），默认停靠于图形外部左下角并避让原生右键菜单与迷你工具栏（Mini Toolbar）；对 Word 模态右键菜单阻塞提供短超时缓存兜底
+  - **引用（多处累积）**：将多处选区连同位置锚点（Word 段落 / Excel 单元格地址 / PPT 页码与形状）暂存到侧边栏待引用托盘，支持点击直达原文（对 Word 内联/形状图形与 Excel 视觉对象自动隐藏不适用的文本定位按钮）、单独移除或清空，随对话一次性发送（单条直接展示，多条默认折叠）
   - **评论（批注式汇总）**：悬浮框内录入评论或修改意见（`Enter` 添加、`Shift+Enter` 换行），暂存至侧边栏待发送评论托盘；支持展开编辑、点击定位、逐条删除或清空，可搭配补充总指令汇总提交 AI 逐条处理
-  - **提问（快捷追问）**：打开内联提问框，内置 **解释 / 润色 / 总结 / 翻译** 一键指令芯片，携带当前选区直接发起对话
+  - **提问（快捷追问）**：打开内联提问框（与评论框统一简洁提示头，去除冗余选区预览条），内置 **解释 / 润色 / 总结 / 翻译** 一键指令芯片，携带当前选区（含自动提取的视觉对象图片附件）直接发起对话
   - 侧边栏与本地 Hub 通过实时选区桥接（`/api/selection`、`/api/bubble/events` SSE + `selection_probe`）协同，支持同一宿主多文档窗口活动探测；未发送的引用与评论草稿按宿主保存于 `sessionStorage`
 - **跨应用共享工作区（Cross-App Shared Workspace）**：
   - 在 Excel 中分析汇总后推送到共享工作区，切到 PowerPoint 或 Word 中直接 `@引用` 自动生成原生图表汇报页或配套报告
@@ -37,12 +41,12 @@
   - 顶部 **「历史对话」** 抽屉支持按标题/模型搜索、`当前应用 / 全部` 筛选（浏览器独立预览默认展示「全部」）、一键回看并续聊、单条删除以及多选/全选批量删除（二次确认，调用 `POST /api/conversations/batch-delete`），底部展示当前生效的存储路径
 - **可控安全、多模态与交互细节**：
   - 顶部栏左侧精简为「新建对话 / 历史对话 / 共享工作区 | 设置 / 帮助」，去除冗余上下文状态文字，右侧模型选择器拥有更充足宽度
-  - **思考深度选择器与模型模糊搜索**：顶部模型选择器内置模糊搜索框（打开自动聚焦、`Escape` 依次退出挡位视图 / 清空搜索 / 关闭弹窗），与设置面板共享模糊匹配排序逻辑；宽窗格下鼠标悬停支持思考深度的模型时，右侧自适应弹出「思考深度」竖排菜单；窄侧边栏（`< 336px`，如 Office 默认 320px 任务窗格）下改为右侧独立挡位按钮（如 `[High ›]`），点击进入独立的「思考深度」二级视图（避免悬停内联展开遮挡下方模型，返回时保留搜索词），默认以 `Gemini` / `OpenAI` / `Anthropic` 分组标签清晰展示
+  - **思考深度选择器与模型模糊搜索**：顶部模型选择器内置模糊搜索框（打开自动聚焦、`Escape` 依次退出挡位视图 / 清空搜索 / 关闭弹窗），与设置面板共享模糊匹配排序逻辑；宽窗格下鼠标悬停支持思考深度的模型时，右侧自适应弹出「思考深度」竖排菜单；窄侧边栏（`< 336px`，如 Office 默认 320px 任务窗格）下改为右侧独立挡位按钮（如 `[High ›]`），点击进入独立的「思考深度」二级视图（避免悬停内联展开遮挡下方模型，返回时保留搜索词），强化当前选中模型与挡位的蓝色高亮状态，默认以 `Gemini` / `OpenAI` / `Anthropic` 分组标签清晰展示
   - **三档权限（置于输入框底栏「联网」旁）**：`只读`（锁）/ `确认`（盾牌）/ `自动`（警示盾牌 + 淡琥珀底色风险提醒），统一 `h-[26px]` 与 `8px` 等距布局；输入框默认 `min-h-[42px]`（`Enter 发送，Shift+Enter 换行`），随输入自动增高至 `180px`
   - **对话划词内联引用（支持多引用混排）**：在聊天消息区划选文字并松开鼠标后弹出「引用」按钮，点击即可把原子引用芯片插入输入框当前光标处（支持在每个引用前、中、后自由输入文字，兼容中文输入法 `composition`）；点击芯片可展开/收起全文预览，支持 `Backspace` 或 `×` 移除，发送后在用户气泡和模型上下文中保留原有混排顺序
   - **分级设置面板**：分为「模型接口 / 网络 / 会话存储 / 系统提示词」四组，冗长说明收敛到图标悬停提示；支持绿色对勾标识已配置接口、API Key 眼睛显隐切换（`GET /api/config/key`，仅限本机同源访问）、已配置 Key 后自动加载模型列表并支持模糊搜索（与顶栏共享缓存）、原生选文件夹按钮（`POST /api/system/pick-folder`，仅限本机同源访问）、无未保存更改时自动禁用保存按钮与自动增高系统提示词输入框
-  - **本地 Hub 连接稳定性**：延长 HTTP/1.1 keep-alive 超时至 65s 并在 Windows 下自动镜像监听 `::1` 与 `127.0.0.1` 双回环地址；`saveConfig` 遇到瞬断时自动重试一次，任务窗格避免重复 `createRoot` 挂载
-  - 拖入图片 / PDF / CSV / TXT 多模态附件提问、深度思考折叠展示、Google Search 联网检索开关；所有配置与 API Key 仅保存于本机 `~/.gemini-office/config.json`，支持 HTTP/HTTPS 网络代理
+  - **本地 Hub 连接稳定性与安全边界**：延长 HTTP/1.1 keep-alive 超时至 65s 并在 Windows 下自动镜像监听 `::1` 与 `127.0.0.1` 双回环地址；`saveConfig` 遇到瞬断时自动重试一次，任务窗格避免重复 `createRoot` 挂载；敏感配置与本机 COM 操作接口（`/api/config/key`、`/api/system/pick-folder`、`/api/ppt/crop-image-com`、`/api/office/visual-selection`、`/api/office/crop-image-com`、`/api/office/export-visual-com`）均严格限定本机同源访问
+  - 拖入图片 / PDF / CSV / TXT 多模态附件提问（输入框附件栏与已发送用户消息气泡均支持图片缩略图预览）、深度思考折叠展示、Google Search 联网检索开关；所有配置与 API Key 仅保存于本机 `~/.gemini-office/config.json`，支持 HTTP/HTTPS 网络代理
 
 ---
 
@@ -51,9 +55,9 @@
 ```text
 gemini-office-plugins/
 ├── packages/
-│   ├── shared/              # 共享类型定义、Citation 协议、模型模糊搜索与工具契约
-│   ├── server/              # 本地 HTTPS Hub、多模型网关、会话历史存储、原生目录选择、SSE 选区桥接与 PPT 合成引擎
-│   └── addin/               # Office.js 任务窗格（React + Vite，Word/Excel/PPT 适配器、内联引用输入框、历史抽屉与托盘组件）
+│   ├── shared/              # 共享类型定义、Citation 协议、选区类型（text/visual）、模型模糊搜索与工具契约
+│   ├── server/              # 本地 HTTPS Hub、多模型网关、会话历史存储、原生目录选择、SSE 选区桥接、Office 媒体提取/COM 无损裁剪与 PPT 合成引擎
+│   └── addin/               # Office.js 任务窗格（React + Vite，Word/Excel/PPT 适配器、图像白边检测与裁剪、内联引用输入框、历史抽屉与托盘组件）
 ├── native/
 │   └── windows-bubble/      # 原生 Windows 悬浮气泡伴侣源码（C# / WPF）与构建脚本
 ├── manifests/               # 生成的三端 Manifest 与 catalog/ 受信任目录副本
@@ -176,9 +180,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-trusted-catalog.ps1 -
 
 | 路径 | 包名 | 版本 | 说明 |
 | --- | --- | --- | --- |
-| `packages/addin` | `@gemini-office/addin` | `0.1.0` | Office.js 任务窗格（React + Vite，Word/Excel/PPT 适配器、内联引用输入框、历史抽屉与托盘组件） |
-| `packages/server` | `@gemini-office/server` | `0.1.0` | 本地 HTTPS Hub、多模型网关、会话历史存储、原生目录选择、SSE 选区桥接与 PPT 合成引擎 |
-| `packages/shared` | `@gemini-office/shared` | `0.1.0` | 共享类型定义、Citation 协议与工具契约 |
+| `packages/addin` | `@gemini-office/addin` | `0.1.0` | Office.js 任务窗格（React + Vite，Word/Excel/PPT 适配器、图像白边检测与裁剪、内联引用输入框、历史抽屉与托盘组件） |
+| `packages/server` | `@gemini-office/server` | `0.1.0` | 本地 HTTPS Hub、多模型网关、会话历史存储、原生目录选择、SSE 选区桥接、Office 媒体提取/COM 无损裁剪与 PPT 合成引擎 |
+| `packages/shared` | `@gemini-office/shared` | `0.1.0` | 共享类型定义、Citation 协议、模型模糊搜索与工具契约 |
 
 ### 可用 npm 脚本
 

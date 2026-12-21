@@ -11,6 +11,8 @@ import type {
   PptBuildRequest,
   PptThemeInfo,
   ProviderKind,
+  SelectionBoundsPt,
+  SelectionKind,
   SelectionProbeEvent,
   SelectionSyncReason,
   StreamEvent,
@@ -329,9 +331,199 @@ export async function buildPptSlidesApi(
   return jsonOrThrow<{ slideCount: number; base64: string }>(res);
 }
 
+export interface ExtractedPptShapeImage {
+  mimeType: string;
+  dataBase64: string;
+  fileName: string;
+  crop?: {
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+  };
+}
+
+export async function extractPptShapeImageApi(payload: {
+  base64Pptx: string;
+  slideIndex: number;
+  shapeId?: string;
+  shapeName?: string;
+}): Promise<ExtractedPptShapeImage | null> {
+  const res = await fetch('/api/ppt/extract-shape-image', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await jsonOrThrow<{ ok: boolean; image: ExtractedPptShapeImage | null }>(res);
+  return data.image || null;
+}
+
+export interface PptComCropState {
+  shapeLeft: number;
+  shapeTop: number;
+  shapeWidth: number;
+  shapeHeight: number;
+  pictureWidth: number;
+  pictureHeight: number;
+  pictureOffsetX: number;
+  pictureOffsetY: number;
+  lockAspectRatio: number;
+}
+
+export interface PptCropComApiResponse {
+  ok: boolean;
+  unsupported?: boolean;
+  method?: 'com-lossless';
+  shapeId?: string;
+  shapeName?: string;
+  previousCrop?: PptComCropState;
+  nextCrop?: PptComCropState;
+  appliedCrop?: PptComCropState;
+  error?: string;
+}
+
+export async function cropPptImageComApi(payload: {
+  slideIndex: number;
+  shapeId?: string;
+  shapeName?: string;
+  fileName?: string;
+  crop?: { left: number; top: number; right: number; bottom: number };
+  restoreCrop?: PptComCropState;
+  dryRun?: boolean;
+}): Promise<PptCropComApiResponse> {
+  const res = await fetch('/api/ppt/crop-image-com', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as PptCropComApiResponse;
+  if (!data || typeof data.ok !== 'boolean') {
+    return {
+      ok: false,
+      unsupported: res.status === 501,
+      error: `裁剪接口异常 (HTTP ${res.status})`,
+    };
+  }
+  return data;
+}
+
+export interface OfficeVisualSelectionInfo {
+  host: 'word' | 'excel';
+  shapeKind: 'inline' | 'floating' | 'chart' | 'shape';
+  shapeId: string;
+  shapeName: string;
+  shapeType: string;
+  typeLabel: string;
+  widthPt: number;
+  heightPt: number;
+  leftPt?: number;
+  topPt?: number;
+  altText?: string;
+  sheetName?: string;
+  pageNumber?: number;
+  inlineIndex?: number;
+  fileName?: string;
+  count: number;
+}
+
+export async function inspectOfficeVisualSelectionApi(payload: {
+  host: 'word' | 'excel';
+  fileName?: string;
+}): Promise<OfficeVisualSelectionInfo | null> {
+  try {
+    const res = await fetch('/api/office/visual-selection', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { ok?: boolean; visual?: OfficeVisualSelectionInfo | null };
+    return data.ok && data.visual ? data.visual : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function extractOfficeVisualImageApi(payload: {
+  host: 'word' | 'excel';
+  base64File: string;
+  sheetName?: string;
+  shapeId?: string;
+  shapeName?: string;
+  inlineIndex?: number;
+}): Promise<ExtractedPptShapeImage | null> {
+  const res = await fetch('/api/office/extract-visual-image', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await jsonOrThrow<{ ok: boolean; image: ExtractedPptShapeImage | null }>(res);
+  return data.image || null;
+}
+
+export async function exportWordVisualComApi(payload: {
+  fileName?: string;
+  shapeId?: string;
+  shapeName?: string;
+  inlineIndex?: number;
+}): Promise<{ ok: boolean; mimeType?: string; dataBase64?: string; error?: string }> {
+  try {
+    const res = await fetch('/api/office/export-visual-com', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      mimeType?: string;
+      dataBase64?: string;
+      error?: string;
+    };
+    return {
+      ok: Boolean(data.ok),
+      mimeType: data.mimeType,
+      dataBase64: data.dataBase64,
+      error: data.error,
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function cropOfficeImageComApi(payload: {
+  host: 'word' | 'excel';
+  fileName?: string;
+  sheetName?: string;
+  shapeId?: string;
+  shapeName?: string;
+  inlineIndex?: number;
+  crop?: { left: number; top: number; right: number; bottom: number };
+  restoreCrop?: PptComCropState;
+  dryRun?: boolean;
+}): Promise<PptCropComApiResponse & { isInline?: boolean }> {
+  const res = await fetch('/api/office/crop-image-com', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as PptCropComApiResponse & {
+    isInline?: boolean;
+  };
+  if (!data || typeof data.ok !== 'boolean') {
+    return {
+      ok: false,
+      unsupported: res.status === 501,
+      error: `裁剪接口异常 (HTTP ${res.status})`,
+    };
+  }
+  return data;
+}
+
 export async function reportSelectionState(payload: {
   host: OfficeHostType;
   hasSelection: boolean;
+  kind?: SelectionKind;
+  boundsPt?: SelectionBoundsPt;
   source?: string;
   label?: string;
   text?: string;

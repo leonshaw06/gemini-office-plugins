@@ -1,15 +1,34 @@
 import type {
+  AttachmentItem,
   CitationTarget,
+  SelectionSyncReason,
   ToolCallRequest,
   ToolCallResult,
   ToolDefinition,
 } from '@gemini-office/shared';
 import {
+  cropOfficeImageComApi,
+  exportWordVisualComApi,
+  extractOfficeVisualImageApi,
+  inspectOfficeVisualSelectionApi,
+  type PptComCropState,
+} from '../../core/api';
+import {
+  cropImageRegionToPng,
+  detectBlankBorderTrim,
+  estimateBase64Bytes,
+  normalizeExtractedImageToAttachment,
+  sanitizeImageFileName,
+  stripDataUrlPrefix,
+} from '../../core/imageTrim';
+import {
   getOfficeDocumentFileName,
+  readCurrentOfficeFileBase64,
   subscribeOfficeSelectionChanged,
   type HostAdapter,
   type HostContextSnapshot,
   type SelectionQuote,
+  type UndoCapability,
 } from '../../core/hostAdapter';
 
 function supportsWordApi(version: string): boolean {
@@ -263,6 +282,51 @@ const WORD_TOOLS: ToolDefinition[] = [
       required: ['action'],
     },
   },
+  {
+    name: 'word_crop_image',
+    description:
+      '裁剪 Word 文档中的现有图片（Windows 桌面版通过 Word COM PictureFormat.Crop 原生无损裁剪，支持嵌入式图片与浮动图片，保留画质、布局与「取消裁剪」能力）。支持自动去除四周透明/纯白/纯色空白边框（可调留白 paddingPt 与容差 tolerance），也支持手动指定四边裁剪比例。',
+    category: 'write',
+    host: 'word',
+    parameters: {
+      type: 'object',
+      properties: {
+        inlineIndex: {
+          type: 'integer',
+          description: '可选：1-based 嵌入式图片序号（省略则优先使用当前选中的图片）',
+        },
+        shapeId: {
+          type: 'string',
+          description: '可选：浮动图片的 shapeId',
+        },
+        shapeName: {
+          type: 'string',
+          description: '可选：浮动图片名称',
+        },
+        mode: {
+          type: 'string',
+          enum: ['auto', 'manual'],
+          description: '裁剪模式：auto 自动去白边/透明边（默认）；manual 手动按比例裁剪',
+        },
+        paddingPt: {
+          type: 'number',
+          description: '可选：auto 模式下保留的安全留白 (pt)，默认 6',
+        },
+        tolerance: {
+          type: 'number',
+          description: '可选：auto 模式背景色/透明度容差 (0-80)，默认 18',
+        },
+        bgColor: {
+          type: 'string',
+          description: '可选：auto 模式指定背景色（如 "#FFFFFF"），省略则自动从四角采样',
+        },
+        cropLeft: { type: 'number', description: '可选：manual 模式左侧裁剪比例 (0-0.49)' },
+        cropTop: { type: 'number', description: '可选：manual 模式顶部裁剪比例 (0-0.49)' },
+        cropRight: { type: 'number', description: '可选：manual 模式右侧裁剪比例 (0-0.49)' },
+        cropBottom: { type: 'number', description: '可选：manual 模式底部裁剪比例 (0-0.49)' },
+      },
+    },
+  },
 ];
 
 async function withTrackedChanges<T>(
@@ -297,9 +361,43 @@ async function withTrackedChanges<T>(
   }
 }
 
+interface WordUndoSnapshot {
+  kind: 'crop-com';
+  inlineIndex?: number;
+  shapeId?: string;
+  shapeName?: string;
+  fileName?: string;
+  previousCrop: PptComCropState;
+  label: string;
+}
+
 export class WordHostAdapter implements HostAdapter {
   readonly host = 'word' as const;
   readonly displayName = 'Word';
+
+  private undoStack: WordUndoSnapshot[] = [];
+
+  getUndoState(): UndoCapability {
+    const top = this.undoStack[this.undoStack.length - 1];
+    return top ? { canUndo: true, label: `回退 ${top.label}` } : { canUndo: false };
+  }
+
+  async undoLastMutation(): Promise<{ ok: boolean; message: string }> {
+    const snap = this.undoStack.pop();
+    if (!snap) return { ok: false, message: '暂无可回退的 Word 图片裁剪记录' };
+    const res = await cropOfficeImageComApi({
+      host: 'word',
+      inlineIndex: snap.inlineIndex,
+      shapeId: snap.shapeId,
+      shapeName: snap.shapeName,
+      fileName: snap.fileName,
+      restoreCrop: snap.previousCrop,
+    });
+    if (!res.ok) {
+      return { ok: false, message: `回退裁剪失败：${res.error || 'COM 恢复失败'}` };
+    }
+    return { ok: true, message: `已回退 ${snap.label}` };
+  }
 
   async detectCapabilities(): Promise<string[]> {
     const caps: string[] = ['WordApi 1.3'];
@@ -309,107 +407,294 @@ export class WordHostAdapter implements HostAdapter {
     return caps;
   }
 
-  async getLiveSelection(): Promise<SelectionQuote | null> {
-    return Word.run(async (context) => {
-      const sel = context.document.getSelection();
-      sel.load('text');
-      await context.sync();
-      const text = sel.text
-        .replace(/\r\n/g, '\n')
-        .replace(/\r/g, '\n')
-        .replace(/\u0007/g, '')
-        .trim();
-      if (!text) return null;
+  async getLiveSelection(options?: { reason?: SelectionSyncReason }): Promise<SelectionQuote | null> {
+    const fileName = getOfficeDocumentFileName();
+    const buildVisualQuote = (
+      visual: NonNullable<Awaited<ReturnType<typeof inspectOfficeVisualSelectionApi>>>,
+    ): SelectionQuote => {
+      const docLabel = visual.fileName || fileName;
+      const pagePart =
+        visual.pageNumber && visual.pageNumber > 0 ? `第 ${visual.pageNumber} 页` : '';
+      const source =
+        visual.shapeKind === 'inline' && visual.inlineIndex && visual.inlineIndex > 0
+          ? `word:inline:${visual.inlineIndex}`
+          : `word:shape:${visual.shapeId}`;
+      const labelParts: string[] = [];
+      if (pagePart) labelParts.push(pagePart);
+      labelParts.push(visual.typeLabel);
+      if (visual.shapeName && visual.shapeName.trim()) labelParts.push(visual.shapeName.trim());
+      if (docLabel) labelParts.push(docLabel);
 
-      const fileName = getOfficeDocumentFileName();
-      let source = 'word:selection';
-      let locationParts: string[] = [];
-
-      try {
-        const selParas = sel.paragraphs;
-        selParas.load('items/text,items/style');
-        const cell = sel.parentTableCellOrNullObject;
-        cell.load('isNullObject,rowIndex,cellIndex');
-        await context.sync();
-
-        let firstNonEmptyIdx = selParas.items.findIndex((p) => p.text.trim().length > 0);
-        if (firstNonEmptyIdx < 0) firstNonEmptyIdx = 0;
-        let lastNonEmptyIdx = firstNonEmptyIdx;
-        for (let i = selParas.items.length - 1; i >= firstNonEmptyIdx; i--) {
-          if (selParas.items[i]!.text.trim().length > 0) {
-            lastNonEmptyIdx = i;
-            break;
-          }
-        }
-        const effectiveParaCount = Math.max(1, lastNonEmptyIdx - firstNonEmptyIdx + 1);
-        const anchorPara = selParas.items[firstNonEmptyIdx];
-
-        let startParaIdx: number | null = null;
-        let nearestHeading = '';
-
-        if (anchorPara) {
-          try {
-            const prefixRange = context.document.body
-              .getRange(Word.RangeLocation.start)
-              .expandTo(anchorPara.getRange(Word.RangeLocation.content));
-            const prefixParas = prefixRange.paragraphs;
-            prefixParas.load('items/style,items/text');
-            await context.sync();
-
-            if (prefixParas.items.length > 0) {
-              startParaIdx = prefixParas.items.length - 1;
-              // Walk backward to locate the nearest heading above this paragraph
-              for (let i = startParaIdx - 1; i >= 0; i--) {
-                const p = prefixParas.items[i]!;
-                const pt = p.text.trim();
-                if (pt && /heading|标题|title/i.test(p.style)) {
-                  nearestHeading = pt.length > 18 ? `${pt.slice(0, 18)}…` : pt;
-                  break;
-                }
-              }
-            }
-          } catch {
-            // Selection may live outside main body story (e.g. header, footer, or text box)
-          }
-        }
-
-        if (startParaIdx !== null) {
-          const endParaIdx = startParaIdx + effectiveParaCount - 1;
-          source =
-            endParaIdx > startParaIdx
-              ? `word:p:${startParaIdx}-${endParaIdx}`
-              : `word:p:${startParaIdx}`;
-          locationParts.push(
-            endParaIdx > startParaIdx
-              ? `第 ${startParaIdx + 1}-${endParaIdx + 1} 段`
-              : `第 ${startParaIdx + 1} 段`,
-          );
-        }
-
-        if (!cell.isNullObject) {
-          locationParts.push(`表格 第${cell.rowIndex + 1}行第${cell.cellIndex + 1}列`);
-        }
-
-        if (nearestHeading) {
-          locationParts.push(nearestHeading);
-        }
-      } catch {
-        // Fallback cleanly if extended selection metadata cannot be queried
+      const wPt = Math.round(visual.widthPt || 0);
+      const hPt = Math.round(visual.heightPt || 0);
+      const sizePart = wPt > 0 && hPt > 0 ? `（${wPt}×${hPt} pt）` : '';
+      const namePart = visual.shapeName?.trim() ? ` · ${visual.shapeName.trim()}` : '';
+      const lines = [
+        `[Word ${visual.typeLabel}] ${pagePart || '当前页'}${namePart}${sizePart}`,
+      ];
+      if (visual.altText) lines.push(`替代文本：${visual.altText}`);
+      if (visual.shapeKind === 'floating' && visual.shapeId) {
+        lines.push(`shapeId: ${visual.shapeId}`);
       }
-
-      if (locationParts.length === 0) {
-        locationParts = [`Word 选区 · ${text.length} 字`];
-      }
-      if (fileName) {
-        locationParts.push(fileName);
-      }
-
       return {
         source,
-        label: locationParts.join(' · '),
-        text,
+        label: labelParts.join(' · '),
+        text: lines.join('\n'),
+        kind: 'visual',
       };
+    };
+
+    // On active gesture probes (double-click / right-click), check the warm Word COM worker FIRST
+    // so we bypass Word.run(), which Microsoft Word freezes during its modal right-click menu loop.
+    let comChecked = false;
+    if (options?.reason === 'probe') {
+      comChecked = true;
+      const visual = await inspectOfficeVisualSelectionApi({ host: 'word', fileName });
+      if (visual) {
+        return buildVisualQuote(visual);
+      }
+    }
+
+    let inlinePicFallback: {
+      widthPt: number;
+      heightPt: number;
+      altText: string;
+    } | null = null;
+
+    try {
+      const textQuote = await Word.run(async (context) => {
+        const sel = context.document.getSelection();
+        sel.load('text');
+        const inlinePics = sel.inlinePictures;
+        inlinePics.load('items/width,items/height,items/altTextTitle,items/altTextDescription');
+        await context.sync();
+
+        const text = sel.text
+          .replace(/\r\n/g, '\n')
+          .replace(/\r/g, '\n')
+          .replace(/[\u0007\u0001]/g, '')
+          .trim();
+
+        if (!text) {
+          if (inlinePics.items.length > 0) {
+            const p = inlinePics.items[0]!;
+            const alt = [p.altTextTitle || '', p.altTextDescription || '']
+              .map((s) => s.trim())
+              .filter(Boolean)
+              .join(' — ');
+            inlinePicFallback = {
+              widthPt: Number(p.width || 0),
+              heightPt: Number(p.height || 0),
+              altText: alt,
+            };
+          }
+          return null;
+        }
+
+        let source = 'word:selection';
+        let locationParts: string[] = [];
+
+        try {
+          const selParas = sel.paragraphs;
+          selParas.load('items/text,items/style');
+          const cell = sel.parentTableCellOrNullObject;
+          cell.load('isNullObject,rowIndex,cellIndex');
+          await context.sync();
+
+          let firstNonEmptyIdx = selParas.items.findIndex((p) => p.text.trim().length > 0);
+          if (firstNonEmptyIdx < 0) firstNonEmptyIdx = 0;
+          let lastNonEmptyIdx = firstNonEmptyIdx;
+          for (let i = selParas.items.length - 1; i >= firstNonEmptyIdx; i--) {
+            if (selParas.items[i]!.text.trim().length > 0) {
+              lastNonEmptyIdx = i;
+              break;
+            }
+          }
+          const effectiveParaCount = Math.max(1, lastNonEmptyIdx - firstNonEmptyIdx + 1);
+          const anchorPara = selParas.items[firstNonEmptyIdx];
+
+          let startParaIdx: number | null = null;
+          let nearestHeading = '';
+
+          if (anchorPara) {
+            try {
+              const prefixRange = context.document.body
+                .getRange(Word.RangeLocation.start)
+                .expandTo(anchorPara.getRange(Word.RangeLocation.content));
+              const prefixParas = prefixRange.paragraphs;
+              prefixParas.load('items/style,items/text');
+              await context.sync();
+
+              if (prefixParas.items.length > 0) {
+                startParaIdx = prefixParas.items.length - 1;
+                for (let i = startParaIdx - 1; i >= 0; i--) {
+                  const p = prefixParas.items[i]!;
+                  const pt = p.text.trim();
+                  if (pt && /heading|标题|title/i.test(p.style)) {
+                    nearestHeading = pt.length > 18 ? `${pt.slice(0, 18)}…` : pt;
+                    break;
+                  }
+                }
+              }
+            } catch {
+              // Selection may live outside main body story (e.g. header, footer, or text box)
+            }
+          }
+
+          if (startParaIdx !== null) {
+            const endParaIdx = startParaIdx + effectiveParaCount - 1;
+            source =
+              endParaIdx > startParaIdx
+                ? `word:p:${startParaIdx}-${endParaIdx}`
+                : `word:p:${startParaIdx}`;
+            locationParts.push(
+              endParaIdx > startParaIdx
+                ? `第 ${startParaIdx + 1}-${endParaIdx + 1} 段`
+                : `第 ${startParaIdx + 1} 段`,
+            );
+          }
+
+          if (!cell.isNullObject) {
+            locationParts.push(`表格 第${cell.rowIndex + 1}行第${cell.cellIndex + 1}列`);
+          }
+
+          if (nearestHeading) {
+            locationParts.push(nearestHeading);
+          }
+        } catch {
+          // Fallback cleanly if extended selection metadata cannot be queried
+        }
+
+        if (locationParts.length === 0) {
+          locationParts = [`Word 选区 · ${text.length} 字`];
+        }
+        if (fileName) {
+          locationParts.push(fileName);
+        }
+
+        return {
+          source,
+          label: locationParts.join(' · '),
+          text,
+          kind: 'text' as const,
+        };
+      });
+
+      if (textQuote) return textQuote;
+    } catch {
+      // Floating shapes / charts may cause Word.run selection text read to fail; fall through to COM visual probe
+    }
+
+    // Check Word COM for inline/floating pictures, charts, SmartArt, groups, and non-text shapes
+    if (!comChecked && inlinePicFallback !== null) {
+      const visual = await inspectOfficeVisualSelectionApi({ host: 'word', fileName });
+      if (visual) {
+        return buildVisualQuote(visual);
+      }
+    }
+
+    if (inlinePicFallback) {
+      const fb = inlinePicFallback as { widthPt: number; heightPt: number; altText: string };
+      const labelParts = ['图片'];
+      if (fileName) labelParts.push(fileName);
+      const wPt = Math.round(fb.widthPt);
+      const hPt = Math.round(fb.heightPt);
+      const sizePart = wPt > 0 && hPt > 0 ? `（${wPt}×${hPt} pt）` : '';
+      const lines = [`[Word 图片] 当前选区${sizePart}`];
+      if (fb.altText) lines.push(`替代文本：${fb.altText}`);
+      return {
+        source: 'word:inline:0',
+        label: labelParts.join(' · '),
+        text: lines.join('\n'),
+        kind: 'visual',
+      };
+    }
+
+    return null;
+  }
+
+  async captureSelectionImages(quote: SelectionQuote): Promise<AttachmentItem[]> {
+    if (quote.kind !== 'visual') return [];
+
+    const inlineMatch = /^word:inline:(\d+)$/.exec(quote.source || '');
+    const shapeMatch = /^word:shape:(.+)$/.exec(quote.source || '');
+    const inlineIndex = inlineMatch ? Number.parseInt(inlineMatch[1]!, 10) : 0;
+    const shapeId = shapeMatch?.[1] || undefined;
+    const fileName = getOfficeDocumentFileName();
+    const labelNameMatch = /·\s*([^·]+?)(?:\s*·\s*[^·]+\.docx?)?$/i.exec(quote.label || '');
+    const shapeName = labelNameMatch?.[1]?.trim() || undefined;
+
+    // Tier 1: Office.js InlinePicture.getBase64ImageSrc() for currently selected inline picture
+    if (inlineMatch) {
+      try {
+        const inlineImg = await Word.run(async (context) => {
+          const sel = context.document.getSelection();
+          const pics = sel.inlinePictures;
+          pics.load('items/width,items/height');
+          await context.sync();
+          if (pics.items.length === 0) return null;
+          const res = pics.items[0]!.getBase64ImageSrc();
+          await context.sync();
+          return stripDataUrlPrefix(res.value || '');
+        });
+        if (inlineImg) {
+          const att = await normalizeExtractedImageToAttachment(
+            { mimeType: 'image/png', dataBase64: inlineImg, fileName: 'word-inline.png' },
+            `word-${sanitizeImageFileName(inlineIndex > 0 ? `inline_${inlineIndex}` : 'picture')}`,
+            'att_word',
+          );
+          if (att) return [att];
+        }
+      } catch {
+        // Fall through to Tier 2/3
+      }
+    }
+
+    // Tier 2: OOXML word/media extraction (handles inline & floating pictures with srcRect crop)
+    try {
+      const base64File = await readCurrentOfficeFileBase64();
+      if (base64File) {
+        const extracted = await extractOfficeVisualImageApi({
+          host: 'word',
+          base64File,
+          shapeId,
+          shapeName,
+          inlineIndex: inlineIndex > 0 ? inlineIndex : undefined,
+        });
+        if (extracted?.dataBase64) {
+          const att = await normalizeExtractedImageToAttachment(
+            extracted,
+            `word-${sanitizeImageFileName(shapeName || extracted.fileName.replace(/\.[^.]+$/, ''))}`,
+            'att_word',
+          );
+          if (att) return [att];
+        }
+      }
+    } catch {
+      // Fall through to Tier 3 COM EMF export
+    }
+
+    // Tier 3: Windows Word COM EnhMetaFileBits -> PNG (zero clipboard, supports floating charts/SmartArt/groups)
+    const exported = await exportWordVisualComApi({
+      fileName,
+      shapeId,
+      shapeName,
+      inlineIndex: inlineIndex > 0 ? inlineIndex : undefined,
     });
+    if (exported.ok && exported.dataBase64) {
+      return [
+        {
+          id: `att_word_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          name: `word-${sanitizeImageFileName(shapeName || (inlineIndex > 0 ? `inline_${inlineIndex}` : 'visual'))}.png`,
+          mimeType: exported.mimeType || 'image/png',
+          dataBase64: stripDataUrlPrefix(exported.dataBase64),
+          sizeBytes: estimateBase64Bytes(stripDataUrlPrefix(exported.dataBase64)),
+        },
+      ];
+    }
+
+    console.warn('[word-bubble] 未能导出选区图形', quote.source, exported.error);
+    return [];
   }
 
   subscribeSelectionChanged(onChange: () => void): () => void {
@@ -483,7 +768,8 @@ export class WordHostAdapter implements HostAdapter {
       '1. 修改正文时优先调用 `word_propose_edit` 并保持 `trackChanges: true`，以 Word 原生红线修订（Tracked Changes）形式提交建议，让用户可逐条接受或拒绝。',
       '2. 局部改词优先用 `operation: "replace_text"`（配合 `paragraphIndex` 与精确 `searchText`），避免整段重写导致原有加粗/斜体/编号样式丢失。',
       '3. 审阅风险条款或学术批注时，可同时结合 `word_add_comment` 留评与 `word_propose_edit` 给修改案。',
-      '4. 在总结和答复中请务必附带可点击段落引用，例如 `[[word:p:5|第6段]]` 或 `[[word:search:违约责任|违约条款]]`。',
+      '4. **图片裁剪**：用户要求裁掉 Word 图片空白边框、去白边/透明边或按比例裁剪现有图片时，直接调用 `word_crop_image`（Windows 桌面版通过 Word COM `PictureFormat.Crop` 执行原生无损裁剪，支持撤销）。',
+      '5. 在总结和答复中请务必附带可点击段落引用，例如 `[[word:p:5|第6段]]` 或 `[[word:search:违约责任|违约条款]]`。',
     ].join('\n');
   }
 
@@ -530,6 +816,8 @@ export class WordHostAdapter implements HostAdapter {
         return '插入格式化章节内容 (HTML)';
       case 'word_resolve_tracked_changes':
         return a.action === 'accept' ? '批量接受修订记录' : '批量拒绝修订记录';
+      case 'word_crop_image':
+        return a.mode === 'manual' ? '按比例无损裁剪 Word 图片' : '自动裁掉 Word 图片空白边框';
       default:
         return call.name;
     }
@@ -560,6 +848,8 @@ export class WordHostAdapter implements HostAdapter {
           return await this.execInsertFormattedHtml(call);
         case 'word_resolve_tracked_changes':
           return await this.execResolveTrackedChanges(call);
+        case 'word_crop_image':
+          return await this.execCropImage(call);
         default:
           return {
             callId: call.id,
@@ -1152,6 +1442,198 @@ export class WordHostAdapter implements HostAdapter {
       ok: true,
       summary: `已${action === 'accept' ? '接受' : '拒绝'} ${count} 条修订`,
       output: { action, handledCount: count },
+    };
+  }
+
+  private async execCropImage(call: ToolCallRequest): Promise<ToolCallResult> {
+    const fileName = getOfficeDocumentFileName();
+    let inlineIndex =
+      typeof call.args.inlineIndex === 'number' && Number.isFinite(call.args.inlineIndex)
+        ? Math.floor(call.args.inlineIndex)
+        : undefined;
+    let shapeId =
+      typeof call.args.shapeId === 'string' && call.args.shapeId.trim()
+        ? call.args.shapeId.trim()
+        : undefined;
+    let shapeName =
+      typeof call.args.shapeName === 'string' && call.args.shapeName.trim()
+        ? call.args.shapeName.trim()
+        : undefined;
+    const mode = call.args.mode === 'manual' ? 'manual' : 'auto';
+    const paddingPt =
+      typeof call.args.paddingPt === 'number' && Number.isFinite(call.args.paddingPt)
+        ? call.args.paddingPt
+        : 6;
+    const tolerance =
+      typeof call.args.tolerance === 'number' && Number.isFinite(call.args.tolerance)
+        ? call.args.tolerance
+        : 18;
+    const bgColor =
+      typeof call.args.bgColor === 'string' && call.args.bgColor.trim()
+        ? call.args.bgColor.trim()
+        : undefined;
+
+    let widthPt = 0;
+    let heightPt = 0;
+    if (!inlineIndex && !shapeId && !shapeName) {
+      const visual = await inspectOfficeVisualSelectionApi({ host: 'word', fileName });
+      if (!visual) {
+        return {
+          callId: call.id,
+          name: call.name,
+          ok: false,
+          error: '未检测到选中的 Word 图片，请先选中图片或传入 inlineIndex / shapeId / shapeName。',
+        };
+      }
+      if (visual.shapeKind === 'inline' && visual.inlineIndex && visual.inlineIndex > 0) {
+        inlineIndex = visual.inlineIndex;
+      } else {
+        shapeId = visual.shapeId;
+        shapeName = visual.shapeName;
+      }
+      widthPt = visual.widthPt || 0;
+      heightPt = visual.heightPt || 0;
+    }
+
+    let crop: { left: number; top: number; right: number; bottom: number };
+    let detectedBg: string | undefined;
+
+    if (mode === 'manual') {
+      const clamp = (v: unknown) => {
+        const n = Number(v ?? 0);
+        return Number.isFinite(n) ? Math.max(0, Math.min(0.49, n)) : 0;
+      };
+      crop = {
+        left: clamp(call.args.cropLeft),
+        top: clamp(call.args.cropTop),
+        right: clamp(call.args.cropRight),
+        bottom: clamp(call.args.cropBottom),
+      };
+      if (crop.left + crop.right >= 0.95 || crop.top + crop.bottom >= 0.95) {
+        return { callId: call.id, name: call.name, ok: false, error: '相对两边裁剪之和须小于 0.95。' };
+      }
+    } else {
+      let scanImg: { mimeType: string; dataBase64: string } | null = null;
+      try {
+        const base64File = await readCurrentOfficeFileBase64();
+        if (base64File) {
+          const extracted = await extractOfficeVisualImageApi({
+            host: 'word',
+            base64File,
+            shapeId,
+            shapeName,
+            inlineIndex,
+          });
+          if (extracted?.dataBase64) {
+            if (extracted.crop) {
+              scanImg = await cropImageRegionToPng(
+                stripDataUrlPrefix(extracted.dataBase64),
+                extracted.mimeType,
+                extracted.crop,
+                0,
+                1600,
+              );
+            } else {
+              scanImg = {
+                mimeType: extracted.mimeType,
+                dataBase64: stripDataUrlPrefix(extracted.dataBase64),
+              };
+            }
+          }
+        }
+      } catch {
+        scanImg = null;
+      }
+
+      if (!scanImg) {
+        const sourceKey = inlineIndex ? `word:inline:${inlineIndex}` : `word:shape:${shapeId || ''}`;
+        const captured = await this.captureSelectionImages({
+          source: sourceKey,
+          label: shapeName || '图片',
+          text: shapeName || '图片',
+          kind: 'visual',
+        });
+        if (captured[0]?.dataBase64) {
+          scanImg = { mimeType: captured[0].mimeType, dataBase64: captured[0].dataBase64 };
+        }
+      }
+
+      if (!scanImg) {
+        return {
+          callId: call.id,
+          name: call.name,
+          ok: false,
+          error: '未能读取目标 Word 图片像素，请改用 mode: "manual" 指定四边比例。',
+        };
+      }
+
+      const detected = await detectBlankBorderTrim(scanImg.dataBase64, scanImg.mimeType, {
+        shapeWidthPt: widthPt,
+        shapeHeightPt: heightPt,
+        paddingPt,
+        tolerance,
+        bgColor,
+      });
+      if (!detected.ok) {
+        return { callId: call.id, name: call.name, ok: false, error: detected.reason };
+      }
+      crop = detected.crop;
+      detectedBg = detected.detectedBg;
+      if (crop.left < 0.005 && crop.top < 0.005 && crop.right < 0.005 && crop.bottom < 0.005) {
+        return {
+          callId: call.id,
+          name: call.name,
+          ok: true,
+          summary: `目标图片四周无明显空白边框（检测背景：${detectedBg}），未做裁剪。`,
+          output: { crop, detectedBg, unchanged: true },
+        };
+      }
+    }
+
+    const res = await cropOfficeImageComApi({
+      host: 'word',
+      fileName,
+      inlineIndex,
+      shapeId,
+      shapeName,
+      crop,
+    });
+    if (!res.ok || !res.previousCrop) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: `Word 无损 COM 裁剪失败：${res.error || '未知错误'}`,
+      };
+    }
+
+    const label = `裁剪 Word 图片 (${res.shapeName || shapeName || shapeId || `inline_${inlineIndex}`})`;
+    this.undoStack.push({
+      kind: 'crop-com',
+      inlineIndex: res.isInline ? inlineIndex : undefined,
+      shapeId: res.isInline ? undefined : res.shapeId || shapeId,
+      shapeName: res.isInline ? undefined : res.shapeName || shapeName,
+      fileName,
+      previousCrop: res.previousCrop,
+      label,
+    });
+
+    const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
+    return {
+      callId: call.id,
+      name: call.name,
+      ok: true,
+      summary: `已无损裁剪 Word 图片（左 ${pct(crop.left)}、上 ${pct(crop.top)}、右 ${pct(crop.right)}、下 ${pct(crop.bottom)}${detectedBg ? `，背景 ${detectedBg}` : ''}）`,
+      output: {
+        method: 'com-lossless',
+        isInline: res.isInline,
+        shapeId: res.shapeId,
+        shapeName: res.shapeName,
+        crop,
+        detectedBg,
+        previousCrop: res.previousCrop,
+        appliedCrop: res.appliedCrop,
+      },
     };
   }
 }

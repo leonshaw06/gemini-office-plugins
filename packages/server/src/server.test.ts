@@ -4,6 +4,7 @@ import JSZip from 'jszip';
 import { createApp } from './app.js';
 import { resolveConversationsDir } from './config/store.js';
 import { buildNativeSlidesBase64, parsePptxTheme } from './ooxml/pptEngine.js';
+import { computeNextCropState } from './system/pptCropCom.js';
 
 test('GET /api/health returns ok status', async () => {
   const app = createApp();
@@ -598,4 +599,365 @@ test('PPTX buildNativeSlidesBase64 embeds image slide media cleanly', async () =
   const zip = await JSZip.loadAsync(Buffer.from(base64, 'base64'));
   const mediaFiles = Object.keys(zip.files).filter((f) => f.startsWith('ppt/media/'));
   assert.ok(mediaFiles.length >= 1, `Expected embedded media in ppt/media/, got: ${mediaFiles.join(', ')}`);
+});
+
+test('POST /api/selection and POST /api/bubble/action preserve visual selection kind', async () => {
+  const app = createApp();
+  const selRes = await app.request('/api/selection', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      host: 'powerpoint',
+      hasSelection: true,
+      kind: 'visual',
+      source: 'ppt:slide:3:shape_pic_4',
+      label: '第 3 页 · 图片 · 图片 4',
+      text: '[PPT 图片] 第 3 页 · 图片 4（480×270 pt）',
+      boundsPt: { left: 538, top: 80, width: 380, height: 380 },
+    }),
+  });
+  assert.equal(selRes.status, 200);
+  const selJson = (await selRes.json()) as {
+    selection: { kind?: string; boundsPt?: { left: number; top: number; width: number; height: number } };
+  };
+  assert.equal(selJson.selection.kind, 'visual');
+  assert.deepEqual(selJson.selection.boundsPt, { left: 538, top: 80, width: 380, height: 380 });
+
+  const actImplicit = (await (
+    await app.request('/api/bubble/action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'quote',
+        host: 'powerpoint',
+      }),
+    })
+  ).json()) as { event: { selection?: { kind?: string; source?: string } } };
+  assert.equal(actImplicit.event.selection?.kind, 'visual');
+  assert.equal(actImplicit.event.selection?.source, 'ppt:slide:3:shape_pic_4');
+
+  const actExplicit = (await (
+    await app.request('/api/bubble/action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'ask',
+        host: 'powerpoint',
+        prompt: '解释这张图',
+        selection: {
+          kind: 'visual',
+          source: 'ppt:slide:5:shape_chart_2',
+          label: '第 5 页 · 图表 · 图表 2',
+          text: '[PPT 图表] 第 5 页 · 图表 2',
+        },
+      }),
+    })
+  ).json()) as { event: { selection?: { kind?: string; source?: string } } };
+  assert.equal(actExplicit.event.selection?.kind, 'visual');
+  assert.equal(actExplicit.event.selection?.source, 'ppt:slide:5:shape_chart_2');
+});
+
+test('POST /api/ppt/extract-shape-image extracts embedded image by shapeId and name across groups and reordered slides', async () => {
+  const png1x1 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const zip = new JSZip();
+  zip.file(
+    'ppt/presentation.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst><p:sldId id="256" r:id="rIdSlideCustom"/></p:sldIdLst>
+</p:presentation>`,
+  );
+  zip.file(
+    'ppt/_rels/presentation.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdSlideCustom" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide7.xml"/>
+</Relationships>`,
+  );
+  zip.file(
+    'ppt/slides/slide7.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:cSld>
+    <p:spTree>
+      <p:pic>
+        <p:nvPicPr><p:cNvPr id="9" name="Picture 8"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+        <p:blipFill>
+          <a:blip r:embed="rIdImg1"/>
+          <a:srcRect l="10000" t="0" r="20000" b="5000"/>
+        </p:blipFill>
+      </p:pic>
+      <p:grpSp>
+        <p:nvGrpSpPr><p:cNvPr id="20" name="Group 1"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+        <p:pic>
+          <p:nvPicPr><p:cNvPr id="21" name="Nested Pic"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+          <p:blipFill><a:blip r:embed="rIdImg1"/></p:blipFill>
+        </p:pic>
+      </p:grpSp>
+    </p:spTree>
+  </p:cSld>
+</p:sld>`,
+  );
+  zip.file(
+    'ppt/slides/_rels/slide7.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/>
+</Relationships>`,
+  );
+  zip.file('ppt/media/image1.png', Buffer.from(png1x1, 'base64'));
+  const base64Pptx = await zip.generateAsync({ type: 'base64' });
+
+  const app = createApp();
+  const res1 = (await (
+    await app.request('/api/ppt/extract-shape-image', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ base64Pptx, slideIndex: 1, shapeId: '9' }),
+    })
+  ).json()) as {
+    ok: boolean;
+    image: {
+      mimeType: string;
+      dataBase64: string;
+      fileName: string;
+      crop?: { left: number; top: number; right: number; bottom: number };
+    } | null;
+  };
+  assert.equal(res1.ok, true);
+  assert.ok(res1.image);
+  assert.equal(res1.image!.mimeType, 'image/png');
+  assert.equal(res1.image!.dataBase64, png1x1);
+  assert.equal(res1.image!.crop?.left, 0.1);
+  assert.equal(res1.image!.crop?.right, 0.2);
+
+  // Nested picture inside group matched by name fallback
+  const res2 = (await (
+    await app.request('/api/ppt/extract-shape-image', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ base64Pptx, slideIndex: 1, shapeId: '999', shapeName: 'Nested Pic' }),
+    })
+  ).json()) as { ok: boolean; image: { dataBase64: string } | null };
+  assert.equal(res2.ok, true);
+  assert.equal(res2.image?.dataBase64, png1x1);
+});
+
+test('computeNextCropState locks picture center and scale across symmetric, asymmetric, and chained crops', () => {
+  const initial = {
+    shapeLeft: 538,
+    shapeTop: 80,
+    shapeWidth: 380,
+    shapeHeight: 380,
+    pictureWidth: 380,
+    pictureHeight: 380,
+    pictureOffsetX: 0,
+    pictureOffsetY: 0,
+    lockAspectRatio: -1,
+  };
+
+  // Asymmetric trim: crop 5% left, 18% top, 10% right, 25% bottom
+  const step1 = computeNextCropState(initial, { left: 0.05, top: 0.18, right: 0.1, bottom: 0.25 });
+  const initPicCenterX = initial.shapeLeft + initial.shapeWidth / 2 + initial.pictureOffsetX;
+  const initPicCenterY = initial.shapeTop + initial.shapeHeight / 2 + initial.pictureOffsetY;
+  const s1PicCenterX = step1.shapeLeft + step1.shapeWidth / 2 + step1.pictureOffsetX;
+  const s1PicCenterY = step1.shapeTop + step1.shapeHeight / 2 + step1.pictureOffsetY;
+  assert.ok(Math.abs(s1PicCenterX - initPicCenterX) < 0.01);
+  assert.ok(Math.abs(s1PicCenterY - initPicCenterY) < 0.01);
+  assert.equal(step1.pictureWidth, 380);
+  assert.equal(step1.pictureHeight, 380);
+
+  // Chained second crop on top of already-cropped shape keeps pixel center locked
+  const step2 = computeNextCropState(step1, { left: 0.1, top: 0.05, right: 0, bottom: 0.1 });
+  const s2PicCenterX = step2.shapeLeft + step2.shapeWidth / 2 + step2.pictureOffsetX;
+  const s2PicCenterY = step2.shapeTop + step2.shapeHeight / 2 + step2.pictureOffsetY;
+  assert.ok(Math.abs(s2PicCenterX - initPicCenterX) < 0.01);
+  assert.ok(Math.abs(s2PicCenterY - initPicCenterY) < 0.01);
+
+  assert.throws(() => computeNextCropState(initial, { left: 0.6, top: 0, right: 0.4, bottom: 0 }));
+});
+
+test('POST /api/ppt/crop-image-com enforces same-origin and validates parameters', async () => {
+  const app = createApp();
+  const crossOrigin = await app.request('/api/ppt/crop-image-com', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+    body: JSON.stringify({ slideIndex: 1, shapeId: '9', crop: { left: 0.1, top: 0, right: 0, bottom: 0 } }),
+  });
+  assert.equal(crossOrigin.status, 403);
+
+  const badSlide = await app.request('/api/ppt/crop-image-com', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://localhost:3443' },
+    body: JSON.stringify({ slideIndex: 0, shapeId: '9', crop: { left: 0.1, top: 0, right: 0, bottom: 0 } }),
+  });
+  assert.equal(badSlide.status, 400);
+
+  const badCrop = await app.request('/api/ppt/crop-image-com', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://localhost:3443' },
+    body: JSON.stringify({ slideIndex: 1, shapeId: '9', crop: { left: 0.5, top: 0, right: 0.5, bottom: 0 } }),
+  });
+  assert.equal(badCrop.status, 400);
+
+  const missingShape = await app.request('/api/ppt/crop-image-com', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://localhost:3443' },
+    body: JSON.stringify({ slideIndex: 1, crop: { left: 0.1, top: 0, right: 0, bottom: 0 } }),
+  });
+  assert.equal(missingShape.status, 400);
+});
+
+test('POST /api/office/extract-visual-image extracts images from DOCX and XLSX packages', async () => {
+  const png1x1 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+  // DOCX fixture with 1 inline drawing and 1 floating anchor drawing
+  const docx = new JSZip();
+  docx.file(
+    'word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p><w:r><w:drawing>
+      <wp:inline><wp:docPr id="5" name="Inline Pic"/>
+        <a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg1"/><a:srcRect l="5000" t="0" r="5000" b="0"/></pic:blipFill></pic:pic></a:graphicData></a:graphic>
+      </wp:inline>
+    </w:drawing></w:r></w:p>
+    <w:p><w:r><w:drawing>
+      <wp:anchor><wp:docPr id="12" name="Floating Pic"/>
+        <a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic>
+      </wp:anchor>
+    </w:drawing></w:r></w:p>
+  </w:body>
+</w:document>`,
+  );
+  docx.file(
+    'word/_rels/document.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>
+</Relationships>`,
+  );
+  docx.file('word/media/image1.png', Buffer.from(png1x1, 'base64'));
+  const base64Docx = await docx.generateAsync({ type: 'base64' });
+
+  // XLSX fixture with grouped picture
+  const xlsx = new JSZip();
+  xlsx.file(
+    'xl/workbook.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sheet1" sheetId="1" r:id="rIdSheet1"/></sheets>
+</workbook>`,
+  );
+  xlsx.file(
+    'xl/_rels/workbook.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdSheet1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>`,
+  );
+  xlsx.file(
+    'xl/worksheets/sheet1.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <drawing r:id="rIdDraw1"/>
+</worksheet>`,
+  );
+  xlsx.file(
+    'xl/worksheets/_rels/sheet1.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdDraw1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>
+</Relationships>`,
+  );
+  xlsx.file(
+    'xl/drawings/drawing1.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <xdr:twoCellAnchor>
+    <xdr:grpSp>
+      <xdr:pic>
+        <xdr:nvPicPr><xdr:cNvPr id="7" name="Picture 6"/><xdr:cNvPicPr/></xdr:nvPicPr>
+        <xdr:blipFill><a:blip r:embed="rIdXlImg"/><a:srcRect l="0" t="10000" r="0" b="10000"/></xdr:blipFill>
+      </xdr:pic>
+    </xdr:grpSp>
+  </xdr:twoCellAnchor>
+</xdr:wsDr>`,
+  );
+  xlsx.file(
+    'xl/drawings/_rels/drawing1.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdXlImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/>
+</Relationships>`,
+  );
+  xlsx.file('xl/media/image1.png', Buffer.from(png1x1, 'base64'));
+  const base64Xlsx = await xlsx.generateAsync({ type: 'base64' });
+
+  const app = createApp();
+  const wordInline = (await (
+    await app.request('/api/office/extract-visual-image', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: 'word', base64File: base64Docx, inlineIndex: 1 }),
+    })
+  ).json()) as { ok: boolean; image: { dataBase64: string; crop?: { left: number } } | null };
+  assert.equal(wordInline.ok, true);
+  assert.equal(wordInline.image?.dataBase64, png1x1);
+  assert.equal(wordInline.image?.crop?.left, 0.05);
+
+  const wordFloating = (await (
+    await app.request('/api/office/extract-visual-image', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: 'word', base64File: base64Docx, shapeId: '12' }),
+    })
+  ).json()) as { ok: boolean; image: { dataBase64: string } | null };
+  assert.equal(wordFloating.ok, true);
+  assert.equal(wordFloating.image?.dataBase64, png1x1);
+
+  const xlPic = (await (
+    await app.request('/api/office/extract-visual-image', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: 'excel', base64File: base64Xlsx, sheetName: 'Sheet1', shapeId: '7' }),
+    })
+  ).json()) as { ok: boolean; image: { dataBase64: string; crop?: { top: number; bottom: number } } | null };
+  assert.equal(xlPic.ok, true);
+  assert.equal(xlPic.image?.dataBase64, png1x1);
+  assert.equal(xlPic.image?.crop?.top, 0.1);
+  assert.equal(xlPic.image?.crop?.bottom, 0.1);
+});
+
+test('POST /api/office COM routes enforce same-origin and validate host/crop parameters', async () => {
+  const app = createApp();
+  for (const ep of [
+    '/api/office/visual-selection',
+    '/api/office/crop-image-com',
+    '/api/office/export-visual-com',
+  ]) {
+    const blocked = await app.request(ep, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+      body: JSON.stringify({ host: 'word' }),
+    });
+    assert.equal(blocked.status, 403);
+  }
+
+  const badHost = await app.request('/api/office/visual-selection', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://localhost:3443' },
+    body: JSON.stringify({ host: 'powerpoint' }),
+  });
+  assert.equal(badHost.status, 400);
+
+  const badCrop = await app.request('/api/office/crop-image-com', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://localhost:3443' },
+    body: JSON.stringify({ host: 'excel', crop: { left: 0.6, top: 0, right: 0.5, bottom: 0 } }),
+  });
+  assert.equal(badCrop.status, 400);
 });

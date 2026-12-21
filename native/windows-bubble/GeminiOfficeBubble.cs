@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -26,6 +27,12 @@ namespace GeminiOfficeBubble
         public string Source = "";
         public string Label = "";
         public string Text = "";
+        public string Kind = "text";
+        public bool HasBoundsPt = false;
+        public double BoundsLeftPt = 0;
+        public double BoundsTopPt = 0;
+        public double BoundsWidthPt = 0;
+        public double BoundsHeightPt = 0;
         public long UpdatedAt = 0;
         public long GestureId = 0;
         public string Reason = "";
@@ -85,6 +92,7 @@ namespace GeminiOfficeBubble
         public const int WM_LBUTTONDOWN = 0x0201;
         public const int WM_LBUTTONUP = 0x0202;
         public const int WM_RBUTTONDOWN = 0x0204;
+        public const int WM_RBUTTONUP = 0x0205;
         public const int WM_MOUSEWHEEL = 0x020A;
         public const int WM_MOUSEHWHEEL = 0x020E;
 
@@ -358,6 +366,12 @@ namespace GeminiOfficeBubble
             Failed
         }
 
+        private enum GestureTrigger
+        {
+            Left,
+            RightClick
+        }
+
         // Gesture tracking
         private NativeMethods.POINT _mouseDownPt;
         private long _mouseDownTick = 0;
@@ -365,6 +379,11 @@ namespace GeminiOfficeBubble
         private uint _mouseDownOfficePid = 0;
         private IntPtr _mouseDownOfficeRootHwnd = IntPtr.Zero;
         private string _mouseDownHost = "";
+        private NativeMethods.POINT _rightDownPt;
+        private bool _rightDownInOfficeDoc = false;
+        private uint _rightDownOfficePid = 0;
+        private IntPtr _rightDownOfficeRootHwnd = IntPtr.Zero;
+        private string _rightDownHost = "";
         private NativeMethods.POINT _prevMouseUpPt;
         private long _prevMouseUpTick = 0;
 
@@ -372,6 +391,7 @@ namespace GeminiOfficeBubble
         private long _pendingGestureId = 0;
         private long _pendingGestureTick = 0;
         private ProbeState _pendingProbeState = ProbeState.Idle;
+        private GestureTrigger _pendingTrigger = GestureTrigger.Left;
         private NativeMethods.POINT _pendingAnchorPx;
         private int _pendingMinY = 0;
         private int _pendingMaxY = 0;
@@ -404,6 +424,9 @@ namespace GeminiOfficeBubble
         private uint _shownOfficePid = 0;
         private IntPtr _shownOfficeHwnd = IntPtr.Zero;
         private string _shownHost = "";
+        private GestureTrigger _shownTrigger = GestureTrigger.Left;
+        private bool _shownShapeRectValid = false;
+        private NativeMethods.RECT _shownShapeRect;
         private string _askHost = "";
         private IntPtr _askOfficeHwnd = IntPtr.Zero;
         private SelectionState _expandedSelection = null;
@@ -418,10 +441,8 @@ namespace GeminiOfficeBubble
         // UI Elements
         private readonly Border _compactPanel;
         private readonly Border _askPanel;
-        private readonly TextBlock _askPreviewText;
         private readonly TextBox _askInputBox;
         private readonly Border _commentPanel;
-        private readonly TextBlock _commentPreviewText;
         private readonly TextBox _commentInputBox;
         private readonly TextBlock _commentPlaceholder;
 
@@ -458,9 +479,9 @@ namespace GeminiOfficeBubble
             root.Margin = new Thickness(SHADOW_MARGIN_DIP);
 
             _compactPanel = BuildCompactPanel();
-            _askPanel = BuildAskPanel(out _askPreviewText, out _askInputBox);
+            _askPanel = BuildAskPanel(out _askInputBox);
             _askPanel.Visibility = Visibility.Collapsed;
-            _commentPanel = BuildCommentPanel(out _commentPreviewText, out _commentInputBox, out _commentPlaceholder);
+            _commentPanel = BuildCommentPanel(out _commentInputBox, out _commentPlaceholder);
             _commentPanel.Visibility = Visibility.Collapsed;
 
             root.Children.Add(_compactPanel);
@@ -477,7 +498,7 @@ namespace GeminiOfficeBubble
             _gestureExpireTimer.Tick += OnGestureExpireTick;
 
             _antiOverlapTimer = new DispatcherTimer();
-            _antiOverlapTimer.Interval = TimeSpan.FromMilliseconds(160);
+            _antiOverlapTimer.Interval = TimeSpan.FromMilliseconds(90);
             _antiOverlapTimer.Tick += OnAntiOverlapTick;
 
             _watchTimer = new DispatcherTimer();
@@ -485,6 +506,7 @@ namespace GeminiOfficeBubble
             _watchTimer.Tick += OnWatchTick;
 
             SourceInitialized += OnSourceInitialized;
+            SizeChanged += OnWindowSizeChanged;
             Deactivated += OnWindowDeactivated;
             Closed += OnWindowClosed;
         }
@@ -684,7 +706,7 @@ namespace GeminiOfficeBubble
             return b;
         }
 
-        private Border BuildAskPanel(out TextBlock previewText, out TextBox inputBox)
+        private Border BuildAskPanel(out TextBox inputBox)
         {
             Border card = new Border();
             card.Width = 326;
@@ -698,8 +720,9 @@ namespace GeminiOfficeBubble
 
             StackPanel stack = new StackPanel();
 
-            // Header preview row
+            // Header hint row (consistent with Comment panel)
             Grid header = new Grid();
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -709,12 +732,22 @@ namespace GeminiOfficeBubble
             icon.Margin = new Thickness(0, 0, 5, 0);
             Grid.SetColumn(icon, 0);
 
-            previewText = new TextBlock();
-            previewText.FontSize = 11.5;
-            previewText.Foreground = BrushMuted;
-            previewText.TextTrimming = TextTrimming.CharacterEllipsis;
-            previewText.VerticalAlignment = VerticalAlignment.Center;
-            Grid.SetColumn(previewText, 1);
+            TextBlock titleText = new TextBlock();
+            titleText.Text = "提问";
+            titleText.FontSize = 11.5;
+            titleText.FontWeight = FontWeights.Bold;
+            titleText.Foreground = BrushText;
+            titleText.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(titleText, 1);
+
+            TextBlock hintText = new TextBlock();
+            hintText.Text = "Enter 发送，Shift+Enter 换行";
+            hintText.FontSize = 11.5;
+            hintText.Foreground = BrushMuted;
+            hintText.TextTrimming = TextTrimming.CharacterEllipsis;
+            hintText.VerticalAlignment = VerticalAlignment.Center;
+            hintText.Margin = new Thickness(14, 0, 0, 0);
+            Grid.SetColumn(hintText, 2);
 
             Border closeBtn = new Border();
             closeBtn.Width = 20;
@@ -738,10 +771,11 @@ namespace GeminiOfficeBubble
                 e.Handled = true;
                 HideBubble(true);
             };
-            Grid.SetColumn(closeBtn, 2);
+            Grid.SetColumn(closeBtn, 3);
 
             header.Children.Add(icon);
-            header.Children.Add(previewText);
+            header.Children.Add(titleText);
+            header.Children.Add(hintText);
             header.Children.Add(closeBtn);
             stack.Children.Add(header);
 
@@ -755,14 +789,18 @@ namespace GeminiOfficeBubble
             inputBorder.BorderBrush = BrushBorder;
             inputBorder.BorderThickness = new Thickness(1);
             inputBorder.CornerRadius = new CornerRadius(8);
-            inputBorder.Padding = new Thickness(7, 4, 7, 4);
+            inputBorder.Padding = new Thickness(7, 5, 7, 5);
 
             inputBox = new TextBox();
             inputBox.BorderThickness = new Thickness(0);
             inputBox.Background = Brushes.Transparent;
             inputBox.FontSize = 12.5;
             inputBox.Foreground = BrushText;
-            inputBox.VerticalContentAlignment = VerticalAlignment.Center;
+            inputBox.AcceptsReturn = true;
+            inputBox.TextWrapping = TextWrapping.Wrap;
+            inputBox.MaxHeight = 110;
+            inputBox.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            inputBox.VerticalContentAlignment = VerticalAlignment.Top;
             inputBox.PreviewKeyDown += OnAskInputPreviewKeyDown;
             inputBorder.Child = inputBox;
             Grid.SetColumn(inputBorder, 0);
@@ -773,7 +811,7 @@ namespace GeminiOfficeBubble
             sendBtn.Padding = new Thickness(11, 5, 11, 5);
             sendBtn.Margin = new Thickness(6, 0, 0, 0);
             sendBtn.Cursor = Cursors.Hand;
-            sendBtn.VerticalAlignment = VerticalAlignment.Stretch;
+            sendBtn.VerticalAlignment = VerticalAlignment.Bottom;
             TextBlock sendText = new TextBlock();
             sendText.Text = "发送";
             sendText.FontSize = 12;
@@ -843,7 +881,7 @@ namespace GeminiOfficeBubble
             return chip;
         }
 
-        private Border BuildCommentPanel(out TextBlock previewText, out TextBox inputBox, out TextBlock placeholderText)
+        private Border BuildCommentPanel(out TextBox inputBox, out TextBlock placeholderText)
         {
             Border card = new Border();
             card.Width = 336;
@@ -860,6 +898,7 @@ namespace GeminiOfficeBubble
             // Header preview row
             Grid header = new Grid();
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             header.Margin = new Thickness(0, 0, 0, 6);
@@ -868,12 +907,22 @@ namespace GeminiOfficeBubble
             icon.Margin = new Thickness(0, 0, 5, 0);
             Grid.SetColumn(icon, 0);
 
-            previewText = new TextBlock();
-            previewText.FontSize = 11.5;
-            previewText.Foreground = BrushMuted;
-            previewText.TextTrimming = TextTrimming.CharacterEllipsis;
-            previewText.VerticalAlignment = VerticalAlignment.Center;
-            Grid.SetColumn(previewText, 1);
+            TextBlock titleText = new TextBlock();
+            titleText.Text = "评论";
+            titleText.FontSize = 11.5;
+            titleText.FontWeight = FontWeights.Bold;
+            titleText.Foreground = BrushText;
+            titleText.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(titleText, 1);
+
+            TextBlock hintText = new TextBlock();
+            hintText.Text = "Enter 添加，Shift+Enter 换行";
+            hintText.FontSize = 11.5;
+            hintText.Foreground = BrushMuted;
+            hintText.TextTrimming = TextTrimming.CharacterEllipsis;
+            hintText.VerticalAlignment = VerticalAlignment.Center;
+            hintText.Margin = new Thickness(14, 0, 0, 0);
+            Grid.SetColumn(hintText, 2);
 
             Border closeBtn = new Border();
             closeBtn.Width = 20;
@@ -897,10 +946,11 @@ namespace GeminiOfficeBubble
                 e.Handled = true;
                 HideBubble(true);
             };
-            Grid.SetColumn(closeBtn, 2);
+            Grid.SetColumn(closeBtn, 3);
 
             header.Children.Add(icon);
-            header.Children.Add(previewText);
+            header.Children.Add(titleText);
+            header.Children.Add(hintText);
             header.Children.Add(closeBtn);
             stack.Children.Add(header);
 
@@ -1015,6 +1065,7 @@ namespace GeminiOfficeBubble
                 if (msg == NativeMethods.WM_LBUTTONDOWN ||
                     msg == NativeMethods.WM_LBUTTONUP ||
                     msg == NativeMethods.WM_RBUTTONDOWN ||
+                    msg == NativeMethods.WM_RBUTTONUP ||
                     msg == NativeMethods.WM_MOUSEWHEEL ||
                     msg == NativeMethods.WM_MOUSEHWHEEL)
                 {
@@ -1181,6 +1232,49 @@ namespace GeminiOfficeBubble
             _pendingGestureTick = 0;
             _pendingGestureId = 0;
             _pendingProbeState = ProbeState.Idle;
+            _pendingTrigger = GestureTrigger.Left;
+        }
+
+        private bool _lastWordVisualRectValid = false;
+        private NativeMethods.RECT _lastWordVisualRect;
+        private string _lastWordVisualSource = "";
+        private uint _lastWordVisualPid = 0;
+
+        private void StartPendingSelectionProbe(
+            NativeMethods.POINT anchorPx,
+            int minY,
+            int maxY,
+            uint officePid,
+            IntPtr officeHwnd,
+            string host,
+            long tick,
+            GestureTrigger trigger)
+        {
+            // Actively probe the matching Office add-in on mouse-up so we don't rely solely
+            // on Office's throttled/occasionally dropped DocumentSelectionChanged event.
+            long gestureId = ++_nextGestureId;
+            _pendingGestureId = gestureId;
+            _pendingGestureTick = tick;
+            _pendingProbeState = ProbeState.InFlight;
+            _pendingTrigger = trigger;
+            _pendingAnchorPx = anchorPx;
+            _pendingMinY = minY;
+            _pendingMaxY = maxY;
+            _pendingOfficePid = officePid;
+            _pendingOfficeHwnd = officeHwnd;
+            _pendingHost = host;
+
+            _gestureSettleTimer.Stop();
+            _gestureSettleTimer.Start();
+            _gestureExpireTimer.Stop();
+            _gestureExpireTimer.Start();
+
+            IntPtr probeHwnd = officeHwnd;
+            string probeHost = host;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                SendSelectionProbe(probeHost, gestureId, probeHwnd);
+            });
         }
 
         private void HandleMouseEvent(int msg, NativeMethods.POINT pt, long tick)
@@ -1192,6 +1286,7 @@ namespace GeminiOfficeBubble
 
             if (msg == NativeMethods.WM_MOUSEWHEEL || msg == NativeMethods.WM_MOUSEHWHEEL)
             {
+                _lastWordVisualRectValid = false;
                 if (_isCompactShown || _pendingGestureTick != 0)
                 {
                     HideBubble(false);
@@ -1205,6 +1300,62 @@ namespace GeminiOfficeBubble
                 {
                     HideBubble(false);
                 }
+
+                _rightDownPt = pt;
+                _rightDownInOfficeDoc = false;
+                _rightDownOfficePid = 0;
+                _rightDownOfficeRootHwnd = IntPtr.Zero;
+                _rightDownHost = "";
+
+                IntPtr rootHwnd;
+                uint officePid;
+                string host;
+                if (TryGetOfficeWindowAtPoint(pt, out rootHwnd, out officePid, out host) &&
+                    IsPointInsideOfficeDocumentArea(pt, officePid, rootHwnd))
+                {
+                    _rightDownInOfficeDoc = true;
+                    _rightDownOfficePid = officePid;
+                    _rightDownOfficeRootHwnd = rootHwnd;
+                    _rightDownHost = host;
+                }
+                return;
+            }
+
+            if (msg == NativeMethods.WM_RBUTTONUP)
+            {
+                if (!_rightDownInOfficeDoc) return;
+                uint expectedPid = _rightDownOfficePid;
+                IntPtr expectedRoot = _rightDownOfficeRootHwnd;
+                string expectedHost = _rightDownHost;
+                _rightDownInOfficeDoc = false;
+                _rightDownOfficePid = 0;
+                _rightDownOfficeRootHwnd = IntPtr.Zero;
+                _rightDownHost = "";
+
+                IntPtr fgHwnd;
+                uint officePid;
+                string host;
+                if (!TryGetForegroundOffice(out fgHwnd, out officePid, out host))
+                {
+                    if (expectedRoot == IntPtr.Zero || string.IsNullOrEmpty(expectedHost)) return;
+                    fgHwnd = expectedRoot;
+                    officePid = expectedPid;
+                    host = expectedHost;
+                }
+                else if (expectedPid != 0 && officePid != expectedPid)
+                {
+                    return;
+                }
+
+                double scale = NativeMethods.GetScaleAtPoint(pt, fgHwnd);
+                int maxRightClickMove = Math.Max(10, (int)Math.Round(8 * scale));
+                if (Math.Abs(pt.X - _rightDownPt.X) > maxRightClickMove ||
+                    Math.Abs(pt.Y - _rightDownPt.Y) > maxRightClickMove)
+                {
+                    return;
+                }
+
+                StartPendingSelectionProbe(pt, pt.Y, pt.Y, officePid, fgHwnd, host, tick, GestureTrigger.RightClick);
                 return;
             }
 
@@ -1215,6 +1366,8 @@ namespace GeminiOfficeBubble
                     HideBubble(false);
                 }
 
+                _rightDownInOfficeDoc = false;
+                _rightDownHost = "";
                 _mouseDownPt = pt;
                 _mouseDownTick = tick;
                 _mouseDownInOfficeDoc = false;
@@ -1292,41 +1445,60 @@ namespace GeminiOfficeBubble
                     return;
                 }
 
-                // Actively probe the matching Office add-in on mouse-up so we don't rely solely
-                // on Office's throttled/occasionally dropped DocumentSelectionChanged event.
-                long gestureId = ++_nextGestureId;
-                _pendingGestureId = gestureId;
-                _pendingGestureTick = tick;
-                _pendingProbeState = ProbeState.InFlight;
-                _pendingAnchorPx = pt;
-                _pendingMinY = Math.Min(_mouseDownPt.Y, pt.Y);
-                _pendingMaxY = Math.Max(_mouseDownPt.Y, pt.Y);
-                _pendingOfficePid = officePid;
-                _pendingOfficeHwnd = fgHwnd;
-                _pendingHost = host;
-
-                _gestureSettleTimer.Stop();
-                _gestureSettleTimer.Start();
-                _gestureExpireTimer.Stop();
-                _gestureExpireTimer.Start();
-
-                IntPtr probeHwnd = fgHwnd;
-                string probeHost = host;
-                ThreadPool.QueueUserWorkItem(delegate
-                {
-                    SendSelectionProbe(probeHost, gestureId, probeHwnd);
-                });
+                StartPendingSelectionProbe(
+                    pt,
+                    Math.Min(_mouseDownPt.Y, pt.Y),
+                    Math.Max(_mouseDownPt.Y, pt.Y),
+                    officePid,
+                    fgHwnd,
+                    host,
+                    tick,
+                    GestureTrigger.Left
+                );
             }
         }
 
         private void OnGestureSettleTick(object sender, EventArgs e)
         {
             _gestureSettleTimer.Stop();
-            // Only use cached selection as a fallback when the probe endpoint failed (e.g. older Hub).
-            // Otherwise wait for the fresh probe response or DocumentSelectionChanged event to avoid stale flashes.
+            // Only use cached selection as a fallback when the probe endpoint failed (e.g. older Hub),
+            // or for Word right-click when Word's modal context menu blocks Word.run() / COM beyond 240ms
+            // while the pointer is clearly inside the already-selected visual object's cached bounds.
             if (_pendingProbeState == ProbeState.Failed)
             {
                 TryShowFromPendingGesture(false);
+                return;
+            }
+            if (_pendingTrigger == GestureTrigger.RightClick &&
+                string.Equals(_pendingHost, "word", StringComparison.OrdinalIgnoreCase) &&
+                _pendingGestureTick != 0 &&
+                !IsExpanded)
+            {
+                SelectionState snap;
+                lock (_selLock)
+                {
+                    snap = _latestSelection;
+                }
+                if (snap != null &&
+                    snap.HasSelection &&
+                    string.Equals(snap.Host, "word", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(snap.Kind, "visual", StringComparison.OrdinalIgnoreCase) &&
+                    _lastWordVisualRectValid &&
+                    _lastWordVisualPid == _pendingOfficePid &&
+                    string.Equals(_lastWordVisualSource, snap.Source ?? "", StringComparison.OrdinalIgnoreCase))
+                {
+                    double scale = NativeMethods.GetScaleAtPoint(_pendingAnchorPx, _pendingOfficeHwnd);
+                    NativeMethods.RECT hit = _lastWordVisualRect.Inflate((int)Math.Round(16 * scale));
+                    if (_pendingAnchorPx.X >= hit.Left && _pendingAnchorPx.X <= hit.Right &&
+                        _pendingAnchorPx.Y >= hit.Top && _pendingAnchorPx.Y <= hit.Bottom)
+                    {
+                        Logger.Info(string.Format(
+                            "Word right-click fallback using cached visual rect (gestureId={0}, source={1})",
+                            _pendingGestureId, _lastWordVisualSource
+                        ));
+                        TryShowFromPendingGesture(true);
+                    }
+                }
             }
         }
 
@@ -1335,10 +1507,21 @@ namespace GeminiOfficeBubble
             _gestureExpireTimer.Stop();
             if (_pendingGestureTick == 0) return;
 
-            if (_pendingProbeState == ProbeState.Probed || _pendingProbeState == ProbeState.Deferred || _pendingProbeState == ProbeState.InFlight)
+            if (_pendingTrigger != GestureTrigger.RightClick &&
+                (_pendingProbeState == ProbeState.Probed || _pendingProbeState == ProbeState.Deferred || _pendingProbeState == ProbeState.InFlight))
             {
                 Logger.Info(string.Format(
                     "Pending gesture expired without selection (host={0}, gestureId={1}, probeState={2})",
+                    _pendingHost,
+                    _pendingGestureId,
+                    _pendingProbeState
+                ));
+            }
+            else if (_pendingTrigger == GestureTrigger.RightClick &&
+                     (_pendingProbeState == ProbeState.InFlight || _pendingProbeState == ProbeState.Failed))
+            {
+                Logger.Info(string.Format(
+                    "Pending right-click expired (host={0}, gestureId={1}, probeState={2})",
                     _pendingHost,
                     _pendingGestureId,
                     _pendingProbeState
@@ -1354,6 +1537,16 @@ namespace GeminiOfficeBubble
             long elapsed = _clock.ElapsedMilliseconds - _pendingGestureTick;
             if (elapsed < 0 || elapsed > 2600)
             {
+                if (fromFreshSse)
+                {
+                    Logger.Info(string.Format(
+                        "Pending gesture elapsed out of window (host={0}, trigger={1}, elapsedMs={2}, gestureId={3})",
+                        _pendingHost,
+                        _pendingTrigger,
+                        elapsed,
+                        _pendingGestureId
+                    ));
+                }
                 ClearPendingGesture();
                 return;
             }
@@ -1367,20 +1560,444 @@ namespace GeminiOfficeBubble
             if (snap == null || !snap.HasSelection) return;
             if (!string.Equals(snap.Host, _pendingHost, StringComparison.OrdinalIgnoreCase)) return;
 
+            // Right-click trigger is strictly for PowerPoint visual objects (images, charts, graphics, groups, etc.)
+            // so right-clicking ordinary text or empty canvas never clutters the native text context menu.
+            if (_pendingTrigger == GestureTrigger.RightClick &&
+                !string.Equals(snap.Kind, "visual", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
             IntPtr fgHwnd;
             uint fgPid;
             string fgHost;
             if (!TryGetForegroundOffice(out fgHwnd, out fgPid, out fgHost) || fgPid != _pendingOfficePid)
             {
+                if (string.Equals(snap.Kind, "visual", StringComparison.OrdinalIgnoreCase))
+                {
+                    Logger.Info(string.Format(
+                        "Visual gesture dropped on foreground mismatch (host={0}, fgHost={1}, pendingPid={2}, fgPid={3}, trigger={4})",
+                        _pendingHost,
+                        fgHost,
+                        _pendingOfficePid,
+                        fgPid,
+                        _pendingTrigger
+                    ));
+                }
                 ClearPendingGesture();
                 return;
             }
 
-            ShowCompactAt(_pendingAnchorPx, _pendingMinY, _pendingMaxY, _pendingOfficePid, _pendingOfficeHwnd, _pendingHost);
+            ShowCompactAt(_pendingAnchorPx, _pendingMinY, _pendingMaxY, _pendingOfficePid, _pendingOfficeHwnd, _pendingHost, _pendingTrigger, snap);
             if (fromFreshSse)
             {
                 ClearPendingGesture();
             }
+        }
+
+        private static void ReleaseComObjectSafe(object obj)
+        {
+            if (obj == null) return;
+            try
+            {
+                if (Marshal.IsComObject(obj))
+                {
+                    Marshal.FinalReleaseComObject(obj);
+                }
+            }
+            catch
+            {
+                // ignore COM cleanup errors
+            }
+        }
+
+        private static object GetComProp(object target, string propName)
+        {
+            return target.GetType().InvokeMember(
+                propName,
+                BindingFlags.GetProperty,
+                null,
+                target,
+                null
+            );
+        }
+
+        private static int ComPointsToScreenPx(object activeWindow, string methodName, double ptVal)
+        {
+            object res = activeWindow.GetType().InvokeMember(
+                methodName,
+                BindingFlags.InvokeMethod,
+                null,
+                activeWindow,
+                new object[] { (float)ptVal }
+            );
+            return Convert.ToInt32(res);
+        }
+
+        private static bool IsValidShapeScreenRect(NativeMethods.RECT r, NativeMethods.POINT anchorPx, double scale)
+        {
+            if (r.Width < 8 || r.Height < 8 || r.Width > 12000 || r.Height > 12000)
+            {
+                return false;
+            }
+            NativeMethods.RECT hitBox = r.Inflate((int)Math.Round(72 * scale));
+            return anchorPx.X >= hitBox.Left && anchorPx.X <= hitBox.Right &&
+                   anchorPx.Y >= hitBox.Top && anchorPx.Y <= hitBox.Bottom;
+        }
+
+        private static int ComPointsToScreenPxInt(object activeWindow, string methodName, int ptVal)
+        {
+            object res = activeWindow.GetType().InvokeMember(
+                methodName,
+                BindingFlags.InvokeMethod,
+                null,
+                activeWindow,
+                new object[] { ptVal }
+            );
+            return Convert.ToInt32(res);
+        }
+
+        private bool TryResolveVisualShapeRect(
+            SelectionState snap,
+            NativeMethods.POINT anchorPx,
+            IntPtr officeHwnd,
+            out NativeMethods.RECT rectOut)
+        {
+            rectOut = default(NativeMethods.RECT);
+            if (snap == null || !string.Equals(snap.Kind, "visual", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            if (string.Equals(snap.Host, "powerpoint", StringComparison.OrdinalIgnoreCase))
+            {
+                return TryResolvePowerPointShapeRect(snap, anchorPx, officeHwnd, out rectOut);
+            }
+            if (string.Equals(snap.Host, "excel", StringComparison.OrdinalIgnoreCase))
+            {
+                return TryResolveExcelShapeRect(snap, anchorPx, officeHwnd, out rectOut);
+            }
+            if (string.Equals(snap.Host, "word", StringComparison.OrdinalIgnoreCase))
+            {
+                return TryResolveWordShapeRect(anchorPx, officeHwnd, out rectOut);
+            }
+            return false;
+        }
+
+        private bool TryResolveExcelShapeRect(
+            SelectionState snap,
+            NativeMethods.POINT anchorPx,
+            IntPtr officeHwnd,
+            out NativeMethods.RECT rectOut)
+        {
+            rectOut = default(NativeMethods.RECT);
+            double scale = NativeMethods.GetScaleAtPoint(anchorPx, officeHwnd);
+            object xlApp = null;
+            object activeWin = null;
+            object visRange = null;
+            object sel = null;
+            object shapeRange = null;
+            object activeChart = null;
+            object chartParent = null;
+            try
+            {
+                xlApp = Marshal.GetActiveObject("Excel.Application");
+                if (xlApp == null) return false;
+                activeWin = GetComProp(xlApp, "ActiveWindow");
+                if (activeWin == null) return false;
+
+                double leftPt = 0, topPt = 0, widthPt = 0, heightPt = 0;
+                bool hasPt = false;
+                if (snap.HasBoundsPt && snap.BoundsWidthPt > 0 && snap.BoundsHeightPt > 0)
+                {
+                    leftPt = snap.BoundsLeftPt;
+                    topPt = snap.BoundsTopPt;
+                    widthPt = snap.BoundsWidthPt;
+                    heightPt = snap.BoundsHeightPt;
+                    hasPt = true;
+                }
+                else
+                {
+                    try
+                    {
+                        activeChart = GetComProp(xlApp, "ActiveChart");
+                        if (activeChart != null)
+                        {
+                            chartParent = GetComProp(activeChart, "Parent");
+                            leftPt = Convert.ToDouble(GetComProp(chartParent, "Left"));
+                            topPt = Convert.ToDouble(GetComProp(chartParent, "Top"));
+                            widthPt = Convert.ToDouble(GetComProp(chartParent, "Width"));
+                            heightPt = Convert.ToDouble(GetComProp(chartParent, "Height"));
+                            hasPt = widthPt > 0 && heightPt > 0;
+                        }
+                    }
+                    catch { }
+
+                    if (!hasPt)
+                    {
+                        sel = GetComProp(xlApp, "Selection");
+                        if (sel != null)
+                        {
+                            try
+                            {
+                                shapeRange = GetComProp(sel, "ShapeRange");
+                                if (shapeRange != null)
+                                {
+                                    leftPt = Convert.ToDouble(GetComProp(shapeRange, "Left"));
+                                    topPt = Convert.ToDouble(GetComProp(shapeRange, "Top"));
+                                    widthPt = Convert.ToDouble(GetComProp(shapeRange, "Width"));
+                                    heightPt = Convert.ToDouble(GetComProp(shapeRange, "Height"));
+                                    hasPt = widthPt > 0 && heightPt > 0;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+
+                if (!hasPt) return false;
+
+                double zoom = 1.0;
+                try { zoom = Math.Max(0.1, Convert.ToDouble(GetComProp(activeWin, "Zoom")) / 100.0); } catch { }
+                double visLeftPt = 0, visTopPt = 0;
+                visRange = GetComProp(activeWin, "VisibleRange");
+                if (visRange != null)
+                {
+                    visLeftPt = Convert.ToDouble(GetComProp(visRange, "Left"));
+                    visTopPt = Convert.ToDouble(GetComProp(visRange, "Top"));
+                }
+
+                int originX = ComPointsToScreenPxInt(activeWin, "PointsToScreenPixelsX", 0);
+                int originY = ComPointsToScreenPxInt(activeWin, "PointsToScreenPixelsY", 0);
+                // Excel's PointsToScreenPixelsX/Y returns true physical screen pixels for the grid
+                // origin (0, 0), whereas non-zero arguments add raw 1:1 unscaled increments
+                // (e.g. X(100) - X(0) == 100 regardless of DPI/zoom). Convert points -> px via DPI.
+                double pxPerPt = (96.0 / 72.0) * scale;
+
+                NativeMethods.RECT r;
+                r.Left = (int)Math.Round(originX + (leftPt - visLeftPt) * zoom * pxPerPt);
+                r.Top = (int)Math.Round(originY + (topPt - visTopPt) * zoom * pxPerPt);
+                r.Right = (int)Math.Round(originX + (leftPt + widthPt - visLeftPt) * zoom * pxPerPt);
+                r.Bottom = (int)Math.Round(originY + (topPt + heightPt - visTopPt) * zoom * pxPerPt);
+                if (r.Left > r.Right) { int tmp = r.Left; r.Left = r.Right; r.Right = tmp; }
+                if (r.Top > r.Bottom) { int tmp = r.Top; r.Top = r.Bottom; r.Bottom = tmp; }
+
+                if (IsValidShapeScreenRect(r, anchorPx, scale))
+                {
+                    rectOut = r;
+                    return true;
+                }
+                Logger.Info(string.Format(
+                    "TryResolveExcelShapeRect invalid rect=({0},{1})-({2},{3}) anchor=({4},{5}) scale={6:F2}",
+                    r.Left, r.Top, r.Right, r.Bottom, anchorPx.X, anchorPx.Y, scale
+                ));
+            }
+            catch (Exception ex)
+            {
+                Logger.Info("TryResolveExcelShapeRect skipped: " + ex.Message);
+            }
+            finally
+            {
+                ReleaseComObjectSafe(chartParent);
+                ReleaseComObjectSafe(activeChart);
+                ReleaseComObjectSafe(shapeRange);
+                ReleaseComObjectSafe(sel);
+                ReleaseComObjectSafe(visRange);
+                ReleaseComObjectSafe(activeWin);
+                ReleaseComObjectSafe(xlApp);
+            }
+            return false;
+        }
+
+        private bool TryResolveWordShapeRect(
+            NativeMethods.POINT anchorPx,
+            IntPtr officeHwnd,
+            out NativeMethods.RECT rectOut)
+        {
+            rectOut = default(NativeMethods.RECT);
+            double scale = NativeMethods.GetScaleAtPoint(anchorPx, officeHwnd);
+            object wordApp = null;
+            object activeWin = null;
+            object sel = null;
+            object shapeRange = null;
+            object inlineShapes = null;
+            object targetObj = null;
+            object targetRange = null;
+            try
+            {
+                wordApp = Marshal.GetActiveObject("Word.Application");
+                if (wordApp == null) return false;
+                activeWin = GetComProp(wordApp, "ActiveWindow");
+                if (activeWin == null) return false;
+                sel = GetComProp(activeWin, "Selection");
+                if (sel == null) return false;
+
+                try
+                {
+                    shapeRange = GetComProp(sel, "ShapeRange");
+                    if (shapeRange != null && Convert.ToInt32(GetComProp(shapeRange, "Count")) > 0)
+                    {
+                        targetObj = shapeRange.GetType().InvokeMember("Item", BindingFlags.InvokeMethod, null, shapeRange, new object[] { 1 });
+                    }
+                }
+                catch { }
+
+                if (targetObj == null)
+                {
+                    try
+                    {
+                        inlineShapes = GetComProp(sel, "InlineShapes");
+                        if (inlineShapes != null && Convert.ToInt32(GetComProp(inlineShapes, "Count")) > 0)
+                        {
+                            targetObj = inlineShapes.GetType().InvokeMember("Item", BindingFlags.InvokeMethod, null, inlineShapes, new object[] { 1 });
+                            targetRange = GetComProp(targetObj, "Range");
+                        }
+                    }
+                    catch { }
+                }
+
+                object pointTarget = targetRange ?? targetObj;
+                if (pointTarget == null) return false;
+
+                object[] args = new object[] { 0, 0, 0, 0, pointTarget };
+                ParameterModifier pm = new ParameterModifier(5);
+                pm[0] = true;
+                pm[1] = true;
+                pm[2] = true;
+                pm[3] = true;
+                pm[4] = false;
+                activeWin.GetType().InvokeMember(
+                    "GetPoint",
+                    BindingFlags.InvokeMethod,
+                    null,
+                    activeWin,
+                    args,
+                    new ParameterModifier[] { pm },
+                    null,
+                    null
+                );
+
+                int l = Convert.ToInt32(args[0]);
+                int t = Convert.ToInt32(args[1]);
+                int w = Convert.ToInt32(args[2]);
+                int h = Convert.ToInt32(args[3]);
+                NativeMethods.RECT r;
+                r.Left = l;
+                r.Top = t;
+                r.Right = l + w;
+                r.Bottom = t + h;
+                if (IsValidShapeScreenRect(r, anchorPx, scale))
+                {
+                    rectOut = r;
+                    return true;
+                }
+                Logger.Info(string.Format(
+                    "TryResolveWordShapeRect invalid rect=({0},{1})-({2},{3}) anchor=({4},{5}) scale={6:F2}",
+                    r.Left, r.Top, r.Right, r.Bottom, anchorPx.X, anchorPx.Y, scale
+                ));
+            }
+            catch (Exception ex)
+            {
+                Logger.Info("TryResolveWordShapeRect skipped: " + ex.Message);
+            }
+            finally
+            {
+                ReleaseComObjectSafe(targetRange);
+                ReleaseComObjectSafe(targetObj);
+                ReleaseComObjectSafe(inlineShapes);
+                ReleaseComObjectSafe(shapeRange);
+                ReleaseComObjectSafe(sel);
+                ReleaseComObjectSafe(activeWin);
+                ReleaseComObjectSafe(wordApp);
+            }
+            return false;
+        }
+
+        private bool TryResolvePowerPointShapeRect(
+            SelectionState snap,
+            NativeMethods.POINT anchorPx,
+            IntPtr officeHwnd,
+            out NativeMethods.RECT rectOut)
+        {
+            rectOut = default(NativeMethods.RECT);
+            if (snap == null ||
+                !string.Equals(snap.Host, "powerpoint", StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(snap.Kind, "visual", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            double scale = NativeMethods.GetScaleAtPoint(anchorPx, officeHwnd);
+            object pptApp = null;
+            object activeWin = null;
+            object selection = null;
+            object shapeRange = null;
+            try
+            {
+                pptApp = Marshal.GetActiveObject("PowerPoint.Application");
+                if (pptApp == null) return false;
+                activeWin = GetComProp(pptApp, "ActiveWindow");
+                if (activeWin == null) return false;
+
+                // 1. Prefer exact union bounds reported by PowerPoint.js (handles multi-selection too)
+                if (snap.HasBoundsPt && snap.BoundsWidthPt > 0 && snap.BoundsHeightPt > 0)
+                {
+                    NativeMethods.RECT r;
+                    r.Left = ComPointsToScreenPx(activeWin, "PointsToScreenPixelsX", snap.BoundsLeftPt);
+                    r.Top = ComPointsToScreenPx(activeWin, "PointsToScreenPixelsY", snap.BoundsTopPt);
+                    r.Right = ComPointsToScreenPx(activeWin, "PointsToScreenPixelsX", snap.BoundsLeftPt + snap.BoundsWidthPt);
+                    r.Bottom = ComPointsToScreenPx(activeWin, "PointsToScreenPixelsY", snap.BoundsTopPt + snap.BoundsHeightPt);
+                    if (r.Left > r.Right) { int tmp = r.Left; r.Left = r.Right; r.Right = tmp; }
+                    if (r.Top > r.Bottom) { int tmp = r.Top; r.Top = r.Bottom; r.Bottom = tmp; }
+                    if (IsValidShapeScreenRect(r, anchorPx, scale))
+                    {
+                        rectOut = r;
+                        return true;
+                    }
+                }
+
+                // 2. Fallback to COM Selection.ShapeRange (works for nested grouped shapes or older taskpanes)
+                selection = GetComProp(activeWin, "Selection");
+                if (selection == null) return false;
+                int selType = Convert.ToInt32(GetComProp(selection, "Type"));
+                if (selType == 2) // ppSelectionShapes
+                {
+                    shapeRange = GetComProp(selection, "ShapeRange");
+                    if (shapeRange != null)
+                    {
+                        double l = Convert.ToDouble(GetComProp(shapeRange, "Left"));
+                        double t = Convert.ToDouble(GetComProp(shapeRange, "Top"));
+                        double w = Convert.ToDouble(GetComProp(shapeRange, "Width"));
+                        double h = Convert.ToDouble(GetComProp(shapeRange, "Height"));
+                        if (w > 0 && h > 0)
+                        {
+                            NativeMethods.RECT r;
+                            r.Left = ComPointsToScreenPx(activeWin, "PointsToScreenPixelsX", l);
+                            r.Top = ComPointsToScreenPx(activeWin, "PointsToScreenPixelsY", t);
+                            r.Right = ComPointsToScreenPx(activeWin, "PointsToScreenPixelsX", l + w);
+                            r.Bottom = ComPointsToScreenPx(activeWin, "PointsToScreenPixelsY", t + h);
+                            if (r.Left > r.Right) { int tmp = r.Left; r.Left = r.Right; r.Right = tmp; }
+                            if (r.Top > r.Bottom) { int tmp = r.Top; r.Top = r.Bottom; r.Bottom = tmp; }
+                            if (IsValidShapeScreenRect(r, anchorPx, scale))
+                            {
+                                rectOut = r;
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Info("TryResolvePowerPointShapeRect skipped: " + ex.Message);
+            }
+            finally
+            {
+                ReleaseComObjectSafe(shapeRange);
+                ReleaseComObjectSafe(selection);
+                ReleaseComObjectSafe(activeWin);
+                ReleaseComObjectSafe(pptApp);
+            }
+            return false;
         }
 
         private void SetNoActivateStyle(bool noActivate)
@@ -1396,7 +2013,7 @@ namespace GeminiOfficeBubble
             }
         }
 
-        private void ShowCompactAt(NativeMethods.POINT anchorPx, int minY, int maxY, uint officePid, IntPtr officeHwnd, string host)
+        private void ShowCompactAt(NativeMethods.POINT anchorPx, int minY, int maxY, uint officePid, IntPtr officeHwnd, string host, GestureTrigger trigger, SelectionState snap)
         {
             _shownAnchorPx = anchorPx;
             _shownMinY = minY;
@@ -1404,6 +2021,35 @@ namespace GeminiOfficeBubble
             _shownOfficePid = officePid;
             _shownOfficeHwnd = officeHwnd;
             _shownHost = host;
+            _shownTrigger = trigger;
+            NativeMethods.RECT resolvedRect;
+            _shownShapeRectValid = TryResolveVisualShapeRect(snap, anchorPx, officeHwnd, out resolvedRect);
+            if (!_shownShapeRectValid &&
+                string.Equals(host, "word", StringComparison.OrdinalIgnoreCase) &&
+                snap != null &&
+                string.Equals(snap.Kind, "visual", StringComparison.OrdinalIgnoreCase) &&
+                _lastWordVisualRectValid &&
+                _lastWordVisualPid == officePid &&
+                string.Equals(_lastWordVisualSource, snap.Source ?? "", StringComparison.OrdinalIgnoreCase))
+            {
+                double scale = NativeMethods.GetScaleAtPoint(anchorPx, officeHwnd);
+                if (IsValidShapeScreenRect(_lastWordVisualRect, anchorPx, scale))
+                {
+                    resolvedRect = _lastWordVisualRect;
+                    _shownShapeRectValid = true;
+                }
+            }
+            else if (_shownShapeRectValid &&
+                     string.Equals(host, "word", StringComparison.OrdinalIgnoreCase) &&
+                     snap != null &&
+                     string.Equals(snap.Kind, "visual", StringComparison.OrdinalIgnoreCase))
+            {
+                _lastWordVisualRectValid = true;
+                _lastWordVisualRect = resolvedRect;
+                _lastWordVisualSource = snap.Source ?? "";
+                _lastWordVisualPid = officePid;
+            }
+            _shownShapeRect = resolvedRect;
             _isCompactShown = true;
             _expandedMode = ExpandedMode.None;
             _expandedSelection = null;
@@ -1445,24 +2091,14 @@ namespace GeminiOfficeBubble
             copy.Source = src.Source;
             copy.Label = src.Label;
             copy.Text = src.Text;
+            copy.Kind = src.Kind;
+            copy.HasBoundsPt = src.HasBoundsPt;
+            copy.BoundsLeftPt = src.BoundsLeftPt;
+            copy.BoundsTopPt = src.BoundsTopPt;
+            copy.BoundsWidthPt = src.BoundsWidthPt;
+            copy.BoundsHeightPt = src.BoundsHeightPt;
             copy.UpdatedAt = src.UpdatedAt;
             return copy;
-        }
-
-        private static string FormatAskSelectionPreview(SelectionState snap)
-        {
-            string snippet = "";
-            if (snap != null && !string.IsNullOrEmpty(snap.Text))
-            {
-                snippet = snap.Text.Replace("\r", " ").Replace("\n", " ").Trim();
-                if (snippet.Length > 42)
-                {
-                    snippet = snippet.Substring(0, 42) + "...";
-                }
-            }
-            return string.IsNullOrEmpty(snippet)
-                ? "引用"
-                : "引用 · \"" + snippet + "\"";
         }
 
         private void HandleExpandAskClick()
@@ -1479,7 +2115,6 @@ namespace GeminiOfficeBubble
             _askOfficeHwnd = _shownOfficeHwnd;
             _expandedSelection = snap;
 
-            _askPreviewText.Text = FormatAskSelectionPreview(snap);
             _askInputBox.Text = "";
 
             _antiOverlapTimer.Stop();
@@ -1526,7 +2161,6 @@ namespace GeminiOfficeBubble
             _askOfficeHwnd = _shownOfficeHwnd;
             _expandedSelection = snap;
 
-            _commentPreviewText.Text = "评论 · Enter 添加，Shift+Enter 换行";
             _commentInputBox.Text = "";
             _commentPlaceholder.Visibility = Visibility.Visible;
 
@@ -1560,6 +2194,43 @@ namespace GeminiOfficeBubble
             _watchTimer.Start();
         }
 
+        private void OnWindowSizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            if (_changingWindowMode || !IsExpanded || !IsVisible || _hwnd == IntPtr.Zero) return;
+            if (!e.HeightChanged) return;
+            NativeMethods.RECT curRect;
+            if (!NativeMethods.GetWindowRect(_hwnd, out curRect)) return;
+
+            NativeMethods.POINT pt;
+            pt.X = curRect.Left + curRect.Width / 2;
+            pt.Y = curRect.Top + curRect.Height / 2;
+            double scale = NativeMethods.GetScaleAtPoint(pt, _askOfficeHwnd);
+            int marginPx = (int)Math.Round(SHADOW_MARGIN_DIP * scale);
+            int edgePad = (int)Math.Round(8 * scale);
+
+            IntPtr hMon = NativeMethods.MonitorFromPoint(pt, NativeMethods.MONITOR_DEFAULTTONEAREST);
+            NativeMethods.MONITORINFO mi = new NativeMethods.MONITORINFO();
+            mi.cbSize = Marshal.SizeOf(typeof(NativeMethods.MONITORINFO));
+            if (hMon == IntPtr.Zero || !NativeMethods.GetMonitorInfo(hMon, ref mi)) return;
+
+            int visBottom = curRect.Bottom - marginPx;
+            int maxBottom = mi.rcWork.Bottom - edgePad;
+            if (visBottom > maxBottom)
+            {
+                int shift = visBottom - maxBottom;
+                int newY = Math.Max(mi.rcWork.Top + edgePad - marginPx, curRect.Top - shift);
+                NativeMethods.SetWindowPos(
+                    _hwnd,
+                    NativeMethods.HWND_TOPMOST,
+                    curRect.Left,
+                    newY,
+                    0,
+                    0,
+                    NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE
+                );
+            }
+        }
+
         private void OnAskInputPreviewKeyDown(object sender, KeyEventArgs e)
         {
             if (e.Key == Key.Escape)
@@ -1568,7 +2239,8 @@ namespace GeminiOfficeBubble
                 HideBubble(true);
                 return;
             }
-            if (e.Key == Key.Enter && Keyboard.Modifiers == ModifierKeys.None)
+            if (e.Key == Key.Enter &&
+                (Keyboard.Modifiers == ModifierKeys.None || Keyboard.Modifiers == ModifierKeys.Control))
             {
                 e.Handled = true;
                 SubmitAskPrompt(_askInputBox.Text);
@@ -1664,6 +2336,7 @@ namespace GeminiOfficeBubble
             _isCompactShown = false;
             _expandedMode = ExpandedMode.None;
             _expandedSelection = null;
+            _shownShapeRectValid = false;
 
             _changingWindowMode = true;
             try
@@ -1703,7 +2376,7 @@ namespace GeminiOfficeBubble
             }
             _antiOverlapAttempts++;
             PositionSmart(false);
-            if (_antiOverlapAttempts >= 4)
+            if (_antiOverlapAttempts >= 6)
             {
                 _antiOverlapTimer.Stop();
             }
@@ -1787,66 +2460,168 @@ namespace GeminiOfficeBubble
             List<NativeMethods.RECT> popups = GetOfficePopupRects(_shownOfficePid, _shownOfficeHwnd, scale, gap);
 
             List<NativeMethods.RECT> candidates = new List<NativeMethods.RECT>();
-            // 1. Default: cleanly below selection (avoids Office Mini Toolbar which normally appears ABOVE)
-            candidates.Add(MakeClampedRect(baseX, baselineBottom + belowOffset, visW, visH, work, edgePad));
+            NativeMethods.RECT shapeAvoidRect = default(NativeMethods.RECT);
+            bool avoidShape = false;
 
-            // 2. If colliding with any Office popup, push strictly past it
-            NativeMethods.RECT primary = candidates[0];
-            NativeMethods.RECT unionPopup = default(NativeMethods.RECT);
-            bool anyHit = false;
-            foreach (NativeMethods.RECT p in popups)
+            if (_shownShapeRectValid)
             {
-                if (primary.IntersectsWith(p))
-                {
-                    if (!anyHit)
-                    {
-                        unionPopup = p;
-                        anyHit = true;
-                    }
-                    else
-                    {
-                        unionPopup.Left = Math.Min(unionPopup.Left, p.Left);
-                        unionPopup.Top = Math.Min(unionPopup.Top, p.Top);
-                        unionPopup.Right = Math.Max(unionPopup.Right, p.Right);
-                        unionPopup.Bottom = Math.Max(unionPopup.Bottom, p.Bottom);
-                    }
-                }
+                // For PowerPoint visual objects (both left double-click and right-click),
+                // always place the bubble outside the image bounding box — defaulting to
+                // cleanly BELOW its bottom-left edge so it never obscures the image.
+                int belowShapeGap = (int)Math.Round(12 * scale);
+                int sideShapeGap = (int)Math.Round(12 * scale);
+                int topShapeGap = (int)Math.Round(28 * scale); // clears rotation handle
+                shapeAvoidRect = _shownShapeRect.Inflate((int)Math.Round(6 * scale));
+                avoidShape = true;
+
+                // 1. Default: outside bottom-left of image
+                candidates.Add(MakeClampedRect(_shownShapeRect.Left, _shownShapeRect.Bottom + belowShapeGap, visW, visH, work, edgePad));
+                // 2. Outside bottom-right of image (if context menu occupies bottom-left)
+                candidates.Add(MakeClampedRect(_shownShapeRect.Right - visW, _shownShapeRect.Bottom + belowShapeGap, visW, visH, work, edgePad));
+                // 3. Outside left side, lower half
+                candidates.Add(MakeClampedRect(_shownShapeRect.Left - visW - sideShapeGap, _shownShapeRect.Bottom - visH, visW, visH, work, edgePad));
+                // 4. Outside left side, vertically centered
+                candidates.Add(MakeClampedRect(_shownShapeRect.Left - visW - sideShapeGap, _shownShapeRect.Top + Math.Max(0, (_shownShapeRect.Height - visH) / 2), visW, visH, work, edgePad));
+                // 5. Outside top-left of image (above rotation handle)
+                candidates.Add(MakeClampedRect(_shownShapeRect.Left, _shownShapeRect.Top - visH - topShapeGap, visW, visH, work, edgePad));
+                // 6. Outside right side, lower half
+                candidates.Add(MakeClampedRect(_shownShapeRect.Right + sideShapeGap, _shownShapeRect.Bottom - visH, visW, visH, work, edgePad));
+                // 7. Outside top-right of image
+                candidates.Add(MakeClampedRect(_shownShapeRect.Right - visW, _shownShapeRect.Top - visH - topShapeGap, visW, visH, work, edgePad));
             }
-
-            if (anyHit)
+            else if (_shownTrigger == GestureTrigger.RightClick && !forceActivate)
             {
-                // Push further below the toolbar/popup
-                candidates.Add(MakeClampedRect(baseX, unionPopup.Bottom + 4, visW, visH, work, edgePad));
-                // Try cleanly above the popup
-                candidates.Add(MakeClampedRect(baseX, unionPopup.Top - visH - 4, visW, visH, work, edgePad));
-                // Try cleanly to the right of the popup
-                candidates.Add(MakeClampedRect(unionPopup.Right + 4, baselineBottom + (int)Math.Round(8 * scale), visW, visH, work, edgePad));
-                // Try cleanly to the left of the popup
-                candidates.Add(MakeClampedRect(unionPopup.Left - visW - 4, baselineBottom + (int)Math.Round(8 * scale), visW, visH, work, edgePad));
-            }
-
-            // Additional fallback positions around the selection anchor
-            candidates.Add(MakeClampedRect(baseX, baselineTop - visH - aboveOffset, visW, visH, work, edgePad));
-            candidates.Add(MakeClampedRect(_shownAnchorPx.X + (int)Math.Round(18 * scale), baselineBottom + belowOffset, visW, visH, work, edgePad));
-            candidates.Add(MakeClampedRect(_shownAnchorPx.X - visW - (int)Math.Round(18 * scale), baselineBottom + belowOffset, visW, visH, work, edgePad));
-
-            NativeMethods.RECT chosen = candidates[0];
-            int bestOverlap = int.MaxValue;
-            foreach (NativeMethods.RECT cand in candidates)
-            {
-                int totalOverlap = 0;
+                // Right-click on a PPT visual object: avoid PowerPoint's native context menu + Mini Toolbar.
+                // Prefer cleanly ABOVE the menu/toolbar centered near the click; if top space is tight,
+                // drop cleanly to the MIDDLE-LOWER-LEFT beside the menu.
+                int nearPad = (int)Math.Round(120 * scale);
+                NativeMethods.RECT unionPopup = default(NativeMethods.RECT);
+                bool anyNear = false;
                 foreach (NativeMethods.RECT p in popups)
                 {
-                    totalOverlap += cand.OverlapArea(p);
+                    NativeMethods.RECT expanded = p.Inflate(nearPad);
+                    if (_shownAnchorPx.X >= expanded.Left && _shownAnchorPx.X <= expanded.Right &&
+                        _shownAnchorPx.Y >= expanded.Top && _shownAnchorPx.Y <= expanded.Bottom)
+                    {
+                        if (!anyNear)
+                        {
+                            unionPopup = p;
+                            anyNear = true;
+                        }
+                        else
+                        {
+                            unionPopup.Left = Math.Min(unionPopup.Left, p.Left);
+                            unionPopup.Top = Math.Min(unionPopup.Top, p.Top);
+                            unionPopup.Right = Math.Max(unionPopup.Right, p.Right);
+                            unionPopup.Bottom = Math.Max(unionPopup.Bottom, p.Bottom);
+                        }
+                    }
                 }
-                if (totalOverlap == 0)
+
+                if (anyNear)
+                {
+                    int centerTopX = _shownAnchorPx.X - visW / 2;
+                    int midLowerLeftY = Math.Min(
+                        unionPopup.Bottom - visH,
+                        Math.Max(unionPopup.Top, _shownAnchorPx.Y + (int)Math.Round(24 * scale))
+                    );
+                    // 1. Cleanly above the native menu & Mini Toolbar
+                    candidates.Add(MakeClampedRect(centerTopX, unionPopup.Top - visH - 4, visW, visH, work, edgePad));
+                    // 2. Middle-lower-left beside the menu
+                    candidates.Add(MakeClampedRect(unionPopup.Left - visW - 4, midLowerLeftY, visW, visH, work, edgePad));
+                    // 3. Top-left aligned above the menu
+                    candidates.Add(MakeClampedRect(unionPopup.Left, unionPopup.Top - visH - 4, visW, visH, work, edgePad));
+                    // 4. Right side beside the menu
+                    candidates.Add(MakeClampedRect(
+                        unionPopup.Right + 4,
+                        Math.Min(unionPopup.Bottom - visH, Math.Max(unionPopup.Top, _shownAnchorPx.Y - visH / 2)),
+                        visW,
+                        visH,
+                        work,
+                        edgePad
+                    ));
+                    // 5. Lower-left aligned near bottom of the menu
+                    candidates.Add(MakeClampedRect(unionPopup.Left - visW - 4, unionPopup.Bottom - visH, visW, visH, work, edgePad));
+                    // 6. Cleanly below the menu
+                    candidates.Add(MakeClampedRect(centerTopX, unionPopup.Bottom + 4, visW, visH, work, edgePad));
+                }
+                else
+                {
+                    // Before the context menu finishes opening, stay cleanly above the Mini Toolbar zone
+                    // (avoiding the below-right quadrant where PowerPoint opens its right-click menu).
+                    int centerTopX = _shownAnchorPx.X - visW / 2;
+                    candidates.Add(MakeClampedRect(centerTopX, _shownAnchorPx.Y - visH - (int)Math.Round(56 * scale), visW, visH, work, edgePad));
+                    candidates.Add(MakeClampedRect(_shownAnchorPx.X - visW - (int)Math.Round(16 * scale), _shownAnchorPx.Y + (int)Math.Round(16 * scale), visW, visH, work, edgePad));
+                    candidates.Add(MakeClampedRect(_shownAnchorPx.X + (int)Math.Round(16 * scale), _shownAnchorPx.Y - visH - (int)Math.Round(16 * scale), visW, visH, work, edgePad));
+                }
+            }
+            else
+            {
+                // 1. Default: cleanly below selection (avoids Office Mini Toolbar which normally appears ABOVE)
+                candidates.Add(MakeClampedRect(baseX, baselineBottom + belowOffset, visW, visH, work, edgePad));
+
+                // 2. If colliding with any Office popup, push strictly past it
+                NativeMethods.RECT primary = candidates[0];
+                NativeMethods.RECT unionPopup = default(NativeMethods.RECT);
+                bool anyHit = false;
+                foreach (NativeMethods.RECT p in popups)
+                {
+                    if (primary.IntersectsWith(p))
+                    {
+                        if (!anyHit)
+                        {
+                            unionPopup = p;
+                            anyHit = true;
+                        }
+                        else
+                        {
+                            unionPopup.Left = Math.Min(unionPopup.Left, p.Left);
+                            unionPopup.Top = Math.Min(unionPopup.Top, p.Top);
+                            unionPopup.Right = Math.Max(unionPopup.Right, p.Right);
+                            unionPopup.Bottom = Math.Max(unionPopup.Bottom, p.Bottom);
+                        }
+                    }
+                }
+
+                if (anyHit)
+                {
+                    // Push further below the toolbar/popup
+                    candidates.Add(MakeClampedRect(baseX, unionPopup.Bottom + 4, visW, visH, work, edgePad));
+                    // Try cleanly above the popup
+                    candidates.Add(MakeClampedRect(baseX, unionPopup.Top - visH - 4, visW, visH, work, edgePad));
+                    // Try cleanly to the right of the popup
+                    candidates.Add(MakeClampedRect(unionPopup.Right + 4, baselineBottom + (int)Math.Round(8 * scale), visW, visH, work, edgePad));
+                    // Try cleanly to the left of the popup
+                    candidates.Add(MakeClampedRect(unionPopup.Left - visW - 4, baselineBottom + (int)Math.Round(8 * scale), visW, visH, work, edgePad));
+                }
+
+                // Additional fallback positions around the selection anchor
+                candidates.Add(MakeClampedRect(baseX, baselineTop - visH - aboveOffset, visW, visH, work, edgePad));
+                candidates.Add(MakeClampedRect(_shownAnchorPx.X + (int)Math.Round(18 * scale), baselineBottom + belowOffset, visW, visH, work, edgePad));
+                candidates.Add(MakeClampedRect(_shownAnchorPx.X - visW - (int)Math.Round(18 * scale), baselineBottom + belowOffset, visW, visH, work, edgePad));
+            }
+
+            NativeMethods.RECT chosen = candidates[0];
+            long bestScore = long.MaxValue;
+            foreach (NativeMethods.RECT cand in candidates)
+            {
+                long popupOverlap = 0;
+                foreach (NativeMethods.RECT p in popups)
+                {
+                    popupOverlap += cand.OverlapArea(p);
+                }
+                long shapeOverlap = avoidShape ? cand.OverlapArea(shapeAvoidRect) : 0;
+                // Strongly prioritize zero overlap with native context menus / Mini Toolbars,
+                // and secondarily avoid overlapping the selected PowerPoint visual object itself.
+                long score = popupOverlap * 100L + shapeOverlap;
+                if (score == 0)
                 {
                     chosen = cand;
                     break;
                 }
-                if (totalOverlap < bestOverlap)
+                if (score < bestScore)
                 {
-                    bestOverlap = totalOverlap;
+                    bestScore = score;
                     chosen = cand;
                 }
             }
@@ -1886,7 +2661,7 @@ namespace GeminiOfficeBubble
             int minW = (int)Math.Round(24 * scale);
             int minH = (int)Math.Round(18 * scale);
             int maxW = (int)Math.Round(820 * scale);
-            int maxH = (int)Math.Round(480 * scale);
+            int maxH = (int)Math.Round(960 * scale);
 
             NativeMethods.EnumWindows(delegate(IntPtr h, IntPtr lp)
             {
@@ -1908,6 +2683,7 @@ namespace GeminiOfficeBubble
                 int style = NativeMethods.GetWindowLong(h, NativeMethods.GWL_STYLE);
                 int exStyle = NativeMethods.GetWindowLong(h, NativeMethods.GWL_EXSTYLE);
                 bool isPopupClass =
+                    cls == "#32768" ||
                     cls.IndexOf("Net UI Tool Window", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     cls.IndexOf("MsoCommandBarPopup", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     cls.IndexOf("NetUI", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -2016,6 +2792,34 @@ namespace GeminiOfficeBubble
                 if (dict.TryGetValue("source", out v) && v != null) state.Source = Convert.ToString(v);
                 if (dict.TryGetValue("label", out v) && v != null) state.Label = Convert.ToString(v);
                 if (dict.TryGetValue("text", out v) && v != null) state.Text = Convert.ToString(v);
+                if (dict.TryGetValue("kind", out v) && v != null) state.Kind = Convert.ToString(v);
+                if (string.IsNullOrEmpty(state.Kind)) state.Kind = "text";
+                if (dict.TryGetValue("boundsPt", out v) && v != null)
+                {
+                    Dictionary<string, object> b = v as Dictionary<string, object>;
+                    if (b != null)
+                    {
+                        object bl, bt, bw, bh;
+                        if (b.TryGetValue("left", out bl) && bl != null &&
+                            b.TryGetValue("top", out bt) && bt != null &&
+                            b.TryGetValue("width", out bw) && bw != null &&
+                            b.TryGetValue("height", out bh) && bh != null)
+                        {
+                            double dl = Convert.ToDouble(bl);
+                            double dt = Convert.ToDouble(bt);
+                            double dw = Convert.ToDouble(bw);
+                            double dh = Convert.ToDouble(bh);
+                            if (dw > 0 && dh > 0)
+                            {
+                                state.HasBoundsPt = true;
+                                state.BoundsLeftPt = dl;
+                                state.BoundsTopPt = dt;
+                                state.BoundsWidthPt = dw;
+                                state.BoundsHeightPt = dh;
+                            }
+                        }
+                    }
+                }
                 if (dict.TryGetValue("updatedAt", out v) && v != null) state.UpdatedAt = Convert.ToInt64(v);
                 if (dict.TryGetValue("gestureId", out v) && v != null) state.GestureId = Convert.ToInt64(v);
                 if (dict.TryGetValue("reason", out v) && v != null) state.Reason = Convert.ToString(v);
@@ -2042,17 +2846,33 @@ namespace GeminiOfficeBubble
 
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
-                    if (!state.HasSelection)
-                    {
-                        if (_isCompactShown && string.Equals(_shownHost, state.Host, StringComparison.OrdinalIgnoreCase))
-                        {
-                            // Preserve any active pending gesture so a subsequent commit (e.g. double-click) still pops up
-                            HideBubble(false, keepPendingGesture: true);
-                        }
-                    }
+            if (!state.HasSelection)
+            {
+                if (string.Equals(state.Host, "word", StringComparison.OrdinalIgnoreCase))
+                {
+                    _lastWordVisualRectValid = false;
+                }
+                if (_isCompactShown && string.Equals(_shownHost, state.Host, StringComparison.OrdinalIgnoreCase))
+                {
+                    // Preserve any active pending gesture so a subsequent commit (e.g. double-click) still pops up
+                    HideBubble(false, true);
+                }
+            }
                     else
                     {
-                        if (_pendingGestureTick == 0) return;
+                        if (_pendingGestureTick == 0)
+                        {
+                            if (string.Equals(state.Kind, "visual", StringComparison.OrdinalIgnoreCase) && state.GestureId > 0)
+                            {
+                                Logger.Info(string.Format(
+                                    "Visual probe arrived with no pending gesture (host={0}, gestureId={1}, reason={2})",
+                                    state.Host,
+                                    state.GestureId,
+                                    state.Reason
+                                ));
+                            }
+                            return;
+                        }
 
                         bool exactGesture = state.GestureId > 0 && state.GestureId == _pendingGestureId;
                         bool staleGesture = state.GestureId > 0 && state.GestureId != _pendingGestureId;
@@ -2173,6 +2993,7 @@ namespace GeminiOfficeBubble
                     sel["source"] = selection.Source ?? "";
                     sel["label"] = selection.Label ?? "当前选区";
                     sel["text"] = selection.Text;
+                    if (!string.IsNullOrEmpty(selection.Kind)) sel["kind"] = selection.Kind;
                     payload["selection"] = sel;
                 }
 

@@ -1,4 +1,5 @@
 import type {
+  AttachmentItem,
   CitationTarget,
   GeneratedImageItem,
   PptSlideSpec,
@@ -7,7 +8,14 @@ import type {
   ToolCallResult,
   ToolDefinition,
 } from '@gemini-office/shared';
-import { buildPptSlidesApi, generateImageApi, parsePptThemeApi } from '../../core/api';
+import {
+  buildPptSlidesApi,
+  cropPptImageComApi,
+  extractPptShapeImageApi,
+  generateImageApi,
+  parsePptThemeApi,
+  type PptComCropState,
+} from '../../core/api';
 import {
   getOfficeDocumentFileName,
   subscribeOfficeSelectionChanged,
@@ -133,6 +141,15 @@ type PptUndoSnapshot =
   | {
       kind: 'font-batch';
       items: PptFontPatchSnapshot[];
+      label: string;
+    }
+  | {
+      kind: 'crop-com';
+      slideIndex: number;
+      shapeId: string;
+      shapeName?: string;
+      fileName?: string;
+      previousCrop: PptComCropState;
       label: string;
     };
 
@@ -508,6 +525,63 @@ const PPT_TOOLS: ToolDefinition[] = [
       },
     },
   },
+  {
+    name: 'ppt_crop_image',
+    description:
+      '裁剪幻灯片中的现有图片（Windows 桌面版默认走原生无损 COM PictureFormat.Crop，保留原图画质、动画、层级与「取消裁剪」能力；非 Windows 环境自动兜底为像素裁切并原位替换）。支持自动去除四周透明/纯白/纯色空白边框（可调留白 paddingPt 与容差 tolerance），也支持手动指定四边裁剪比例。',
+    category: 'write',
+    host: 'powerpoint',
+    parameters: {
+      type: 'object',
+      properties: {
+        slideIndex: {
+          type: 'integer',
+          description: '可选：1-based 目标页码（省略为当前选中页）',
+        },
+        shapeId: {
+          type: 'string',
+          description: '可选：要裁剪的图片 shapeId（省略为当前选中的图片）',
+        },
+        mode: {
+          type: 'string',
+          enum: ['auto', 'manual'],
+          description: '裁剪模式：auto 自动检测并裁掉四周空白边框（默认）；manual 按四边比例裁剪',
+        },
+        paddingPt: {
+          type: 'number',
+          description: '可选：auto 模式下在内容外保留的安全留白 (pt)，默认 6',
+        },
+        tolerance: {
+          type: 'number',
+          description: '可选：auto 模式下的背景色/透明度容差 (0-80)，默认 18',
+        },
+        bgColor: {
+          type: 'string',
+          description: '可选：auto 模式下指定要裁掉的背景色（如 "#FFFFFF"），省略则自动从四角采样',
+        },
+        cropLeft: {
+          type: 'number',
+          description: '可选：manual 模式下裁掉左侧的比例 (0-0.49，如 0.1 表示 10%)',
+        },
+        cropTop: {
+          type: 'number',
+          description: '可选：manual 模式下裁掉顶部的比例 (0-0.49)',
+        },
+        cropRight: {
+          type: 'number',
+          description: '可选：manual 模式下裁掉右侧的比例 (0-0.49)',
+        },
+        cropBottom: {
+          type: 'number',
+          description: '可选：manual 模式下裁掉底部的比例 (0-0.49)',
+        },
+        allowReplaceFallback: {
+          type: 'boolean',
+          description: '可选：当 COM 不可用时是否允许像素裁切重插兜底（非 Windows 平台默认启用）',
+        },
+      },
+    },
+  },
 ];
 
 interface PreparedPptImage {
@@ -828,6 +902,371 @@ async function extractShapesSummary(
   });
 }
 
+const PURE_VISUAL_SHAPE_TYPES = new Set<string>([
+  'Image',
+  'Chart',
+  'Graphic',
+  'SmartArt',
+  'Diagram',
+  'Group',
+  'Freeform',
+  'Ink',
+  'Media',
+  'Model3D',
+  'Ole',
+]);
+
+const SHAPE_TYPE_LABELS: Record<string, string> = {
+  Image: '图片',
+  Chart: '图表',
+  Graphic: '矢量图',
+  SmartArt: 'SmartArt',
+  Diagram: '图示',
+  Group: '组合图',
+  GeometricShape: '图形',
+  Callout: '标注',
+  Freeform: '自由图形',
+  Ink: '墨迹',
+  Media: '媒体',
+  Model3D: '3D 模型',
+  Ole: '嵌入对象',
+  Line: '线条',
+  Placeholder: '占位对象',
+  Table: '表格',
+  TextBox: '文本框',
+};
+
+function getShapeTypeLabel(rawType: string | undefined | null): string {
+  if (!rawType) return '图形对象';
+  return SHAPE_TYPE_LABELS[rawType] || '图形对象';
+}
+
+function estimateBase64Bytes(base64: string): number {
+  const len = base64.length;
+  if (len === 0) return 0;
+  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((len * 3) / 4) - padding);
+}
+
+function sanitizeImageFileName(raw: string): string {
+  const cleaned = raw
+    .replace(/[\\/:*?"<>|\r\n\t]+/g, '-')
+    .replace(/\s+/g, '_')
+    .replace(/-+/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 40);
+  return cleaned || 'shape';
+}
+
+function buildShapeImageOptions(widthPt: number, heightPt: number): PowerPoint.ShapeGetImageOptions {
+  if (widthPt > 0 && heightPt > 0) {
+    const maxDimPt = Math.max(widthPt, heightPt);
+    const targetLongPx = Math.max(256, Math.min(1024, Math.round(maxDimPt * 2)));
+    return widthPt >= heightPt
+      ? { format: 'Png', width: targetLongPx }
+      : { format: 'Png', height: targetLongPx };
+  }
+  return { format: 'Png', width: 1024 };
+}
+
+function loadHtmlImage(dataUrl: string): Promise<HTMLImageElement | null> {
+  if (typeof Image === 'undefined' || typeof document === 'undefined') {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = dataUrl;
+  });
+}
+
+async function cropImageRegionToPng(
+  base64: string,
+  mimeType: string,
+  normBox: { left: number; top: number; right: number; bottom: number },
+  padPx = 0,
+  maxLongEdge = 1024,
+): Promise<{ mimeType: string; dataBase64: string } | null> {
+  const img = await loadHtmlImage(`data:${mimeType};base64,${base64}`);
+  if (!img || !img.naturalWidth || !img.naturalHeight) return null;
+
+  const iw = img.naturalWidth;
+  const ih = img.naturalHeight;
+  const sx = Math.max(0, Math.floor(normBox.left * iw - padPx));
+  const sy = Math.max(0, Math.floor(normBox.top * ih - padPx));
+  const ex = Math.min(iw, Math.ceil((1 - normBox.right) * iw + padPx));
+  const ey = Math.min(ih, Math.ceil((1 - normBox.bottom) * ih + padPx));
+  const sw = Math.max(1, ex - sx);
+  const sh = Math.max(1, ey - sy);
+
+  const scale = Math.max(sw, sh) > maxLongEdge ? maxLongEdge / Math.max(sw, sh) : 1;
+  const dw = Math.max(1, Math.round(sw * scale));
+  const dh = Math.max(1, Math.round(sh * scale));
+
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = dw;
+    canvas.height = dh;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, dw, dh);
+    const out = stripDataUrlPrefix(canvas.toDataURL('image/png'));
+    return out ? { mimeType: 'image/png', dataBase64: out } : null;
+  } catch {
+    return null;
+  }
+}
+
+async function normalizeExtractedImageToAttachment(
+  extracted: {
+    mimeType: string;
+    dataBase64: string;
+    fileName: string;
+    crop?: { left: number; top: number; right: number; bottom: number };
+  },
+  attachmentNameBase: string,
+): Promise<AttachmentItem | null> {
+  const directMimes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+  const needsCanvas = Boolean(extracted.crop) || !directMimes.has(extracted.mimeType);
+  let mimeType = extracted.mimeType;
+  let dataBase64 = stripDataUrlPrefix(extracted.dataBase64);
+
+  if (!dataBase64) return null;
+
+  if (needsCanvas) {
+    const box = extracted.crop || { left: 0, top: 0, right: 0, bottom: 0 };
+    const converted = await cropImageRegionToPng(dataBase64, mimeType, box, 0, 1024);
+    if (converted) {
+      mimeType = converted.mimeType;
+      dataBase64 = converted.dataBase64;
+    } else if (!directMimes.has(mimeType)) {
+      return null;
+    }
+  } else {
+    // Downscale very large embedded images so request payloads stay fast and within provider limits
+    const img = await loadHtmlImage(`data:${mimeType};base64,${dataBase64}`);
+    if (img && Math.max(img.naturalWidth, img.naturalHeight) > 1280) {
+      const resized = await cropImageRegionToPng(
+        dataBase64,
+        mimeType,
+        { left: 0, top: 0, right: 0, bottom: 0 },
+        0,
+        1024,
+      );
+      if (resized) {
+        mimeType = resized.mimeType;
+        dataBase64 = resized.dataBase64;
+      }
+    }
+  }
+
+  const ext =
+    mimeType === 'image/jpeg'
+      ? 'jpg'
+      : mimeType === 'image/webp'
+        ? 'webp'
+        : mimeType === 'image/gif'
+          ? 'gif'
+          : 'png';
+
+  return {
+    id: `att_ppt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    name: `${attachmentNameBase}.${ext}`,
+    mimeType,
+    dataBase64,
+    sizeBytes: estimateBase64Bytes(dataBase64),
+  };
+}
+
+function inferSlideSizePtFromRatio(
+  naturalWidth: number,
+  naturalHeight: number,
+  cachedTheme: PptThemeInfo | null,
+): { widthPt: number; heightPt: number } | null {
+  if (cachedTheme && cachedTheme.slideWidthInches > 0 && cachedTheme.slideHeightInches > 0) {
+    return {
+      widthPt: cachedTheme.slideWidthInches * 72,
+      heightPt: cachedTheme.slideHeightInches * 72,
+    };
+  }
+  if (naturalWidth <= 0 || naturalHeight <= 0) return null;
+  const ratio = naturalWidth / naturalHeight;
+  if (Math.abs(ratio - 16 / 9) < 0.04) return { widthPt: 960, heightPt: 540 };
+  if (Math.abs(ratio - 4 / 3) < 0.04) return { widthPt: 720, heightPt: 540 };
+  return null;
+}
+
+function parseHexColorRgb(raw?: string): [number, number, number] | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const hex = raw.replace(/^#/, '').trim();
+  if (!/^[0-9a-fA-F]{6}$/.test(hex)) return null;
+  return [
+    Number.parseInt(hex.slice(0, 2), 16),
+    Number.parseInt(hex.slice(2, 4), 16),
+    Number.parseInt(hex.slice(4, 6), 16),
+  ];
+}
+
+function medianNumber(values: number[]): number {
+  if (values.length === 0) return 255;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)]!;
+}
+
+async function detectBlankBorderTrim(
+  base64: string,
+  mimeType: string,
+  options: {
+    shapeWidthPt: number;
+    shapeHeightPt: number;
+    paddingPt: number;
+    tolerance: number;
+    bgColor?: string;
+  },
+): Promise<{
+  ok: true;
+  crop: { left: number; top: number; right: number; bottom: number };
+  detectedBg: string;
+} | { ok: false; reason: string }> {
+  const img = await loadHtmlImage(`data:${mimeType};base64,${base64}`);
+  if (!img || !img.naturalWidth || !img.naturalHeight) {
+    return { ok: false, reason: '无法解码图片像素以检测空白边框。' };
+  }
+
+  const maxScanEdge = 1024;
+  const scale =
+    Math.max(img.naturalWidth, img.naturalHeight) > maxScanEdge
+      ? maxScanEdge / Math.max(img.naturalWidth, img.naturalHeight)
+      : 1;
+  const w = Math.max(1, Math.round(img.naturalWidth * scale));
+  const h = Math.max(1, Math.round(img.naturalHeight * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return { ok: false, reason: '当前环境不支持 Canvas 像素读取。' };
+  ctx.drawImage(img, 0, 0, w, h);
+
+  let data: Uint8ClampedArray;
+  try {
+    data = ctx.getImageData(0, 0, w, h).data;
+  } catch {
+    return { ok: false, reason: '无法读取图片像素数据。' };
+  }
+
+  const sampleCorner = (cx: number, cy: number, out: Array<[number, number, number, number]>) => {
+    for (let dy = 0; dy < 3; dy++) {
+      for (let dx = 0; dx < 3; dx++) {
+        const px = Math.min(w - 1, Math.max(0, cx + dx));
+        const py = Math.min(h - 1, Math.max(0, cy + dy));
+        const idx = (py * w + px) * 4;
+        out.push([data[idx]!, data[idx + 1]!, data[idx + 2]!, data[idx + 3]!]);
+      }
+    }
+  };
+
+  const corners: Array<[number, number, number, number]> = [];
+  sampleCorner(0, 0, corners);
+  sampleCorner(w - 3, 0, corners);
+  sampleCorner(0, h - 3, corners);
+  sampleCorner(w - 3, h - 3, corners);
+
+  const tol = Math.max(0, Math.min(80, options.tolerance));
+  const explicitRgb = parseHexColorRgb(options.bgColor);
+  const transparentCornerCount = corners.filter((p) => p[3] <= 20).length;
+  const isTransparentBg = !explicitRgb && transparentCornerCount >= Math.ceil(corners.length * 0.6);
+
+  let bgR = 255;
+  let bgG = 255;
+  let bgB = 255;
+  let detectedBg = 'transparent';
+
+  if (!isTransparentBg) {
+    if (explicitRgb) {
+      [bgR, bgG, bgB] = explicitRgb;
+    } else {
+      bgR = medianNumber(corners.map((p) => p[0]));
+      bgG = medianNumber(corners.map((p) => p[1]));
+      bgB = medianNumber(corners.map((p) => p[2]));
+      const matching = corners.filter(
+        (p) =>
+          p[3] <= 20 ||
+          Math.max(Math.abs(p[0] - bgR), Math.abs(p[1] - bgG), Math.abs(p[2] - bgB)) <=
+            Math.max(24, tol * 2.2),
+      ).length;
+      if (matching < Math.ceil(corners.length * 0.6)) {
+        return {
+          ok: false,
+          reason: '图片四角颜色不一致，未检测到统一空白背景；请使用 mode: "manual" 或指定 bgColor。',
+        };
+      }
+    }
+    const toHex = (n: number) => n.toString(16).padStart(2, '0').toUpperCase();
+    detectedBg = `#${toHex(bgR)}${toHex(bgG)}${toHex(bgB)}`;
+  }
+
+  const alphaBlankThresh = Math.max(12, tol);
+  const isBlank = (idx: number): boolean => {
+    const a = data[idx + 3]!;
+    if (isTransparentBg) return a <= alphaBlankThresh;
+    if (a <= 15) return true;
+    const dr = Math.abs(data[idx]! - bgR);
+    const dg = Math.abs(data[idx + 1]! - bgG);
+    const db = Math.abs(data[idx + 2]! - bgB);
+    return dr <= tol && dg <= tol && db <= tol;
+  };
+
+  let minX = w;
+  let minY = h;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * w * 4;
+    for (let x = 0; x < w; x++) {
+      if (!isBlank(rowOff + x * 4)) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  if (maxX < minX || maxY < minY) {
+    return { ok: false, reason: '整张图片均为背景/空白像素，已取消裁剪避免清空画面。' };
+  }
+
+  const padPt = Math.max(0, Math.min(60, options.paddingPt));
+  const padPxX =
+    options.shapeWidthPt > 0 ? Math.round((padPt / options.shapeWidthPt) * w) : 0;
+  const padPxY =
+    options.shapeHeightPt > 0 ? Math.round((padPt / options.shapeHeightPt) * h) : 0;
+
+  const paddedMinX = Math.max(0, minX - padPxX);
+  const paddedMaxX = Math.min(w - 1, maxX + padPxX);
+  const paddedMinY = Math.max(0, minY - padPxY);
+  const paddedMaxY = Math.min(h - 1, maxY + padPxY);
+
+  const left = Math.max(0, Math.min(0.9, paddedMinX / w));
+  const top = Math.max(0, Math.min(0.9, paddedMinY / h));
+  const right = Math.max(0, Math.min(0.9, (w - 1 - paddedMaxX) / w));
+  const bottom = Math.max(0, Math.min(0.9, (h - 1 - paddedMaxY) / h));
+
+  return {
+    ok: true,
+    crop: {
+      left: Number(left.toFixed(4)),
+      top: Number(top.toFixed(4)),
+      right: Number(right.toFixed(4)),
+      bottom: Number(bottom.toFixed(4)),
+    },
+    detectedBg,
+  };
+}
+
 export class PowerPointHostAdapter implements HostAdapter {
   readonly host = 'powerpoint' as const;
   readonly displayName = 'PowerPoint';
@@ -837,7 +1276,7 @@ export class PowerPointHostAdapter implements HostAdapter {
 
   async detectCapabilities(): Promise<string[]> {
     const caps: string[] = ['PowerPointApi 1.1'];
-    for (const v of ['1.2', '1.3', '1.4', '1.5', '1.6', '1.7', '1.8', '1.9']) {
+    for (const v of ['1.2', '1.3', '1.4', '1.5', '1.6', '1.7', '1.8', '1.9', '1.10']) {
       if (supportsPptApi(v)) caps.push(`PowerPointApi ${v}`);
     }
     return caps;
@@ -851,6 +1290,22 @@ export class PowerPointHostAdapter implements HostAdapter {
   async undoLastMutation(): Promise<{ ok: boolean; message: string }> {
     const snap = this.undoStack.pop();
     if (!snap) return { ok: false, message: '暂无可回退的 PPT 修改' };
+    if (snap.kind === 'crop-com') {
+      const res = await cropPptImageComApi({
+        slideIndex: snap.slideIndex,
+        shapeId: snap.shapeId,
+        shapeName: snap.shapeName,
+        fileName: snap.fileName,
+        restoreCrop: snap.previousCrop,
+      });
+      if (!res.ok) {
+        return {
+          ok: false,
+          message: `回退裁剪失败：${res.error || 'COM 恢复失败'}`,
+        };
+      }
+      return { ok: true, message: `已回退 ${snap.label}` };
+    }
     try {
       await PowerPoint.run(async (context) => {
         if (snap.kind === 'text') {
@@ -926,7 +1381,7 @@ export class PowerPointHostAdapter implements HostAdapter {
           const textRange = context.presentation.getSelectedTextRangeOrNullObject();
           textRange.load('isNullObject,text');
           const selectedShapes = context.presentation.getSelectedShapes();
-          selectedShapes.load('items/id,items/name');
+          selectedShapes.load('items/id,items/name,items/type,items/left,items/top,items/width,items/height');
           await context.sync();
 
           const selectedSlideId = selectedSlides.items[0]?.id;
@@ -965,49 +1420,162 @@ export class PowerPointHostAdapter implements HostAdapter {
                 source: loc.source,
                 label: loc.label,
                 text,
+                kind: 'text' as const,
               };
             }
           }
 
           if (selectedShapes.items.length > 0) {
-            for (const sh of selectedShapes.items) {
-              try {
-                sh.textFrame.load('hasText');
-              } catch {
-                // non-text shape
-              }
-            }
-            await context.sync().catch(() => {});
+            const hasPureVisual = selectedShapes.items.some((sh) =>
+              PURE_VISUAL_SHAPE_TYPES.has(String(sh.type || '')),
+            );
 
-            const ranges: PowerPoint.TextRange[] = [];
-            for (const sh of selectedShapes.items) {
-              try {
-                if (sh.textFrame && sh.textFrame.hasText) {
-                  sh.textFrame.textRange.load('text');
-                  ranges.push(sh.textFrame.textRange);
+            // For text-bearing shapes (TextBox, GeometricShape with text, Callout, Placeholder),
+            // preserve existing text quote behavior when non-empty text is present.
+            if (!hasPureVisual) {
+              for (const sh of selectedShapes.items) {
+                try {
+                  sh.textFrame.load('hasText');
+                } catch {
+                  // non-text shape
                 }
-              } catch {
-                // ignore
+              }
+              await context.sync().catch(() => {});
+
+              const ranges: PowerPoint.TextRange[] = [];
+              for (const sh of selectedShapes.items) {
+                try {
+                  if (sh.textFrame && sh.textFrame.hasText) {
+                    sh.textFrame.textRange.load('text');
+                    ranges.push(sh.textFrame.textRange);
+                  }
+                } catch {
+                  // ignore
+                }
+              }
+              if (ranges.length > 0) {
+                await context.sync().catch(() => {});
+                const parts = ranges
+                  .map((r) => r.text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim())
+                  .filter(Boolean);
+                const joined = parts.join('\n\n');
+                if (joined) {
+                  const loc = buildLocation(
+                    parts.length === 1
+                      ? `PPT 选中形状 · ${joined.length} 字`
+                      : `PPT 选中 ${parts.length} 个形状 · ${joined.length} 字`,
+                  );
+                  return {
+                    source: loc.source,
+                    label: loc.label,
+                    text: joined,
+                    kind: 'text' as const,
+                  };
+                }
               }
             }
-            if (ranges.length > 0) {
-              await context.sync().catch(() => {});
-              const parts = ranges
-                .map((r) => r.text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim())
-                .filter(Boolean);
-              const joined = parts.join('\n\n');
-              if (joined) {
-                const loc = buildLocation(
-                  parts.length === 1
-                    ? `PPT 选中形状 · ${joined.length} 字`
-                    : `PPT 选中 ${parts.length} 个形状 · ${joined.length} 字`,
-                );
-                return {
-                  source: loc.source,
-                  label: loc.label,
-                  text: joined,
-                };
+
+            // Visual / graphical objects (Image, Chart, Graphic, SmartArt, Diagram, Group,
+            // Freeform, Ink, Media, Model3D, Ole, or non-text shapes such as empty GeometricShape/Line/Callout).
+            const nonTextBoxShapes = selectedShapes.items.filter(
+              (sh) => String(sh.type || '') !== 'TextBox',
+            );
+            if (nonTextBoxShapes.length > 0) {
+              const targetShapes = nonTextBoxShapes;
+              const primary = targetShapes[0]!;
+              const primaryTypeLabel = getShapeTypeLabel(String(primary.type || ''));
+
+              let altText = '';
+              if (supportsPptApi('1.10') && targetShapes.length === 1) {
+                try {
+                  primary.load('altTextTitle,altTextDescription');
+                  await context.sync();
+                  const title = (primary.altTextTitle || '').trim();
+                  const desc = (primary.altTextDescription || '').trim();
+                  altText = [title, desc].filter(Boolean).join(' — ');
+                } catch {
+                  // optional metadata; never fail selection detection
+                }
               }
+
+              const source =
+                slideNum !== null
+                  ? primary.id
+                    ? `ppt:slide:${slideNum}:${primary.id}`
+                    : `ppt:slide:${slideNum}`
+                  : 'PowerPoint 选区';
+
+              const labelParts: string[] = [];
+              if (slideNum !== null) labelParts.push(`第 ${slideNum} 页`);
+              if (targetShapes.length === 1) {
+                labelParts.push(primaryTypeLabel);
+                if (primary.name && primary.name.trim()) labelParts.push(primary.name.trim());
+              } else {
+                const typeNames = Array.from(
+                  new Set(targetShapes.map((s) => getShapeTypeLabel(String(s.type || '')))),
+                );
+                labelParts.push(`${targetShapes.length} 个${typeNames.slice(0, 2).join('/')}`);
+              }
+              if (fileName) labelParts.push(fileName);
+
+              const lines: string[] = [];
+              if (targetShapes.length === 1) {
+                const wPt = Math.round(primary.width || 0);
+                const hPt = Math.round(primary.height || 0);
+                const sizePart = wPt > 0 && hPt > 0 ? `（${wPt}×${hPt} pt）` : '';
+                const namePart = primary.name?.trim() ? ` · ${primary.name.trim()}` : '';
+                const slidePart = slideNum !== null ? `第 ${slideNum} 页` : '当前页';
+                lines.push(`[PPT ${primaryTypeLabel}] ${slidePart}${namePart}${sizePart}`);
+                if (altText) {
+                  lines.push(`替代文本：${altText}`);
+                }
+              } else {
+                const slidePart = slideNum !== null ? `第 ${slideNum} 页` : '当前页';
+                const summary = targetShapes
+                  .slice(0, 5)
+                  .map((s) => {
+                    const tl = getShapeTypeLabel(String(s.type || ''));
+                    return s.name?.trim() ? `${tl}(${s.name.trim()})` : tl;
+                  })
+                  .join('、');
+                lines.push(
+                  `[PPT 选中 ${targetShapes.length} 个图形对象] ${slidePart} · ${summary}${targetShapes.length > 5 ? ' 等' : ''}`,
+                );
+              }
+
+              let minLeft = Number.POSITIVE_INFINITY;
+              let minTop = Number.POSITIVE_INFINITY;
+              let maxRight = Number.NEGATIVE_INFINITY;
+              let maxBottom = Number.NEGATIVE_INFINITY;
+              for (const s of targetShapes) {
+                const l = Number(s.left);
+                const t = Number(s.top);
+                const w = Number(s.width);
+                const h = Number(s.height);
+                if (Number.isFinite(l) && Number.isFinite(t) && w > 0 && h > 0) {
+                  minLeft = Math.min(minLeft, l);
+                  minTop = Math.min(minTop, t);
+                  maxRight = Math.max(maxRight, l + w);
+                  maxBottom = Math.max(maxBottom, t + h);
+                }
+              }
+              const boundsPt =
+                Number.isFinite(minLeft) && maxRight > minLeft && maxBottom > minTop
+                  ? {
+                      left: minLeft,
+                      top: minTop,
+                      width: maxRight - minLeft,
+                      height: maxBottom - minTop,
+                    }
+                  : undefined;
+
+              return {
+                source,
+                label: labelParts.join(' · '),
+                text: lines.join('\n'),
+                kind: 'visual' as const,
+                boundsPt,
+              };
             }
           }
 
@@ -1035,6 +1603,7 @@ export class PowerPointHostAdapter implements HostAdapter {
                 source: 'PowerPoint 选区',
                 label: labelParts.join(' · '),
                 text,
+                kind: 'text',
               });
               return;
             }
@@ -1045,6 +1614,257 @@ export class PowerPointHostAdapter implements HostAdapter {
     }
 
     return null;
+  }
+
+  async captureSelectionImages(quote: SelectionQuote): Promise<AttachmentItem[]> {
+    if (quote.kind !== 'visual') {
+      return [];
+    }
+
+    const match = /^ppt:slide:(\d+)(?::(.+))?$/.exec(quote.source || '');
+    let slideNum = match ? Number.parseInt(match[1]!, 10) : null;
+    const targetShapeId = match?.[2] || null;
+
+    interface TargetMeta {
+      id: string;
+      name: string;
+      type: string;
+      left: number;
+      top: number;
+      width: number;
+      height: number;
+      level: number;
+    }
+
+    const hasApi110 = supportsPptApi('1.10');
+    const hasApi18 = supportsPptApi('1.8');
+    const hasApi15 = supportsPptApi('1.5');
+    const hasApi14 = supportsPptApi('1.4');
+    if (!hasApi14) return [];
+
+    let targetMetas: TargetMeta[] = [];
+    let tier1Results: AttachmentItem[] = [];
+    const capturedShapeIds = new Set<string>();
+    let slidePngBase64 = '';
+
+    try {
+      await PowerPoint.run(async (context) => {
+        const slides = context.presentation.slides;
+        slides.load('items/id');
+        const selectedSlides = hasApi15 ? context.presentation.getSelectedSlides() : null;
+        if (selectedSlides) selectedSlides.load('items/id');
+        const selectedShapes = context.presentation.getSelectedShapes();
+        selectedShapes.load(
+          hasApi18
+            ? 'items/id,items/name,items/type,items/left,items/top,items/width,items/height,items/level'
+            : 'items/id,items/name,items/type,items/left,items/top,items/width,items/height',
+        );
+        await context.sync();
+
+        if (slideNum === null && selectedSlides?.items?.[0]?.id) {
+          const idx = slides.items.findIndex((s) => s.id === selectedSlides.items[0]!.id);
+          if (idx >= 0) slideNum = idx + 1;
+        }
+
+        const activeSlide =
+          slideNum !== null && slideNum >= 1 ? slides.items[slideNum - 1] : slides.items[0];
+
+        let targets: PowerPoint.Shape[] = [];
+        const selectedMatchesTarget =
+          !targetShapeId || selectedShapes.items.some((s) => s.id === targetShapeId);
+
+        if (selectedShapes.items.length > 0 && selectedMatchesTarget) {
+          targets = selectedShapes.items
+            .filter((s) => String(s.type || '') !== 'TextBox')
+            .slice(0, 3);
+        } else if (activeSlide && targetShapeId) {
+          const byId = activeSlide.shapes.getItemOrNullObject(targetShapeId);
+          byId.load(
+            hasApi18
+              ? 'isNullObject,id,name,type,left,top,width,height,level'
+              : 'isNullObject,id,name,type,left,top,width,height',
+          );
+          await context.sync();
+          if (!byId.isNullObject) {
+            targets = [byId];
+          }
+        }
+
+        if (targets.length === 0 && selectedShapes.items.length > 0) {
+          targets = selectedShapes.items.slice(0, 3);
+        }
+
+        targetMetas = targets.map((sh) => ({
+          id: String(sh.id || ''),
+          name: String(sh.name || ''),
+          type: String(sh.type || ''),
+          left: Number(sh.left || 0),
+          top: Number(sh.top || 0),
+          width: Number(sh.width || 0),
+          height: Number(sh.height || 0),
+          level: hasApi18 ? Number((sh as PowerPoint.Shape).level || 0) : 0,
+        }));
+
+        // Tier 1: PowerPointApi 1.10+ direct Shape.getImageAsBase64
+        if (hasApi110) {
+          for (const sh of targets) {
+            try {
+              let imgResult: OfficeExtension.ClientResult<string>;
+              try {
+                imgResult = sh.getImageAsBase64(
+                  buildShapeImageOptions(sh.width || 0, sh.height || 0),
+                );
+                await context.sync();
+              } catch {
+                imgResult = sh.getImageAsBase64();
+                await context.sync();
+              }
+              const base64 = stripDataUrlPrefix(imgResult.value || '');
+              if (!base64) continue;
+              const slidePrefix = slideNum !== null ? `s${slideNum}-` : '';
+              const safeName = sanitizeImageFileName(
+                sh.name || getShapeTypeLabel(String(sh.type || '')),
+              );
+                tier1Results.push({
+                  id: `att_ppt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+                  name: `ppt-${slidePrefix}${safeName}.png`,
+                  mimeType: 'image/png',
+                  dataBase64: base64,
+                  sizeBytes: estimateBase64Bytes(base64),
+                });
+                capturedShapeIds.add(String(sh.id || ''));
+            } catch {
+              // Fall through to Tier 2/3 below
+            }
+          }
+        }
+
+        // If Tier 1 didn't capture all targets and Tier 2 (PowerPointApi 1.8+) is available,
+        // render the full slide once so we can crop each shape cleanly via canvas.
+        if (tier1Results.length < targets.length && hasApi18 && activeSlide) {
+          try {
+            const slideImgRes = activeSlide.getImageAsBase64({ width: 1600 });
+            await context.sync();
+            slidePngBase64 = stripDataUrlPrefix(slideImgRes.value || '');
+          } catch {
+            slidePngBase64 = '';
+          }
+        }
+      });
+    } catch {
+      // Continue to Tier 3 OOXML extraction if we have slideNum + targetShapeId
+    }
+
+    if (tier1Results.length > 0 && tier1Results.length >= targetMetas.length) {
+      return tier1Results;
+    }
+
+    const slidePrefix = slideNum !== null ? `s${slideNum}-` : '';
+    const collected: AttachmentItem[] = [...tier1Results];
+
+    // Tier 2: PowerPointApi 1.8+ Slide.getImageAsBase64 + canvas crop to shape bounding box
+    if (slidePngBase64 && targetMetas.length > 0) {
+      const slideImg = await loadHtmlImage(`data:image/png;base64,${slidePngBase64}`);
+      if (slideImg && slideImg.naturalWidth > 0 && slideImg.naturalHeight > 0) {
+        let slideSize = inferSlideSizePtFromRatio(
+          slideImg.naturalWidth,
+          slideImg.naturalHeight,
+          this.cachedTheme,
+        );
+        if (!slideSize) {
+          const theme = await this.resolveTheme();
+          if (theme && theme.slideWidthInches > 0 && theme.slideHeightInches > 0) {
+            slideSize = {
+              widthPt: theme.slideWidthInches * 72,
+              heightPt: theme.slideHeightInches * 72,
+            };
+          }
+        }
+
+        if (slideSize && slideSize.widthPt > 0 && slideSize.heightPt > 0) {
+          for (const meta of targetMetas) {
+            const safeName = sanitizeImageFileName(meta.name || getShapeTypeLabel(meta.type));
+            const fileName = `ppt-${slidePrefix}${safeName}.png`;
+            if (capturedShapeIds.has(meta.id)) continue;
+            // Skip Tier 2 crop for nested group children (left/top may be group-relative);
+            // Tier 3 extracts the raw embedded media accurately.
+            if (meta.level > 0 && meta.type === 'Image') continue;
+            if (meta.width <= 0 || meta.height <= 0) continue;
+
+            const normBox = {
+              left: Math.max(0, meta.left / slideSize.widthPt),
+              top: Math.max(0, meta.top / slideSize.heightPt),
+              right: Math.max(0, 1 - (meta.left + meta.width) / slideSize.widthPt),
+              bottom: Math.max(0, 1 - (meta.top + meta.height) / slideSize.heightPt),
+            };
+            if (normBox.left + normBox.right >= 0.999 || normBox.top + normBox.bottom >= 0.999) {
+              continue;
+            }
+            const cropped = await cropImageRegionToPng(slidePngBase64, 'image/png', normBox, 4, 1024);
+            if (cropped) {
+              collected.push({
+                id: `att_ppt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+                name: fileName,
+                mimeType: cropped.mimeType,
+                dataBase64: cropped.dataBase64,
+                sizeBytes: estimateBase64Bytes(cropped.dataBase64),
+              });
+              capturedShapeIds.add(meta.id);
+            }
+          }
+        }
+      }
+    }
+
+    // Tier 3: Universal OOXML media extraction via getFileAsync + server JSZip parser
+    // (works even on older PowerPoint versions without PowerPointApi 1.8 / 1.10)
+    const fallbackTargets: Array<{ id?: string; name?: string; type?: string }> =
+      targetMetas.length > 0
+        ? targetMetas.filter((meta) => !capturedShapeIds.has(meta.id))
+        : targetShapeId
+          ? [{ id: targetShapeId }]
+          : [];
+
+    if (fallbackTargets.length > 0 && slideNum !== null && slideNum >= 1) {
+      try {
+        const base64Pptx = await readCurrentPptxBase64();
+        if (base64Pptx) {
+          for (const meta of fallbackTargets) {
+            try {
+              const extracted = await extractPptShapeImageApi({
+                base64Pptx,
+                slideIndex: slideNum,
+                shapeId: meta.id,
+                shapeName: meta.name,
+              });
+              if (!extracted) continue;
+              const safeName = sanitizeImageFileName(
+                meta.name || getShapeTypeLabel(meta.type) || extracted.fileName.replace(/\.[^.]+$/, ''),
+              );
+              const att = await normalizeExtractedImageToAttachment(
+                extracted,
+                `ppt-${slidePrefix}${safeName}`,
+              );
+              if (att) {
+                collected.push(att);
+              }
+            } catch {
+              // continue trying remaining targets
+            }
+          }
+        }
+      } catch {
+        // ignore getFileAsync failure if host forbids file read
+      }
+    }
+
+    if (collected.length === 0) {
+      console.warn(
+        `[ppt-bubble] 未能导出选区图片 (api1.10=${hasApi110}, api1.8=${hasApi18}, slide=${slideNum}, shape=${targetShapeId})`,
+      );
+    }
+
+    return collected;
   }
 
   subscribeSelectionChanged(onChange: () => void): () => void {
@@ -1105,8 +1925,9 @@ export class PowerPointHostAdapter implements HostAdapter {
       '2. **批量修改字体**：如果用户要求把某几页或整套 PPT 的字体改为指定字体（如「微软雅黑」/ `Microsoft YaHei`），直接调用 `ppt_apply_font`（无需重写原文，自动覆盖文本框、几何形状、组合形状与表格单元格并支持撤销）。注意：Office.js 暂不支持直接改写母版 XML 的 `fontScheme`，请直接通过 `ppt_apply_font` 把字体批量应用到目标页面的文字上，不要声称无法修改文字字体。',
       '3. **新建汇报页/图表页用原生合成引擎**：需要新增含图表、KPI 指标卡片、表格、双栏对比的高审美幻灯片时，直接调用 `ppt_generate_native_slides`——它会自动解析当前 PPT 的母版主题色板、字体与尺寸，生成 100% 原生可编辑的 PowerPoint 对象与图表！',
       '4. **AI 绘图与插图**：用户要求画图、插画、配图或把图片放到 PPT 时，直接调用 `ppt_insert_image`（若本轮已直接生成了图片，可省略 `imageId`/`prompt` 自动贴入当前页；否则传入清晰的 `prompt`、`aspectRatio` 与 `background`）。严禁用基础几何形状拼凑复杂插画，也不要只改文字而漏掉插图。',
-      '5. **表达原则**：标题坚持「结论先行（Action Title）」，每页要点控制在 3~5 条且凝练易读，避免文字堆砌。',
-      '6. **可点击页码引用**：提及特定幻灯片时请使用 `[[ppt:slide:3|第3页]]` 格式（页码从 1 开始）。',
+      '5. **图片裁剪**：用户要求裁掉图片空白边框、去白边/透明边或按比例裁剪现有图片时，直接调用 `ppt_crop_image`（Windows 桌面版默认执行原生无损裁剪 `PictureFormat.Crop`，保留画质、动画与层级）。不要声称无法裁剪图片。',
+      '6. **表达原则**：标题坚持「结论先行（Action Title）」，每页要点控制在 3~5 条且凝练易读，避免文字堆砌。',
+      '7. **可点击页码引用**：提及特定幻灯片时请使用 `[[ppt:slide:3|第3页]]` 格式（页码从 1 开始）。',
     ].join('\n');
   }
 
@@ -1151,6 +1972,11 @@ export class PowerPointHostAdapter implements HostAdapter {
           : '插入图片到';
         return `${action}${target}`;
       }
+      case 'ppt_crop_image': {
+        const target = a.slideIndex ? `第 ${String(a.slideIndex)} 页` : '当前页';
+        const modeLabel = a.mode === 'manual' ? '按比例裁剪' : '自动裁掉空白边框';
+        return `${modeLabel}：${target}${a.shapeId ? ` (${String(a.shapeId)})` : '选中图片'}`;
+      }
       default:
         return call.name;
     }
@@ -1182,6 +2008,8 @@ export class PowerPointHostAdapter implements HostAdapter {
           return await this.execDeleteSlide(call);
         case 'ppt_insert_image':
           return await this.execInsertImage(call, execContext);
+        case 'ppt_crop_image':
+          return await this.execCropImage(call);
         default:
           return {
             callId: call.id,
@@ -2125,6 +2953,367 @@ export class PowerPointHostAdapter implements HostAdapter {
         mimeType: image.mimeType,
         generatedNow,
         ...placed,
+      },
+    };
+  }
+
+  private async execCropImage(call: ToolCallRequest): Promise<ToolCallResult> {
+    const requestedSlideIdx =
+      call.args.slideIndex !== undefined ? Math.floor(Number(call.args.slideIndex)) : undefined;
+    const requestedShapeId =
+      typeof call.args.shapeId === 'string' && call.args.shapeId.trim()
+        ? call.args.shapeId.trim()
+        : undefined;
+    const mode = call.args.mode === 'manual' ? 'manual' : 'auto';
+    const paddingPt =
+      typeof call.args.paddingPt === 'number' && Number.isFinite(call.args.paddingPt)
+        ? call.args.paddingPt
+        : 6;
+    const tolerance =
+      typeof call.args.tolerance === 'number' && Number.isFinite(call.args.tolerance)
+        ? call.args.tolerance
+        : 18;
+    const bgColor =
+      typeof call.args.bgColor === 'string' && call.args.bgColor.trim()
+        ? call.args.bgColor.trim()
+        : undefined;
+    const allowReplaceFallback = Boolean(call.args.allowReplaceFallback);
+    const fileName = getOfficeDocumentFileName();
+
+    // 1. Resolve exact slideIndex & target image shape metadata
+    const targetInfo = await PowerPoint.run(async (context) => {
+      const slides = context.presentation.slides;
+      slides.load('items/id');
+      const selectedSlides = supportsPptApi('1.5') ? context.presentation.getSelectedSlides() : null;
+      if (selectedSlides) selectedSlides.load('items/id');
+      const selectedShapes = supportsPptApi('1.5') ? context.presentation.getSelectedShapes() : null;
+      if (selectedShapes) {
+        selectedShapes.load('items/id,items/name,items/type,items/left,items/top,items/width,items/height');
+      }
+      await context.sync();
+
+      let slideIdx = requestedSlideIdx;
+      if (!slideIdx || slideIdx < 1) {
+        const selSlideId = selectedSlides?.items?.[0]?.id;
+        const found = selSlideId ? slides.items.findIndex((s) => s.id === selSlideId) : -1;
+        slideIdx = found >= 0 ? found + 1 : 1;
+      }
+      if (slideIdx < 1 || slideIdx > slides.items.length) {
+        throw new Error(`页码超出范围（1~${slides.items.length}）。`);
+      }
+
+      const slide = slides.items[slideIdx - 1]!;
+      let shape: PowerPoint.Shape | null = null;
+
+      if (requestedShapeId) {
+        const byId = slide.shapes.getItemOrNullObject(requestedShapeId);
+        byId.load('isNullObject,id,name,type,left,top,width,height');
+        await context.sync();
+        if (!byId.isNullObject) {
+          shape = byId;
+        }
+      }
+      if (!shape && selectedShapes && selectedShapes.items.length > 0) {
+        shape =
+          (requestedShapeId
+            ? selectedShapes.items.find((s) => s.id === requestedShapeId)
+            : undefined) ||
+          selectedShapes.items.find((s) => String(s.type || '') === 'Image') ||
+          selectedShapes.items[0]!;
+      }
+      if (!shape) {
+        throw new Error('未找到目标图片，请先选中图片或传入正确的 slideIndex 与 shapeId。');
+      }
+
+      return {
+        slideIndex: slideIdx,
+        slideId: slide.id,
+        shapeId: String(shape.id),
+        shapeName: String(shape.name || ''),
+        shapeType: String(shape.type || ''),
+        left: Number(shape.left || 0),
+        top: Number(shape.top || 0),
+        width: Number(shape.width || 0),
+        height: Number(shape.height || 0),
+      };
+    });
+
+    if (
+      targetInfo.shapeType !== 'Image' &&
+      targetInfo.shapeType !== 'Placeholder' &&
+      targetInfo.shapeType !== ''
+    ) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: `目标对象「${targetInfo.shapeName || targetInfo.shapeId}」类型为 ${targetInfo.shapeType}，ppt_crop_image 仅支持图片对象（Image）。`,
+      };
+    }
+
+    // 2. Determine trim fractions [0..0.9] relative to currently visible picture frame
+    let crop: { left: number; top: number; right: number; bottom: number };
+    let detectedBg: string | undefined;
+    let sourceImgForFallback: { mimeType: string; dataBase64: string } | null = null;
+
+    if (mode === 'manual') {
+      const clamp = (v: unknown) => {
+        const n = Number(v ?? 0);
+        if (!Number.isFinite(n)) return 0;
+        return Math.max(0, Math.min(0.49, n));
+      };
+      crop = {
+        left: clamp(call.args.cropLeft),
+        top: clamp(call.args.cropTop),
+        right: clamp(call.args.cropRight),
+        bottom: clamp(call.args.cropBottom),
+      };
+      if (crop.left + crop.right >= 0.95 || crop.top + crop.bottom >= 0.95) {
+        return {
+          callId: call.id,
+          name: call.name,
+          ok: false,
+          error: '手动裁剪比例过大，相对两边之和须小于 0.95。',
+        };
+      }
+      if (crop.left < 0.001 && crop.top < 0.001 && crop.right < 0.001 && crop.bottom < 0.001) {
+        return {
+          callId: call.id,
+          name: call.name,
+          ok: true,
+          summary: '四边裁剪比例均为 0，未做修改。',
+        };
+      }
+    } else {
+      // Prefer raw OOXML embedded media (+ any existing srcRect crop) so detection scans
+      // pure image pixels unaffected by slide background or overlapping objects.
+      let scanImg: { mimeType: string; dataBase64: string } | null = null;
+      try {
+        const base64Pptx = await readCurrentPptxBase64();
+        if (base64Pptx) {
+          const extracted = await extractPptShapeImageApi({
+            base64Pptx,
+            slideIndex: targetInfo.slideIndex,
+            shapeId: targetInfo.shapeId,
+            shapeName: targetInfo.shapeName,
+          });
+          if (extracted?.dataBase64) {
+            if (extracted.crop) {
+              const croppedVisible = await cropImageRegionToPng(
+                stripDataUrlPrefix(extracted.dataBase64),
+                extracted.mimeType,
+                extracted.crop,
+                0,
+                1600,
+              );
+              if (croppedVisible) scanImg = croppedVisible;
+            } else {
+              scanImg = {
+                mimeType: extracted.mimeType,
+                dataBase64: stripDataUrlPrefix(extracted.dataBase64),
+              };
+            }
+          }
+        }
+      } catch {
+        scanImg = null;
+      }
+
+      if (!scanImg) {
+        const captured = await this.captureSelectionImages({
+          source: `ppt:slide:${targetInfo.slideIndex}:${targetInfo.shapeId}`,
+          label: targetInfo.shapeName || '图片',
+          text: targetInfo.shapeName || '图片',
+          kind: 'visual',
+        });
+        if (captured[0]?.dataBase64) {
+          scanImg = {
+            mimeType: captured[0].mimeType,
+            dataBase64: captured[0].dataBase64,
+          };
+        }
+      }
+
+      if (!scanImg) {
+        return {
+          callId: call.id,
+          name: call.name,
+          ok: false,
+          error: '未能读取目标图片像素以自动检测空白边框，请尝试使用 mode: "manual" 指定四边比例。',
+        };
+      }
+
+      sourceImgForFallback = scanImg;
+      const detected = await detectBlankBorderTrim(scanImg.dataBase64, scanImg.mimeType, {
+        shapeWidthPt: targetInfo.width,
+        shapeHeightPt: targetInfo.height,
+        paddingPt,
+        tolerance,
+        bgColor,
+      });
+      if (!detected.ok) {
+        return {
+          callId: call.id,
+          name: call.name,
+          ok: false,
+          error: detected.reason,
+        };
+      }
+      crop = detected.crop;
+      detectedBg = detected.detectedBg;
+
+      if (
+        crop.left < 0.005 &&
+        crop.top < 0.005 &&
+        crop.right < 0.005 &&
+        crop.bottom < 0.005
+      ) {
+        return {
+          callId: call.id,
+          name: call.name,
+          ok: true,
+          summary: `第 ${targetInfo.slideIndex} 页「${targetInfo.shapeName || targetInfo.shapeId}」四周无明显空白边框（检测背景：${detectedBg}），未做裁剪。`,
+          output: { ...targetInfo, crop, detectedBg, unchanged: true },
+        };
+      }
+    }
+
+    // 3. Default path: true native lossless Windows PowerPoint COM PictureFormat.Crop
+    const comRes = await cropPptImageComApi({
+      slideIndex: targetInfo.slideIndex,
+      shapeId: targetInfo.shapeId,
+      shapeName: targetInfo.shapeName,
+      fileName,
+      crop,
+    });
+
+    if (comRes.ok && comRes.previousCrop) {
+      this.undoStack.push({
+        kind: 'crop-com',
+        slideIndex: targetInfo.slideIndex,
+        shapeId: comRes.shapeId || targetInfo.shapeId,
+        shapeName: comRes.shapeName || targetInfo.shapeName,
+        fileName,
+        previousCrop: comRes.previousCrop,
+        label: `裁剪第 ${targetInfo.slideIndex} 页图片 (${targetInfo.shapeName || targetInfo.shapeId})`,
+      });
+      const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: true,
+        summary: `已无损裁剪第 ${targetInfo.slideIndex} 页「${targetInfo.shapeName || targetInfo.shapeId}」（左 ${pct(crop.left)}、上 ${pct(crop.top)}、右 ${pct(crop.right)}、下 ${pct(crop.bottom)}${detectedBg ? `，背景 ${detectedBg}` : ''}）`,
+        output: {
+          method: 'com-lossless',
+          slideIndex: targetInfo.slideIndex,
+          shapeId: comRes.shapeId || targetInfo.shapeId,
+          shapeName: comRes.shapeName || targetInfo.shapeName,
+          crop,
+          detectedBg,
+          previousCrop: comRes.previousCrop,
+          appliedCrop: comRes.appliedCrop,
+        },
+      };
+    }
+
+    // 4. Fallback path: canvas pixel-crop + replace via ImageCoercion (used on non-Windows hosts
+    // or when explicitly permitted via allowReplaceFallback).
+    if (!comRes.unsupported && !allowReplaceFallback) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: `原生无损 COM 裁剪失败：${comRes.error || '未知错误'}（如确认允许像素裁切并重插图片，可传 allowReplaceFallback: true）`,
+      };
+    }
+
+    if (!sourceImgForFallback) {
+      const captured = await this.captureSelectionImages({
+        source: `ppt:slide:${targetInfo.slideIndex}:${targetInfo.shapeId}`,
+        label: targetInfo.shapeName || '图片',
+        text: targetInfo.shapeName || '图片',
+        kind: 'visual',
+      });
+      if (captured[0]?.dataBase64) {
+        sourceImgForFallback = {
+          mimeType: captured[0].mimeType,
+          dataBase64: captured[0].dataBase64,
+        };
+      }
+    }
+
+    if (!sourceImgForFallback) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: `原生无损 COM 不可用，且兜底重插未能读取原图像素：${comRes.error || ''}`,
+      };
+    }
+
+    const trimmed = await cropImageRegionToPng(
+      sourceImgForFallback.dataBase64,
+      sourceImgForFallback.mimeType,
+      crop,
+      0,
+      1600,
+    );
+    if (!trimmed) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: '兜底裁切 PNG 生成失败。',
+      };
+    }
+
+    const newLeft = targetInfo.left + crop.left * targetInfo.width;
+    const newTop = targetInfo.top + crop.top * targetInfo.height;
+    const newWidth = targetInfo.width * (1 - crop.left - crop.right);
+    const newHeight = targetInfo.height * (1 - crop.top - crop.bottom);
+
+    // Insert the cropped image FIRST before deleting the original shape so a failed insert never loses data.
+    await this.placeImageOnSlide(
+      {
+        id: `crop_${Date.now().toString(36)}`,
+        mimeType: 'image/png',
+        dataBase64: trimmed.dataBase64,
+        sizeBytes: estimateBase64Bytes(trimmed.dataBase64),
+      },
+      {
+        slideIndex: targetInfo.slideIndex,
+        left: newLeft,
+        top: newTop,
+        width: newWidth,
+        height: newHeight,
+      },
+    );
+
+    await PowerPoint.run(async (context) => {
+      const slide = context.presentation.slides.getItem(targetInfo.slideId);
+      const oldShape = slide.shapes.getItemOrNullObject(targetInfo.shapeId);
+      oldShape.load('isNullObject');
+      await context.sync();
+      if (!oldShape.isNullObject) {
+        oldShape.delete();
+        await context.sync();
+      }
+    });
+
+    const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
+    return {
+      callId: call.id,
+      name: call.name,
+      ok: true,
+      summary: `已通过兜底方式裁切并原位替换第 ${targetInfo.slideIndex} 页「${targetInfo.shapeName || targetInfo.shapeId}」（左 ${pct(crop.left)}、上 ${pct(crop.top)}、右 ${pct(crop.right)}、下 ${pct(crop.bottom)}）`,
+      output: {
+        method: 'canvas-replace',
+        slideIndex: targetInfo.slideIndex,
+        shapeId: targetInfo.shapeId,
+        shapeName: targetInfo.shapeName,
+        crop,
+        detectedBg,
+        boundsPt: { left: newLeft, top: newTop, width: newWidth, height: newHeight },
       },
     };
   }

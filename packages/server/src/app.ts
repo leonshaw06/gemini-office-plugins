@@ -10,6 +10,8 @@ import type {
   ChatStreamRequest,
   OfficeHostType,
   PptBuildRequest,
+  SelectionBoundsPt,
+  SelectionKind,
   SelectionProbeEvent,
   SelectionStateSnapshot,
   SelectionSyncReason,
@@ -41,7 +43,22 @@ import {
   type SaveConversationInput,
 } from './conversations/store.js';
 import { pickLocalFolder } from './system/pickFolder.js';
-import { buildNativeSlidesBase64, parsePptxTheme } from './ooxml/pptEngine.js';
+import { applyPptCropViaCom, type PptComCropState } from './system/pptCropCom.js';
+import {
+  applyOfficeCropViaCom,
+  exportWordVisualViaCom,
+  inspectOfficeVisualSelection,
+  type ComVisualHost,
+} from './system/officeVisualCom.js';
+import {
+  buildNativeSlidesBase64,
+  extractShapeImageFromPptx,
+  parsePptxTheme,
+} from './ooxml/pptEngine.js';
+import {
+  extractExcelShapeImageFromXlsx,
+  extractWordShapeImageFromDocx,
+} from './ooxml/officeMedia.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ADDIN_DIST_DIR = path.resolve(__dirname, '..', '..', 'addin', 'dist');
@@ -120,7 +137,14 @@ export function createApp(): Hono {
     allowHeaders: ['Content-Type', 'Authorization'],
   });
   let folderPickerInFlight = false;
-  const LOCAL_ONLY_PATHS = new Set(['/api/config/key', '/api/system/pick-folder']);
+  const LOCAL_ONLY_PATHS = new Set([
+    '/api/config/key',
+    '/api/system/pick-folder',
+    '/api/ppt/crop-image-com',
+    '/api/office/visual-selection',
+    '/api/office/crop-image-com',
+    '/api/office/export-visual-com',
+  ]);
 
   const validateLocalSameOrigin = (headers: {
     fetchSite?: string;
@@ -483,6 +507,32 @@ export function createApp(): Hono {
         ? body.host
         : 'browser';
     const hasSelection = Boolean(body.hasSelection && body.text && body.text.trim().length > 0);
+    const kind: SelectionKind | undefined = hasSelection
+      ? body.kind === 'visual'
+        ? 'visual'
+        : 'text'
+      : undefined;
+    const rawBounds = body.boundsPt;
+    const boundsPt: SelectionBoundsPt | undefined =
+      hasSelection &&
+      rawBounds &&
+      typeof rawBounds.left === 'number' &&
+      typeof rawBounds.top === 'number' &&
+      typeof rawBounds.width === 'number' &&
+      typeof rawBounds.height === 'number' &&
+      Number.isFinite(rawBounds.left) &&
+      Number.isFinite(rawBounds.top) &&
+      Number.isFinite(rawBounds.width) &&
+      Number.isFinite(rawBounds.height) &&
+      rawBounds.width > 0 &&
+      rawBounds.height > 0
+        ? {
+            left: rawBounds.left,
+            top: rawBounds.top,
+            width: rawBounds.width,
+            height: rawBounds.height,
+          }
+        : undefined;
     const clientId =
       typeof body.clientId === 'string' && body.clientId.trim()
         ? body.clientId.trim().slice(0, 80)
@@ -536,6 +586,8 @@ export function createApp(): Hono {
     const snap: SelectionStateSnapshot = {
       host,
       hasSelection,
+      kind,
+      boundsPt,
       source: hasSelection ? String(body.source || '').slice(0, 200) : undefined,
       label: hasSelection ? String(body.label || '当前选区').slice(0, 120) : undefined,
       text: hasSelection ? String(body.text || '').slice(0, 12000) : undefined,
@@ -692,6 +744,7 @@ export function createApp(): Hono {
         source?: string;
         label?: string;
         text?: string;
+        kind?: string;
       };
     };
     const action: BubbleActionType =
@@ -713,17 +766,26 @@ export function createApp(): Hono {
       currentSelection.text &&
       (!targetHost || currentSelection.host === targetHost);
 
+    const inlineSelKind: SelectionKind | undefined =
+      body.selection?.kind === 'visual'
+        ? 'visual'
+        : body.selection?.kind === 'text'
+          ? 'text'
+          : undefined;
+
     const resolvedSelection = inlineSelText
       ? {
           source: String(body.selection?.source || '').slice(0, 200),
           label: String(body.selection?.label || '当前选区').slice(0, 120),
           text: inlineSelText.slice(0, 12000),
+          kind: inlineSelKind,
         }
       : selectionMatchesHost
         ? {
             source: currentSelection!.source || '',
             label: currentSelection!.label || '当前选区',
             text: currentSelection!.text!,
+            kind: currentSelection!.kind,
           }
         : undefined;
 
@@ -889,6 +951,340 @@ export function createApp(): Hono {
       const message = err instanceof Error ? err.message : String(err);
       return c.json({ ok: false, error: message }, 400);
     }
+  });
+
+  app.post('/api/ppt/extract-shape-image', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      base64Pptx?: string;
+      slideIndex?: number;
+      shapeId?: string;
+      shapeName?: string;
+    };
+    if (!body.base64Pptx || typeof body.slideIndex !== 'number') {
+      return c.json({ ok: false, error: '缺少 base64Pptx 或 slideIndex 参数' }, 400);
+    }
+    try {
+      const image = await extractShapeImageFromPptx(body.base64Pptx, {
+        slideIndex: body.slideIndex,
+        shapeId: body.shapeId,
+        shapeName: body.shapeName,
+      });
+      return c.json({ ok: true, image });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ ok: false, error: message }, 400);
+    }
+  });
+
+  app.post('/api/ppt/crop-image-com', async (c) => {
+    const denied = validateLocalSameOrigin({
+      fetchSite: c.req.header('sec-fetch-site'),
+      origin: c.req.header('origin'),
+    });
+    if (denied) {
+      return c.json({ ok: false, error: denied }, 403);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      slideIndex?: number;
+      shapeId?: string;
+      shapeName?: string;
+      fileName?: string;
+      crop?: { left?: number; top?: number; right?: number; bottom?: number };
+      restoreCrop?: Partial<PptComCropState>;
+      dryRun?: boolean;
+    };
+
+    const slideIndex =
+      typeof body.slideIndex === 'number' && Number.isFinite(body.slideIndex)
+        ? Math.floor(body.slideIndex)
+        : 0;
+    if (slideIndex < 1) {
+      return c.json({ ok: false, error: 'slideIndex 必须是 >= 1 的整数' }, 400);
+    }
+    const shapeId = typeof body.shapeId === 'string' ? body.shapeId.trim().slice(0, 64) : undefined;
+    const shapeName =
+      typeof body.shapeName === 'string' ? body.shapeName.trim().slice(0, 200) : undefined;
+    if (!shapeId && !shapeName) {
+      return c.json({ ok: false, error: '请提供 shapeId 或 shapeName' }, 400);
+    }
+    const fileName =
+      typeof body.fileName === 'string' && body.fileName.trim()
+        ? body.fileName.trim().slice(0, 260)
+        : undefined;
+
+    let validatedCrop: { left: number; top: number; right: number; bottom: number } | undefined;
+    if (body.crop) {
+      const left = Number(body.crop.left ?? 0);
+      const top = Number(body.crop.top ?? 0);
+      const right = Number(body.crop.right ?? 0);
+      const bottom = Number(body.crop.bottom ?? 0);
+      const allFinite =
+        Number.isFinite(left) &&
+        Number.isFinite(top) &&
+        Number.isFinite(right) &&
+        Number.isFinite(bottom);
+      if (
+        !allFinite ||
+        left < 0 ||
+        top < 0 ||
+        right < 0 ||
+        bottom < 0 ||
+        left > 0.9 ||
+        top > 0.9 ||
+        right > 0.9 ||
+        bottom > 0.9 ||
+        left + right >= 0.95 ||
+        top + bottom >= 0.95
+      ) {
+        return c.json(
+          { ok: false, error: 'crop 四边比例必须在 [0, 0.9] 之间，且相对两边之和小于 0.95' },
+          400,
+        );
+      }
+      validatedCrop = { left, top, right, bottom };
+    }
+
+    let validatedRestore: PptComCropState | undefined;
+    if (body.restoreCrop) {
+      const rc = body.restoreCrop;
+      const fields = [
+        rc.shapeLeft,
+        rc.shapeTop,
+        rc.shapeWidth,
+        rc.shapeHeight,
+        rc.pictureWidth,
+        rc.pictureHeight,
+        rc.pictureOffsetX,
+        rc.pictureOffsetY,
+        rc.lockAspectRatio,
+      ];
+      if (!fields.every((v) => typeof v === 'number' && Number.isFinite(v))) {
+        return c.json({ ok: false, error: 'restoreCrop 参数不完整或非有效数值' }, 400);
+      }
+      if ((rc.shapeWidth as number) <= 0 || (rc.shapeHeight as number) <= 0) {
+        return c.json({ ok: false, error: 'restoreCrop 宽高必须大于 0' }, 400);
+      }
+      validatedRestore = {
+        shapeLeft: rc.shapeLeft as number,
+        shapeTop: rc.shapeTop as number,
+        shapeWidth: rc.shapeWidth as number,
+        shapeHeight: rc.shapeHeight as number,
+        pictureWidth: rc.pictureWidth as number,
+        pictureHeight: rc.pictureHeight as number,
+        pictureOffsetX: rc.pictureOffsetX as number,
+        pictureOffsetY: rc.pictureOffsetY as number,
+        lockAspectRatio: Math.trunc(rc.lockAspectRatio as number),
+      };
+    }
+
+    if (!validatedCrop && !validatedRestore && !body.dryRun) {
+      return c.json({ ok: false, error: '缺少 crop 或 restoreCrop 参数' }, 400);
+    }
+
+    const result = await applyPptCropViaCom({
+      slideIndex,
+      shapeId,
+      shapeName,
+      fileName,
+      crop: validatedCrop,
+      restoreCrop: validatedRestore,
+      dryRun: Boolean(body.dryRun),
+    });
+
+    if (!result.ok) {
+      return c.json(result, result.unsupported ? 501 : 500);
+    }
+    return c.json(result);
+  });
+
+  app.post('/api/office/visual-selection', async (c) => {
+    const denied = validateLocalSameOrigin({
+      fetchSite: c.req.header('sec-fetch-site'),
+      origin: c.req.header('origin'),
+    });
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+
+    const body = (await c.req.json().catch(() => ({}))) as { host?: string; fileName?: string };
+    const host: ComVisualHost | null =
+      body.host === 'word' || body.host === 'excel' ? body.host : null;
+    if (!host) return c.json({ ok: false, error: 'host 必须是 word 或 excel' }, 400);
+
+    const res = await inspectOfficeVisualSelection({
+      host,
+      fileName: typeof body.fileName === 'string' ? body.fileName.trim().slice(0, 260) : undefined,
+    });
+    if (!res.ok) return c.json(res, res.unsupported ? 501 : 500);
+    return c.json(res);
+  });
+
+  app.post('/api/office/extract-visual-image', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      host?: string;
+      base64File?: string;
+      sheetName?: string;
+      shapeId?: string;
+      shapeName?: string;
+      inlineIndex?: number;
+    };
+    if (!body.base64File || (body.host !== 'word' && body.host !== 'excel')) {
+      return c.json({ ok: false, error: '缺少 host (word/excel) 或 base64File 参数' }, 400);
+    }
+    try {
+      const image =
+        body.host === 'word'
+          ? await extractWordShapeImageFromDocx(body.base64File, {
+              shapeId: body.shapeId,
+              shapeName: body.shapeName,
+              inlineIndex: body.inlineIndex,
+            })
+          : await extractExcelShapeImageFromXlsx(body.base64File, {
+              sheetName: body.sheetName,
+              shapeId: body.shapeId,
+              shapeName: body.shapeName,
+            });
+      return c.json({ ok: true, image });
+    } catch (err) {
+      return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.post('/api/office/export-visual-com', async (c) => {
+    const denied = validateLocalSameOrigin({
+      fetchSite: c.req.header('sec-fetch-site'),
+      origin: c.req.header('origin'),
+    });
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      fileName?: string;
+      shapeId?: string;
+      shapeName?: string;
+      inlineIndex?: number;
+    };
+    const res = await exportWordVisualViaCom({
+      fileName: typeof body.fileName === 'string' ? body.fileName.trim().slice(0, 260) : undefined,
+      shapeId: typeof body.shapeId === 'string' ? body.shapeId.trim().slice(0, 64) : undefined,
+      shapeName:
+        typeof body.shapeName === 'string' ? body.shapeName.trim().slice(0, 200) : undefined,
+      inlineIndex:
+        typeof body.inlineIndex === 'number' && Number.isFinite(body.inlineIndex)
+          ? Math.floor(body.inlineIndex)
+          : undefined,
+    });
+    if (!res.ok) return c.json(res, res.unsupported ? 501 : 500);
+    return c.json(res);
+  });
+
+  app.post('/api/office/crop-image-com', async (c) => {
+    const denied = validateLocalSameOrigin({
+      fetchSite: c.req.header('sec-fetch-site'),
+      origin: c.req.header('origin'),
+    });
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      host?: string;
+      fileName?: string;
+      sheetName?: string;
+      shapeId?: string;
+      shapeName?: string;
+      inlineIndex?: number;
+      crop?: { left?: number; top?: number; right?: number; bottom?: number };
+      restoreCrop?: Partial<PptComCropState>;
+      dryRun?: boolean;
+    };
+
+    const host: ComVisualHost | null =
+      body.host === 'word' || body.host === 'excel' ? body.host : null;
+    if (!host) return c.json({ ok: false, error: 'host 必须是 word 或 excel' }, 400);
+
+    let validatedCrop: { left: number; top: number; right: number; bottom: number } | undefined;
+    if (body.crop) {
+      const left = Number(body.crop.left ?? 0);
+      const top = Number(body.crop.top ?? 0);
+      const right = Number(body.crop.right ?? 0);
+      const bottom = Number(body.crop.bottom ?? 0);
+      if (
+        !Number.isFinite(left) ||
+        !Number.isFinite(top) ||
+        !Number.isFinite(right) ||
+        !Number.isFinite(bottom) ||
+        left < 0 ||
+        top < 0 ||
+        right < 0 ||
+        bottom < 0 ||
+        left > 0.9 ||
+        top > 0.9 ||
+        right > 0.9 ||
+        bottom > 0.9 ||
+        left + right >= 0.95 ||
+        top + bottom >= 0.95
+      ) {
+        return c.json(
+          { ok: false, error: 'crop 四边比例必须在 [0, 0.9] 之间，且相对两边之和小于 0.95' },
+          400,
+        );
+      }
+      validatedCrop = { left, top, right, bottom };
+    }
+
+    let validatedRestore: PptComCropState | undefined;
+    if (body.restoreCrop) {
+      const rc = body.restoreCrop;
+      const fields = [
+        rc.shapeLeft,
+        rc.shapeTop,
+        rc.shapeWidth,
+        rc.shapeHeight,
+        rc.pictureWidth,
+        rc.pictureHeight,
+        rc.pictureOffsetX,
+        rc.pictureOffsetY,
+        rc.lockAspectRatio,
+      ];
+      if (
+        !fields.every((v) => typeof v === 'number' && Number.isFinite(v)) ||
+        (rc.shapeWidth as number) <= 0 ||
+        (rc.shapeHeight as number) <= 0
+      ) {
+        return c.json({ ok: false, error: 'restoreCrop 参数无效' }, 400);
+      }
+      validatedRestore = {
+        shapeLeft: rc.shapeLeft as number,
+        shapeTop: rc.shapeTop as number,
+        shapeWidth: rc.shapeWidth as number,
+        shapeHeight: rc.shapeHeight as number,
+        pictureWidth: rc.pictureWidth as number,
+        pictureHeight: rc.pictureHeight as number,
+        pictureOffsetX: rc.pictureOffsetX as number,
+        pictureOffsetY: rc.pictureOffsetY as number,
+        lockAspectRatio: Math.trunc(rc.lockAspectRatio as number),
+      };
+    }
+
+    if (!validatedCrop && !validatedRestore && !body.dryRun) {
+      return c.json({ ok: false, error: '缺少 crop 或 restoreCrop 参数' }, 400);
+    }
+
+    const res = await applyOfficeCropViaCom({
+      host,
+      fileName: typeof body.fileName === 'string' ? body.fileName.trim().slice(0, 260) : undefined,
+      sheetName:
+        typeof body.sheetName === 'string' ? body.sheetName.trim().slice(0, 128) : undefined,
+      shapeId: typeof body.shapeId === 'string' ? body.shapeId.trim().slice(0, 64) : undefined,
+      shapeName:
+        typeof body.shapeName === 'string' ? body.shapeName.trim().slice(0, 200) : undefined,
+      inlineIndex:
+        typeof body.inlineIndex === 'number' && Number.isFinite(body.inlineIndex)
+          ? Math.floor(body.inlineIndex)
+          : undefined,
+      crop: validatedCrop,
+      restoreCrop: validatedRestore,
+      dryRun: Boolean(body.dryRun),
+    });
+    if (!res.ok) return c.json(res, res.unsupported ? 501 : 500);
+    return c.json(res);
   });
 
   // Static hosting for built Office Add-in (same-origin HTTPS in daily production mode)

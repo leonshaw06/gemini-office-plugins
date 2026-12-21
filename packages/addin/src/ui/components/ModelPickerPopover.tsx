@@ -474,7 +474,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                         }
                         className={`w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left text-[12.5px] cursor-pointer transition-colors ${
                           activeLevel
-                            ? 'bg-blue-50 font-medium text-black'
+                            ? 'bg-blue-200/70 font-medium text-black'
                             : 'text-black hover:bg-slate-100'
                         }`}
                       >
@@ -657,7 +657,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                             key={m.id}
                             className={`rounded-lg flex items-center gap-1 pr-1.5 transition-colors ${
                               isSelectedModel
-                                ? 'bg-blue-50/60 hover:bg-blue-50'
+                                ? 'bg-blue-200/70 hover:bg-blue-200/85'
                                 : 'hover:bg-slate-100'
                             }`}
                           >
@@ -695,7 +695,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                                 aria-label={`调整 ${m.id} 的思考深度`}
                                 className={`shrink-0 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md border bg-white text-[11px] leading-tight text-black cursor-pointer transition-colors ${
                                   isSelectedModel
-                                    ? 'border-blue-300 hover:bg-blue-50'
+                                    ? 'border-blue-400 hover:bg-blue-50'
                                     : 'border-slate-200 hover:bg-slate-200/70'
                                 }`}
                               >
@@ -724,10 +724,10 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                           }
                           onMouseLeave={scheduleHideSubmenu}
                           className={`rounded-lg transition-colors ${
-                            isHovered
-                              ? 'bg-slate-100'
-                              : isSelectedModel
-                                ? 'bg-blue-50/50'
+                            isSelectedModel
+                              ? 'bg-blue-200/70'
+                              : isHovered
+                                ? 'bg-slate-100'
                                 : 'hover:bg-slate-100'
                           }`}
                         >
@@ -831,11 +831,13 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                           )
                         }
                         className={`w-full px-2 py-1 rounded-md flex items-center justify-between gap-1.5 text-left text-[12px] cursor-pointer transition-colors whitespace-nowrap ${
-                          activeLevel ? 'bg-slate-100 font-medium text-black' : 'text-black hover:bg-slate-100'
+                          activeLevel
+                            ? 'bg-blue-200/70 font-medium text-black'
+                            : 'text-black hover:bg-slate-100'
                         }`}
                       >
                         <span>{SHORT_LEVEL_LABELS[lvl]}</span>
-                        {activeLevel && <Check className="w-3.5 h-3.5 text-black shrink-0" />}
+                        {activeLevel && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
                       </button>
                     );
                   })}

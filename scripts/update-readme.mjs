@@ -12,9 +12,9 @@ const END_MARKER = "<!-- AUTO:PROJECT_INDEX_END -->";
 const isCheckMode = process.argv.includes("--check");
 
 const PACKAGE_DESCRIPTIONS = {
-  "@gemini-office/shared": "共享类型定义、Citation 协议与工具契约",
-  "@gemini-office/server": "本地 HTTPS Hub、多模型网关、会话历史存储、原生目录选择、SSE 选区桥接与 PPT 合成引擎",
-  "@gemini-office/addin": "Office.js 任务窗格（React + Vite，Word/Excel/PPT 适配器、内联引用输入框、历史抽屉与托盘组件）",
+  "@gemini-office/shared": "共享类型定义、Citation 协议、模型模糊搜索与工具契约",
+  "@gemini-office/server": "本地 HTTPS Hub、多模型网关、会话历史存储、原生目录选择、SSE 选区桥接、Office 媒体提取/COM 无损裁剪与 PPT 合成引擎",
+  "@gemini-office/addin": "Office.js 任务窗格（React + Vite，Word/Excel/PPT 适配器、图像白边检测与裁剪、内联引用输入框、历史抽屉与托盘组件）",
 };
 
 const SCRIPT_DESCRIPTIONS = {

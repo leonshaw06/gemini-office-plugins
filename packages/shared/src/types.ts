@@ -234,11 +234,22 @@ export interface PromptSkill {
   recommendedMode?: PermissionMode;
 }
 
+export type SelectionKind = 'text' | 'visual';
+
+export interface SelectionBoundsPt {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
 export type SelectionSyncReason = 'init' | 'selection_event' | 'focus' | 'manual' | 'probe';
 
 export interface SelectionStateSnapshot {
   host: OfficeHostType;
   hasSelection: boolean;
+  kind?: SelectionKind;
+  boundsPt?: SelectionBoundsPt;
   source?: string;
   label?: string;
   text?: string;
@@ -285,6 +296,7 @@ export interface BubbleActionEvent {
     source: string;
     label: string;
     text: string;
+    kind?: SelectionKind;
   };
   createdAt: number;
 }

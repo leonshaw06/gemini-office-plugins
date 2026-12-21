@@ -678,3 +678,219 @@ export async function buildNativeSlidesBase64(req: PptBuildRequest): Promise<str
   }
   return base64;
 }
+
+export interface ExtractedShapeImage {
+  mimeType: string;
+  dataBase64: string;
+  fileName: string;
+  crop?: {
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+  };
+}
+
+function asArray<T>(val: T | T[] | undefined | null): T[] {
+  if (val === undefined || val === null) return [];
+  return Array.isArray(val) ? val : [val];
+}
+
+function resolveZipRelativePath(baseDir: string, target: string): string {
+  const cleaned = target.replace(/\\/g, '/').trim();
+  if (cleaned.startsWith('/')) {
+    return cleaned.replace(/^\/+/, '');
+  }
+  const segments = [...baseDir.split('/').filter(Boolean), ...cleaned.split('/')];
+  const resolved: string[] = [];
+  for (const seg of segments) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      resolved.pop();
+    } else {
+      resolved.push(seg);
+    }
+  }
+  return resolved.join('/');
+}
+
+function mimeFromMediaExt(filePath: string): string {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.bmp')) return 'image/bmp';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.tif') || lower.endsWith('.tiff')) return 'image/tiff';
+  if (lower.endsWith('.emf')) return 'image/x-emf';
+  if (lower.endsWith('.wmf')) return 'image/x-wmf';
+  return 'application/octet-stream';
+}
+
+function parseRelationshipsMap(
+  parser: XMLParser,
+  xmlText: string,
+): Map<string, string> {
+  const map = new Map<string, string>();
+  const doc = parser.parse(xmlText) as Record<string, unknown>;
+  const root = doc['Relationships'] as Record<string, unknown> | undefined;
+  const rels = asArray(root?.['Relationship'] as Record<string, unknown> | Record<string, unknown>[] | undefined);
+  for (const rel of rels) {
+    const id = typeof rel['@_Id'] === 'string' ? rel['@_Id'] : '';
+    const target = typeof rel['@_Target'] === 'string' ? rel['@_Target'] : '';
+    if (id && target) {
+      map.set(id, target);
+    }
+  }
+  return map;
+}
+
+function parseSrcRectCrop(blipFill: Record<string, unknown> | undefined): ExtractedShapeImage['crop'] {
+  const rect = blipFill?.['a:srcRect'] as Record<string, unknown> | undefined;
+  if (!rect) return undefined;
+  const toFrac = (v: unknown) => {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.min(0.9, n / 100000);
+  };
+  const left = toFrac(rect['@_l']);
+  const top = toFrac(rect['@_t']);
+  const right = toFrac(rect['@_r']);
+  const bottom = toFrac(rect['@_b']);
+  if (left === 0 && top === 0 && right === 0 && bottom === 0) return undefined;
+  if (left + right >= 0.95 || top + bottom >= 0.95) return undefined;
+  return { left, top, right, bottom };
+}
+
+interface CandidateBlip {
+  id: string;
+  name: string;
+  embedId: string;
+  crop?: ExtractedShapeImage['crop'];
+}
+
+function collectShapeBlips(container: Record<string, unknown> | undefined, out: CandidateBlip[]): void {
+  if (!container) return;
+
+  const inspectNode = (node: Record<string, unknown>, nvKey: string) => {
+    const nv = node[nvKey] as Record<string, unknown> | undefined;
+    const cNvPr = nv?.['p:cNvPr'] as Record<string, unknown> | undefined;
+    const id = cNvPr?.['@_id'] !== undefined ? String(cNvPr['@_id']) : '';
+    const name = typeof cNvPr?.['@_name'] === 'string' ? cNvPr['@_name'] : '';
+
+    const blipFill = (node['p:blipFill'] ||
+      (node['p:spPr'] as Record<string, unknown> | undefined)?.['a:blipFill']) as
+      | Record<string, unknown>
+      | undefined;
+    const blip = blipFill?.['a:blip'] as Record<string, unknown> | undefined;
+    const embedId = typeof blip?.['@_r:embed'] === 'string' ? blip['@_r:embed'] : '';
+
+    if (embedId) {
+      out.push({
+        id,
+        name,
+        embedId,
+        crop: parseSrcRectCrop(blipFill),
+      });
+    }
+  };
+
+  for (const pic of asArray(container['p:pic'] as Record<string, unknown> | Record<string, unknown>[] | undefined)) {
+    inspectNode(pic, 'p:nvPicPr');
+  }
+  for (const sp of asArray(container['p:sp'] as Record<string, unknown> | Record<string, unknown>[] | undefined)) {
+    inspectNode(sp, 'p:nvSpPr');
+  }
+  for (const cxn of asArray(container['p:cxnSp'] as Record<string, unknown> | Record<string, unknown>[] | undefined)) {
+    inspectNode(cxn, 'p:nvCxnSpPr');
+  }
+  for (const grp of asArray(container['p:grpSp'] as Record<string, unknown> | Record<string, unknown>[] | undefined)) {
+    collectShapeBlips(grp, out);
+  }
+}
+
+/**
+ * Fallback extractor for older PowerPoint versions without PowerPointApi 1.8/1.10
+ * getImageAsBase64 support: locates the embedded <a:blip> media binary for a shape
+ * on a 1-based slideIndex directly from a Base64-encoded .pptx package.
+ */
+export async function extractShapeImageFromPptx(
+  base64Pptx: string,
+  req: { slideIndex: number; shapeId?: string; shapeName?: string },
+): Promise<ExtractedShapeImage | null> {
+  const slideIdx = Math.floor(req.slideIndex);
+  if (!Number.isFinite(slideIdx) || slideIdx < 1) return null;
+
+  const buf = Buffer.from(base64Pptx, 'base64');
+  const zip = await JSZip.loadAsync(buf);
+  const parser = new XMLParser({
+    ignoreAttributes: false,
+    attributeNamePrefix: '@_',
+  });
+
+  // Resolve real slide XML path using presentation.xml + presentation.xml.rels
+  let slidePath = `ppt/slides/slide${slideIdx}.xml`;
+  const presFile = zip.file('ppt/presentation.xml');
+  const presRelsFile = zip.file('ppt/_rels/presentation.xml.rels');
+  if (presFile && presRelsFile) {
+    const presDoc = parser.parse(await presFile.async('string')) as Record<string, unknown>;
+    const pres = presDoc['p:presentation'] as Record<string, unknown> | undefined;
+    const sldIdLst = pres?.['p:sldIdLst'] as Record<string, unknown> | undefined;
+    const sldIds = asArray(
+      sldIdLst?.['p:sldId'] as Record<string, unknown> | Record<string, unknown>[] | undefined,
+    );
+    const targetSld = sldIds[slideIdx - 1];
+    const rId = typeof targetSld?.['@_r:id'] === 'string' ? targetSld['@_r:id'] : '';
+    if (rId) {
+      const presRels = parseRelationshipsMap(parser, await presRelsFile.async('string'));
+      const rawTarget = presRels.get(rId);
+      if (rawTarget) {
+        slidePath = resolveZipRelativePath('ppt', rawTarget);
+      }
+    }
+  }
+
+  const slideFile = zip.file(slidePath);
+  if (!slideFile) return null;
+  const lastSlash = slidePath.lastIndexOf('/');
+  const slideDir = lastSlash >= 0 ? slidePath.slice(0, lastSlash) : '';
+  const slideFileName = lastSlash >= 0 ? slidePath.slice(lastSlash + 1) : slidePath;
+  const relsPath = slideDir ? `${slideDir}/_rels/${slideFileName}.rels` : `_rels/${slideFileName}.rels`;
+  const slideRelsFile = zip.file(relsPath);
+  if (!slideRelsFile) return null;
+
+  const slideRels = parseRelationshipsMap(parser, await slideRelsFile.async('string'));
+  const slideDoc = parser.parse(await slideFile.async('string')) as Record<string, unknown>;
+  const sld = slideDoc['p:sld'] as Record<string, unknown> | undefined;
+  const cSld = sld?.['p:cSld'] as Record<string, unknown> | undefined;
+  const spTree = cSld?.['p:spTree'] as Record<string, unknown> | undefined;
+
+  const candidates: CandidateBlip[] = [];
+  collectShapeBlips(spTree, candidates);
+  if (candidates.length === 0) return null;
+
+  const wantId = req.shapeId ? String(req.shapeId).trim() : '';
+  const wantName = req.shapeName ? String(req.shapeName).trim() : '';
+
+  const matched =
+    (wantId ? candidates.find((c) => c.id === wantId) : undefined) ||
+    (wantName ? candidates.find((c) => c.name.trim() === wantName) : undefined);
+  if (!matched) return null;
+
+  const rawMediaTarget = slideRels.get(matched.embedId);
+  if (!rawMediaTarget) return null;
+  const mediaPath = resolveZipRelativePath(slideDir, rawMediaTarget);
+  const mediaFile = zip.file(mediaPath);
+  if (!mediaFile) return null;
+
+  const mediaBytes = await mediaFile.async('base64');
+  const mimeType = mimeFromMediaExt(mediaPath);
+  const mediaBaseName = mediaPath.split('/').pop() || 'shape.png';
+  return {
+    mimeType,
+    dataBase64: mediaBytes,
+    fileName: mediaBaseName,
+    crop: matched.crop,
+  };
+}

@@ -221,7 +221,12 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   const isStreamingRef = useRef(false);
   const activeConversationIdRef = useRef<string | null>(null);
   const handleSendRef = useRef<
-    (overrideText?: string, overrideMode?: PermissionMode, overrideQuote?: SelectionQuote) => Promise<void>
+    (
+      overrideText?: string,
+      overrideMode?: PermissionMode,
+      overrideQuote?: SelectionQuote,
+      extraAttachments?: AttachmentItem[],
+    ) => Promise<void>
   >(async () => {});
 
   const refreshContext = useCallback(async () => {
@@ -265,7 +270,12 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       options: { force?: boolean; reason: SelectionSyncReason; gestureId?: number },
     ) => {
       if (adapter.host === 'browser') return;
-      const reportKey = quote ? `1\0${quote.source}\0${quote.label}\0${quote.text}` : '0';
+      const bKey = quote?.boundsPt
+        ? `${Math.round(quote.boundsPt.left)},${Math.round(quote.boundsPt.top)},${Math.round(quote.boundsPt.width)},${Math.round(quote.boundsPt.height)}`
+        : '';
+      const reportKey = quote
+        ? `1\0${quote.kind || 'text'}\0${bKey}\0${quote.source}\0${quote.label}\0${quote.text}`
+        : '0';
       if (!options.force && lastReportedSelectionKeyRef.current === reportKey) {
         return;
       }
@@ -274,6 +284,8 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
           ? {
               host: adapter.host,
               hasSelection: true,
+              kind: quote.kind,
+              boundsPt: quote.boundsPt,
               source: quote.source,
               label: quote.label,
               text: quote.text,
@@ -323,7 +335,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
 
       void (async () => {
         try {
-          const next = await adapter.getLiveSelection!();
+          const next = await adapter.getLiveSelection!({ reason });
 
           // Report true Office selection state to Hub so the floating bubble knows when text is selected.
           // Do NOT auto-populate the composer quote; quotes are only added explicitly from the floating bubble.
@@ -661,6 +673,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
               source: ev.selection.source || `${adapter.host}:selection`,
               label: ev.selection.label || '当前选区',
               text: ev.selection.text,
+              kind: ev.selection.kind,
             }
           : null;
 
@@ -673,6 +686,24 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             // ignore if Office is transiently busy
           }
         }
+
+        let capturedImages: AttachmentItem[] = [];
+        if (resolvedQuote?.kind === 'visual' && adapter.captureSelectionImages) {
+          try {
+            capturedImages = await adapter.captureSelectionImages(resolvedQuote);
+          } catch {
+            capturedImages = [];
+          }
+        }
+
+        const appendCapturedImages = (items: AttachmentItem[]) => {
+          if (items.length === 0) return;
+          setAttachments((prev) => {
+            const existing = new Set(prev.map((a) => `${a.name}\0${a.sizeBytes}`));
+            const added = items.filter((a) => !existing.has(`${a.name}\0${a.sizeBytes}`));
+            return added.length > 0 ? [...prev, ...added] : prev;
+          });
+        };
 
         if (ev.action === 'comment') {
           const commentText = (ev.prompt || '').trim();
@@ -689,6 +720,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             updatedAt: now,
           };
           setPendingComments((prev) => [...prev, newItem]);
+          appendCapturedImages(capturedImages);
           return;
         }
 
@@ -697,16 +729,23 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             if (resolvedQuote) {
               appendPendingQuote(resolvedQuote);
             }
+            appendCapturedImages(capturedImages);
             setInputText(ev.prompt.trim());
             composerRef.current?.setText(ev.prompt.trim());
             focusComposer();
           } else {
-            await handleSendRef.current(ev.prompt.trim(), undefined, resolvedQuote || undefined);
+            await handleSendRef.current(
+              ev.prompt.trim(),
+              undefined,
+              resolvedQuote || undefined,
+              capturedImages.length > 0 ? capturedImages : undefined,
+            );
           }
         } else {
           if (resolvedQuote) {
             appendPendingQuote(resolvedQuote);
           }
+          appendCapturedImages(capturedImages);
           focusComposer();
         }
       })();
@@ -782,6 +821,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     }) => {
       try {
         if (anchor.host === 'word') {
+          if (/^word:(inline|shape):/.test(anchor.source)) return;
           const firstLine = anchor.text
             .split(/\r?\n/)
             .map((l) => l.trim())
@@ -810,6 +850,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             });
           }
         } else if (anchor.host === 'excel' && anchor.source) {
+          if (/^excel:visual:/.test(anchor.source)) return;
           await adapter.navigateToCitation({
             host: 'excel',
             kind: 'range',
@@ -887,6 +928,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     overrideText?: string,
     overrideMode?: PermissionMode,
     overrideQuote?: SelectionQuote,
+    extraAttachments?: AttachmentItem[],
   ) => {
     const isManualComposerSend = overrideText === undefined;
     const committedComments = isManualComposerSend
@@ -895,8 +937,11 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     const liveSegments = isManualComposerSend ? composerRef.current?.getSegments() || [] : [];
     const hasInlineQuotes = isManualComposerSend && liveSegments.some((s) => s.type === 'quote');
     const text = (overrideText ?? inputText).trim();
+    const attachmentsToSend: AttachmentItem[] = isManualComposerSend
+      ? [...attachments, ...(extraAttachments || [])]
+      : [...(extraAttachments || [])];
     if (
-      (!text && !hasInlineQuotes && attachments.length === 0 && committedComments.length === 0) ||
+      (!text && !hasInlineQuotes && attachmentsToSend.length === 0 && committedComments.length === 0) ||
       isStreaming
     ) {
       return;
@@ -944,7 +989,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       segments: hasInlineQuotes ? liveSegments : undefined,
       quotes: quotesToSend,
       comments: commentsToSend,
-      attachments: attachments.length > 0 ? [...attachments] : undefined,
+      attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
       createdAt: Date.now(),
     };
 
@@ -1280,16 +1325,27 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                             />
                           )}
                           {msg.attachments && msg.attachments.length > 0 && (
-                            <div className="flex flex-wrap gap-1">
-                              {msg.attachments.map((att) => (
-                                <span
-                                  key={att.id}
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/20 text-[12.5px]"
-                                >
-                                  <Paperclip className="w-3 h-3" />
-                                  <span className="truncate max-w-[160px]">{att.name}</span>
-                                </span>
-                              ))}
+                            <div className="flex flex-wrap gap-1.5">
+                              {msg.attachments.map((att) => {
+                                const isImg = att.mimeType.startsWith('image/') && Boolean(att.dataBase64);
+                                return (
+                                  <span
+                                    key={att.id}
+                                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-white/20 text-[12.5px]"
+                                  >
+                                    {isImg ? (
+                                      <img
+                                        src={`data:${att.mimeType};base64,${att.dataBase64}`}
+                                        alt={att.name}
+                                        className="w-5 h-5 rounded object-cover shrink-0 border border-white/30"
+                                      />
+                                    ) : (
+                                      <Paperclip className="w-3 h-3 shrink-0" />
+                                    )}
+                                    <span className="truncate max-w-[160px]">{att.name}</span>
+                                  </span>
+                                );
+                              })}
                             </div>
                           )}
                           {hasInlineSegments && msg.segments && msg.quotes ? (
@@ -1555,24 +1611,35 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
         {/* Attachment preview chips */}
         {attachments.length > 0 && (
           <div className="flex flex-wrap gap-1.5">
-            {attachments.map((att) => (
-              <span
-                key={att.id}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 border border-blue-300 text-[12.5px] text-black"
-              >
-                <Paperclip className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate max-w-[160px]">{att.name}</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setAttachments((prev) => prev.filter((item) => item.id !== att.id))
-                  }
-                  className="hover:text-rose-700 cursor-pointer"
+            {attachments.map((att) => {
+              const isImg = att.mimeType.startsWith('image/') && Boolean(att.dataBase64);
+              return (
+                <span
+                  key={att.id}
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-blue-50 border border-blue-300 text-[12.5px] text-black"
                 >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </span>
-            ))}
+                  {isImg ? (
+                    <img
+                      src={`data:${att.mimeType};base64,${att.dataBase64}`}
+                      alt={att.name}
+                      className="w-5 h-5 rounded object-cover shrink-0 border border-blue-200"
+                    />
+                  ) : (
+                    <Paperclip className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span className="truncate max-w-[160px]">{att.name}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAttachments((prev) => prev.filter((item) => item.id !== att.id))
+                    }
+                    className="hover:text-rose-700 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </span>
+              );
+            })}
           </div>
         )}
 
