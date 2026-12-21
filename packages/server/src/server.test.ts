@@ -961,3 +961,172 @@ test('POST /api/office COM routes enforce same-origin and validate host/crop par
   });
   assert.equal(badCrop.status, 400);
 });
+
+test('POST /api/ppt COM render/notes routes enforce same-origin and validate notes payload', async () => {
+  const app = createApp();
+  for (const ep of [
+    '/api/ppt/render-slide-com',
+    '/api/ppt/read-notes-com',
+    '/api/ppt/set-notes-com',
+  ]) {
+    const blocked = await app.request(ep, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+      body: JSON.stringify({ slideIndex: 1, notes: 'test' }),
+    });
+    assert.equal(blocked.status, 403);
+    assert.equal(blocked.headers.get('access-control-allow-origin'), null);
+
+    const crossSite = await app.request(ep, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' },
+      body: JSON.stringify({ slideIndex: 1, notes: 'test' }),
+    });
+    assert.equal(crossSite.status, 403);
+  }
+
+  const badNotes = await app.request('/api/ppt/set-notes-com', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://localhost:3443' },
+    body: JSON.stringify({ slideIndex: 1, notes: 123 }),
+  });
+  assert.equal(badNotes.status, 400);
+});
+
+test('POST /api/ppt/zorder-com enforces same-origin and validates parameters', async () => {
+  const app = createApp();
+  const blocked = await app.request('/api/ppt/zorder-com', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+    body: JSON.stringify({ slideIndex: 1, shapeId: '6', zOrder: 'SendToBack' }),
+  });
+  assert.equal(blocked.status, 403);
+  assert.equal(blocked.headers.get('access-control-allow-origin'), null);
+
+  const missingShape = await app.request('/api/ppt/zorder-com', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://localhost:3443' },
+    body: JSON.stringify({ slideIndex: 1, zOrder: 'SendToBack' }),
+  });
+  assert.equal(missingShape.status, 400);
+
+  const badCmd = await app.request('/api/ppt/zorder-com', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://localhost:3443' },
+    body: JSON.stringify({ slideIndex: 1, shapeId: '6', zOrder: 'InvalidCmd' }),
+  });
+  assert.equal(badCmd.status, 400);
+});
+
+test('conversation storage externalizes large media blobs into .media/ with dedup, hydration, and cleanup', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const {
+    compactAllConversationMedia,
+    deleteConversation,
+    getConversation,
+    saveConversation,
+  } = await import('./conversations/store.js');
+  const app = createApp();
+
+  const compactBlocked = await app.request('/api/conversations/compact-media', {
+    method: 'POST',
+    headers: { Origin: 'https://evil.example' },
+  });
+  assert.equal(compactBlocked.status, 403);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-office-media-test-'));
+  try {
+    const bigPng = Buffer.alloc(1200, 7).toString('base64');
+    const convId = 'conv_media_roundtrip_1';
+    saveConversation(
+      {
+        id: convId,
+        host: 'powerpoint',
+        model: 'test-model',
+        messages: [
+          {
+            id: 'm1',
+            role: 'user',
+            text: '看图',
+            createdAt: Date.now(),
+            attachments: [
+              { id: 'a1', name: 'a.png', mimeType: 'image/png', dataBase64: bigPng, sizeBytes: 1200 },
+            ],
+          },
+          {
+            id: 'm2',
+            role: 'assistant',
+            text: '已看图',
+            createdAt: Date.now(),
+            toolCalls: [
+              {
+                request: { id: 'tc1', name: 'ppt_render_slide', args: { slideIndex: 1 } },
+                category: 'read',
+                status: 'completed',
+                preview: '渲染',
+                result: {
+                  callId: 'tc1',
+                  name: 'ppt_render_slide',
+                  ok: true,
+                  images: [{ mimeType: 'image/png', dataBase64: bigPng, label: '第 1 页' }],
+                },
+              },
+            ],
+          },
+        ],
+      },
+      tmpDir,
+    );
+
+    // On-disk JSON should contain mediaRef instead of inline base64
+    const diskRaw = fs.readFileSync(path.join(tmpDir, `${convId}.json`), 'utf8');
+    assert.ok(diskRaw.includes('"mediaRef"'));
+    assert.equal(diskRaw.includes(bigPng.slice(0, 128)), false);
+    assert.ok(diskRaw.length < 2000);
+
+    // Identical blob written twice must deduplicate to 1 file in .media/
+    assert.equal(fs.readdirSync(path.join(tmpDir, '.media')).length, 1);
+
+    // getConversation transparently hydrates dataBase64 back identically
+    const loaded = getConversation(convId, tmpDir);
+    assert.ok(loaded);
+    assert.equal(loaded!.messages[0]?.attachments?.[0]?.dataBase64, bigPng);
+    assert.equal(loaded!.messages[1]?.toolCalls?.[0]?.result?.images?.[0]?.dataBase64, bigPng);
+
+    // Legacy inline JSON gets compacted cleanly
+    const legacyId = 'conv_media_legacy_1';
+    fs.writeFileSync(
+      path.join(tmpDir, `${legacyId}.json`),
+      JSON.stringify({
+        id: legacyId,
+        host: 'word',
+        messages: [
+          {
+            id: 'l1',
+            role: 'assistant',
+            text: 'legacy',
+            createdAt: Date.now(),
+            generatedImages: [
+              { id: 'g1', mimeType: 'image/png', dataBase64: bigPng, sizeBytes: 1200 },
+            ],
+          },
+        ],
+      }),
+      'utf8',
+    );
+    const compactStats = compactAllConversationMedia(tmpDir);
+    assert.equal(compactStats.compactedFiles, 1);
+    assert.ok(compactStats.savedBytes > 1000);
+    assert.equal(getConversation(legacyId, tmpDir)?.messages[0]?.generatedImages?.[0]?.dataBase64, bigPng);
+
+    // Deleting both conversations prunes orphaned .media file
+    assert.equal(deleteConversation(convId, tmpDir), true);
+    assert.equal(fs.readdirSync(path.join(tmpDir, '.media')).length, 1);
+    assert.equal(deleteConversation(legacyId, tmpDir), true);
+    assert.equal(fs.readdirSync(path.join(tmpDir, '.media')).length, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

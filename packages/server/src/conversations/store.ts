@@ -10,6 +10,164 @@ import type {
 import { getConversationsDir } from '../config/store.js';
 
 const CONVERSATION_ID_RE = /^[a-zA-Z0-9_-]{4,80}$/;
+const MEDIA_DIR_NAME = '.media';
+const MEDIA_REF_RE = /^[a-f0-9]{64}\.(png|jpg|webp|gif|pdf|bin)$/;
+const MIN_OFFLOAD_BASE64_LEN = 256;
+
+interface MediaSlot {
+  mimeType: string;
+  dataBase64: string;
+  mediaRef?: string;
+}
+
+function getMediaDir(dir: string): string {
+  return path.join(dir, MEDIA_DIR_NAME);
+}
+
+function mimeToExt(mimeType: string): 'png' | 'jpg' | 'webp' | 'gif' | 'pdf' | 'bin' {
+  const m = (mimeType || '').toLowerCase().trim();
+  if (m === 'image/png') return 'png';
+  if (m === 'image/jpeg' || m === 'image/jpg') return 'jpg';
+  if (m === 'image/webp') return 'webp';
+  if (m === 'image/gif') return 'gif';
+  if (m === 'application/pdf') return 'pdf';
+  return 'bin';
+}
+
+function resolveSafeMediaPath(dir: string, mediaRef: string): string | null {
+  if (!MEDIA_REF_RE.test(mediaRef)) return null;
+  const mediaDir = path.resolve(getMediaDir(dir));
+  const target = path.resolve(mediaDir, mediaRef);
+  if (!target.startsWith(`${mediaDir}${path.sep}`)) return null;
+  return target;
+}
+
+function forEachMediaSlot(messages: UIMessage[], visitor: (slot: MediaSlot) => void): void {
+  for (const msg of messages) {
+    if (Array.isArray(msg.attachments)) {
+      for (const att of msg.attachments) {
+        if (att && typeof att === 'object') visitor(att as MediaSlot);
+      }
+    }
+    if (Array.isArray(msg.generatedImages)) {
+      for (const img of msg.generatedImages) {
+        if (img && typeof img === 'object') visitor(img as MediaSlot);
+      }
+    }
+    if (Array.isArray(msg.toolCalls)) {
+      for (const tc of msg.toolCalls) {
+        const imgs = tc?.result?.images;
+        if (Array.isArray(imgs)) {
+          for (const img of imgs) {
+            if (img && typeof img === 'object') visitor(img as MediaSlot);
+          }
+        }
+      }
+    }
+  }
+}
+
+function offloadMessagesMedia(dir: string, messages: UIMessage[]): {
+  messages: UIMessage[];
+  offloadedCount: number;
+  createdFiles: number;
+} {
+  const cloned = structuredClone(messages);
+  let offloadedCount = 0;
+  let createdFiles = 0;
+
+  forEachMediaSlot(cloned, (slot) => {
+    const raw = typeof slot.dataBase64 === 'string' ? slot.dataBase64.replace(/\s+/g, '') : '';
+    if (!raw || raw.length < MIN_OFFLOAD_BASE64_LEN) return;
+    const buf = Buffer.from(raw, 'base64');
+    if (buf.length === 0) return;
+
+    const hash = crypto.createHash('sha256').update(buf).digest('hex');
+    const ext = mimeToExt(slot.mimeType);
+    const ref = `${hash}.${ext}`;
+    const target = resolveSafeMediaPath(dir, ref);
+    if (!target) return;
+
+    const mediaDir = getMediaDir(dir);
+    fs.mkdirSync(mediaDir, { recursive: true });
+    if (!fs.existsSync(target)) {
+      const tmp = `${target}.${crypto.randomUUID().slice(0, 6)}.tmp`;
+      fs.writeFileSync(tmp, buf);
+      fs.renameSync(tmp, target);
+      createdFiles += 1;
+    }
+    slot.mediaRef = ref;
+    slot.dataBase64 = '';
+    offloadedCount += 1;
+  });
+
+  return { messages: cloned, offloadedCount, createdFiles };
+}
+
+function hydrateMessagesMedia(dir: string, messages: UIMessage[]): UIMessage[] {
+  forEachMediaSlot(messages, (slot) => {
+    if (slot.dataBase64 && slot.dataBase64.length > 0) return;
+    if (!slot.mediaRef) return;
+    const target = resolveSafeMediaPath(dir, slot.mediaRef);
+    if (!target || !fs.existsSync(target)) return;
+    try {
+      slot.dataBase64 = fs.readFileSync(target).toString('base64');
+    } catch {
+      // Leave empty if unreadable so one missing blob does not break history loading
+    }
+  });
+  return messages;
+}
+
+function pruneUnreferencedMedia(dir: string): number {
+  const mediaDir = getMediaDir(dir);
+  if (!fs.existsSync(mediaDir)) return 0;
+
+  const referenced = new Set<string>();
+  let entries: string[] = [];
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return 0;
+  }
+
+  for (const entry of entries) {
+    if (!entry.endsWith('.json')) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(dir, entry), 'utf8')) as Partial<ConversationRecord>;
+      if (!parsed || !Array.isArray(parsed.messages)) continue;
+      forEachMediaSlot(parsed.messages as UIMessage[], (slot) => {
+        if (slot.mediaRef && MEDIA_REF_RE.test(slot.mediaRef)) {
+          referenced.add(slot.mediaRef);
+        }
+      });
+    } catch {
+      // Abort pruning if any conversation JSON cannot be parsed safely
+      return 0;
+    }
+  }
+
+  let removed = 0;
+  let mediaFiles: string[] = [];
+  try {
+    mediaFiles = fs.readdirSync(mediaDir);
+  } catch {
+    return 0;
+  }
+
+  for (const file of mediaFiles) {
+    if (!MEDIA_REF_RE.test(file) || referenced.has(file)) continue;
+    const target = resolveSafeMediaPath(dir, file);
+    if (!target) continue;
+    try {
+      fs.unlinkSync(target);
+      removed += 1;
+    } catch {
+      // ignore transient delete errors
+    }
+  }
+  return removed;
+}
 
 let cachedDir: string | null = null;
 let summaryCache: Map<string, ConversationSummary> | null = null;
@@ -116,9 +274,9 @@ export function listConversations(opts?: {
   return { dir, conversations: items };
 }
 
-export function getConversation(id: string): ConversationRecord | undefined {
+export function getConversation(id: string, overrideDir?: string): ConversationRecord | undefined {
   if (!isValidConversationId(id)) return undefined;
-  const dir = getConversationsDir();
+  const dir = overrideDir ? path.resolve(overrideDir) : getConversationsDir();
   const filePath = getConversationFilePath(dir, id);
   if (!fs.existsSync(filePath)) return undefined;
 
@@ -134,7 +292,7 @@ export function getConversation(id: string): ConversationRecord | undefined {
       model: typeof parsed.model === 'string' ? parsed.model : undefined,
       createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : Date.now(),
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
-      messages: parsed.messages as UIMessage[],
+      messages: hydrateMessagesMedia(dir, parsed.messages as UIMessage[]),
     };
   } catch {
     return undefined;
@@ -149,8 +307,11 @@ export interface SaveConversationInput {
   messages: UIMessage[];
 }
 
-export function saveConversation(input: SaveConversationInput): ConversationRecord {
-  const dir = getConversationsDir();
+export function saveConversation(
+  input: SaveConversationInput,
+  overrideDir?: string,
+): ConversationRecord {
+  const dir = overrideDir ? path.resolve(overrideDir) : getConversationsDir();
   const id = input.id || `conv_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 6)}`;
   if (!isValidConversationId(id)) {
     throw new Error('无效的会话 ID');
@@ -161,7 +322,8 @@ export function saveConversation(input: SaveConversationInput): ConversationReco
   const existing = cache.get(id);
   const now = Date.now();
 
-  const record: ConversationRecord = {
+  const { messages: storedMessages } = offloadMessagesMedia(dir, input.messages);
+  const recordForDisk: ConversationRecord = {
     id,
     title: input.title?.trim() || existing?.title || deriveConversationTitle(input.messages),
     host: input.host || existing?.host || 'browser',
@@ -169,21 +331,118 @@ export function saveConversation(input: SaveConversationInput): ConversationReco
     model: input.model ?? existing?.model,
     createdAt: existing?.createdAt ?? (input.messages[0]?.createdAt || now),
     updatedAt: now,
-    messages: input.messages,
+    messages: storedMessages,
   };
 
   const filePath = getConversationFilePath(dir, id);
   const tmpPath = `${filePath}.${crypto.randomUUID().slice(0, 6)}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(record, null, 2), 'utf8');
+  fs.writeFileSync(tmpPath, JSON.stringify(recordForDisk, null, 2), 'utf8');
   fs.renameSync(tmpPath, filePath);
 
-  cache.set(id, toSummary(record));
-  return record;
+  const publicRecord: ConversationRecord = {
+    ...recordForDisk,
+    messages: input.messages,
+  };
+  cache.set(id, toSummary(publicRecord));
+  return publicRecord;
 }
 
-export function deleteConversation(id: string): boolean {
+export interface CompactMediaResult {
+  dir: string;
+  scannedFiles: number;
+  compactedFiles: number;
+  bytesBefore: number;
+  bytesAfter: number;
+  savedBytes: number;
+  mediaFilesCreated: number;
+  mediaFilesPruned: number;
+}
+
+export function compactAllConversationMedia(overrideDir?: string): CompactMediaResult {
+  const dir = overrideDir ? path.resolve(overrideDir) : getConversationsDir();
+  if (!fs.existsSync(dir)) {
+    return {
+      dir,
+      scannedFiles: 0,
+      compactedFiles: 0,
+      bytesBefore: 0,
+      bytesAfter: 0,
+      savedBytes: 0,
+      mediaFilesCreated: 0,
+      mediaFilesPruned: 0,
+    };
+  }
+
+  let entries: string[] = [];
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    entries = [];
+  }
+
+  let scannedFiles = 0;
+  let compactedFiles = 0;
+  let bytesBefore = 0;
+  let bytesAfter = 0;
+  let mediaFilesCreated = 0;
+
+  for (const entry of entries) {
+    if (!entry.endsWith('.json')) continue;
+    const id = entry.slice(0, -5);
+    if (!isValidConversationId(id)) continue;
+    const filePath = path.join(dir, entry);
+    let raw: string;
+    try {
+      raw = fs.readFileSync(filePath, 'utf8');
+    } catch {
+      continue;
+    }
+    const beforeSize = Buffer.byteLength(raw, 'utf8');
+    scannedFiles += 1;
+    bytesBefore += beforeSize;
+
+    let parsed: Partial<ConversationRecord>;
+    try {
+      parsed = JSON.parse(raw) as Partial<ConversationRecord>;
+    } catch {
+      bytesAfter += beforeSize;
+      continue;
+    }
+    if (!parsed || !Array.isArray(parsed.messages)) {
+      bytesAfter += beforeSize;
+      continue;
+    }
+
+    const res = offloadMessagesMedia(dir, parsed.messages as UIMessage[]);
+    mediaFilesCreated += res.createdFiles;
+    if (res.offloadedCount > 0) {
+      const updatedJson = JSON.stringify({ ...parsed, messages: res.messages }, null, 2);
+      const tmpPath = `${filePath}.${crypto.randomUUID().slice(0, 6)}.tmp`;
+      fs.writeFileSync(tmpPath, updatedJson, 'utf8');
+      fs.renameSync(tmpPath, filePath);
+      bytesAfter += Buffer.byteLength(updatedJson, 'utf8');
+      compactedFiles += 1;
+    } else {
+      bytesAfter += beforeSize;
+    }
+  }
+
+  const mediaFilesPruned = pruneUnreferencedMedia(dir);
+  return {
+    dir,
+    scannedFiles,
+    compactedFiles,
+    bytesBefore,
+    bytesAfter,
+    savedBytes: Math.max(0, bytesBefore - bytesAfter),
+    mediaFilesCreated,
+    mediaFilesPruned,
+  };
+}
+
+export function deleteConversation(id: string, overrideDir?: string): boolean {
   if (!isValidConversationId(id)) return false;
-  const dir = getConversationsDir();
+  const dir = overrideDir ? path.resolve(overrideDir) : getConversationsDir();
   const filePath = getConversationFilePath(dir, id);
   const cache = ensureSummaryCache(dir);
   let removed = false;
@@ -193,6 +452,9 @@ export function deleteConversation(id: string): boolean {
   }
   if (cache.delete(id)) {
     removed = true;
+  }
+  if (removed) {
+    pruneUnreferencedMedia(dir);
   }
   return removed;
 }

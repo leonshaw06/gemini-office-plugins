@@ -1,6 +1,7 @@
 import type {
   AttachmentItem,
   CitationTarget,
+  GeneratedImageItem,
   SelectionSyncReason,
   ToolCallRequest,
   ToolCallResult,
@@ -10,6 +11,7 @@ import {
   cropOfficeImageComApi,
   exportWordVisualComApi,
   extractOfficeVisualImageApi,
+  generateImageApi,
   inspectOfficeVisualSelectionApi,
   type PptComCropState,
 } from '../../core/api';
@@ -17,6 +19,7 @@ import {
   cropImageRegionToPng,
   detectBlankBorderTrim,
   estimateBase64Bytes,
+  loadHtmlImage,
   normalizeExtractedImageToAttachment,
   sanitizeImageFileName,
   stripDataUrlPrefix,
@@ -28,6 +31,7 @@ import {
   type HostAdapter,
   type HostContextSnapshot,
   type SelectionQuote,
+  type ToolExecutionContext,
   type UndoCapability,
 } from '../../core/hostAdapter';
 
@@ -327,6 +331,117 @@ const WORD_TOOLS: ToolDefinition[] = [
       },
     },
   },
+  {
+    name: 'word_edit_table',
+    description:
+      '编辑文档中已有的原生 Word 表格（需要 WordApi 1.3+）：支持批量修改单元格文本（set_cells，默认启用修订模式）、在开头或末尾增行/增列（add_rows / add_columns）以及删除指定行/列（delete_rows / delete_columns）。建议先调用 word_read_tables 确认 tableIndex 和行列索引。',
+    category: 'write',
+    host: 'word',
+    parameters: {
+      type: 'object',
+      properties: {
+        tableIndex: {
+          type: 'integer',
+          description: '目标表格的 0-based 索引（与 word_read_tables 返回一致）',
+        },
+        action: {
+          type: 'string',
+          enum: ['set_cells', 'add_rows', 'add_columns', 'delete_rows', 'delete_columns'],
+          description: '表格操作类型',
+        },
+        cells: {
+          type: 'array',
+          description: 'set_cells 必填：要修改的单元格列表（行列均为 0-based）',
+          items: {
+            type: 'object',
+            properties: {
+              row: { type: 'integer', description: '0-based 行索引' },
+              col: { type: 'integer', description: '0-based 列索引' },
+              text: { type: 'string', description: '写入的新文本' },
+            },
+            required: ['row', 'col', 'text'],
+          },
+        },
+        location: {
+          type: 'string',
+          enum: ['start', 'end'],
+          description: 'add_rows / add_columns 的插入位置（默认 end）',
+        },
+        count: {
+          type: 'integer',
+          description: '增删行数或列数（默认 1，上限 50）',
+        },
+        values: {
+          type: 'array',
+          description: '可选：add_rows / add_columns 时同时填入的二维字符串数组',
+          items: {
+            type: 'array',
+            items: { type: 'string' },
+          },
+        },
+        startIndex: {
+          type: 'integer',
+          description: 'delete_rows / delete_columns 必填：起始 0-based 行/列索引',
+        },
+        trackChanges: {
+          type: 'boolean',
+          description: 'set_cells 时是否开启原生修订模式（默认 true）',
+        },
+      },
+      required: ['tableIndex', 'action'],
+    },
+  },
+  {
+    name: 'word_insert_image',
+    description:
+      '向 Word 文档插入图片（支持本轮/本对话刚生成的图片、用户上传的图片，或直接按 prompt 调用 AI 绘图后插入）。自动保持原图比例、WebP 自动转 PNG，支持插入到文档末尾、当前选区或指定段落后，并可选附带图注。',
+    category: 'write',
+    host: 'word',
+    parameters: {
+      type: 'object',
+      properties: {
+        imageId: {
+          type: 'string',
+          description: '可选：已生成/已上传图片 ID（省略则优先使用本轮刚生成的图片）',
+        },
+        prompt: {
+          type: 'string',
+          description: '可选：若尚无图片，提供绘图提示词（中英文均可），自动生成并插入',
+        },
+        aspectRatio: {
+          type: 'string',
+          enum: ['1:1', '4:3', '3:4', '16:9', '9:16', '3:2', '2:3'],
+          description: '可选：新生成图片的宽高比',
+        },
+        background: {
+          type: 'string',
+          enum: ['transparent', 'opaque'],
+          description: '可选：背景模式（默认 opaque）',
+        },
+        location: {
+          type: 'string',
+          enum: ['end', 'selection', 'after_paragraph'],
+          description: '插入位置（默认 end）',
+        },
+        paragraphIndex: {
+          type: 'integer',
+          description: '当 location 为 after_paragraph 时必填（0-based 段落索引）',
+        },
+        widthPt: {
+          type: 'number',
+          description: '可选：图片宽度 (pt，默认自适应不超过 420 pt)',
+        },
+        heightPt: {
+          type: 'number',
+          description: '可选：图片高度 (pt，仅填一项时自动等比缩放)',
+        },
+        caption: {
+          type: 'string',
+          description: '可选：插入在图片正下方的图注文字',
+        },
+      },
+    },
+  },
 ];
 
 async function withTrackedChanges<T>(
@@ -380,6 +495,33 @@ export class WordHostAdapter implements HostAdapter {
   getUndoState(): UndoCapability {
     const top = this.undoStack[this.undoStack.length - 1];
     return top ? { canUndo: true, label: `回退 ${top.label}` } : { canUndo: false };
+  }
+
+  getUndoDepth(): number {
+    return this.undoStack.length;
+  }
+
+  async undoToDepth(
+    targetDepth: number,
+  ): Promise<{ ok: boolean; undoneCount: number; message: string }> {
+    const safeTarget = Math.max(0, Math.floor(targetDepth));
+    let undoneCount = 0;
+    while (this.undoStack.length > safeTarget) {
+      const res = await this.undoLastMutation();
+      if (!res.ok) {
+        return {
+          ok: false,
+          undoneCount,
+          message: `已回退 ${undoneCount} 步，后续回退失败：${res.message}`,
+        };
+      }
+      undoneCount += 1;
+    }
+    return {
+      ok: true,
+      undoneCount,
+      message: undoneCount > 0 ? `已回滚本轮 ${undoneCount} 步修改` : '无可回滚记录',
+    };
   }
 
   async undoLastMutation(): Promise<{ ok: boolean; message: string }> {
@@ -768,8 +910,9 @@ export class WordHostAdapter implements HostAdapter {
       '1. 修改正文时优先调用 `word_propose_edit` 并保持 `trackChanges: true`，以 Word 原生红线修订（Tracked Changes）形式提交建议，让用户可逐条接受或拒绝。',
       '2. 局部改词优先用 `operation: "replace_text"`（配合 `paragraphIndex` 与精确 `searchText`），避免整段重写导致原有加粗/斜体/编号样式丢失。',
       '3. 审阅风险条款或学术批注时，可同时结合 `word_add_comment` 留评与 `word_propose_edit` 给修改案。',
-      '4. **图片裁剪**：用户要求裁掉 Word 图片空白边框、去白边/透明边或按比例裁剪现有图片时，直接调用 `word_crop_image`（Windows 桌面版通过 Word COM `PictureFormat.Crop` 执行原生无损裁剪，支持撤销）。',
-      '5. 在总结和答复中请务必附带可点击段落引用，例如 `[[word:p:5|第6段]]` 或 `[[word:search:违约责任|违约条款]]`。',
+      '4. **图片插图与裁剪**：插入配图或 AI 生成插画时调用 `word_insert_image`；要求裁掉 Word 图片空白边框、去白边/透明边或按比例裁剪现有图片时，直接调用 `word_crop_image`（Windows 桌面版通过 Word COM `PictureFormat.Crop` 执行原生无损裁剪，支持撤销）。',
+      '5. **表格编辑**：修改文档中现有表格的单元格、增删行列时先调 `word_read_tables` 确认索引，再调用 `word_edit_table`（勿重复插入整张新表替代局部编辑）。',
+      '6. 在总结和答复中请务必附带可点击段落引用，例如 `[[word:p:5|第6段]]` 或 `[[word:search:违约责任|违约条款]]`。',
     ].join('\n');
   }
 
@@ -818,12 +961,27 @@ export class WordHostAdapter implements HostAdapter {
         return a.action === 'accept' ? '批量接受修订记录' : '批量拒绝修订记录';
       case 'word_crop_image':
         return a.mode === 'manual' ? '按比例无损裁剪 Word 图片' : '自动裁掉 Word 图片空白边框';
+      case 'word_edit_table':
+        return `编辑第 ${Number(a.tableIndex ?? 0) + 1} 张 Word 表格 (${String(a.action || '')})`;
+      case 'word_insert_image': {
+        const target =
+          a.location === 'selection'
+            ? '当前选区'
+            : a.location === 'after_paragraph'
+              ? `第 ${Number(a.paragraphIndex ?? 0) + 1} 段后`
+              : '文档末尾';
+        const verb = typeof a.prompt === 'string' && a.prompt.trim() && !a.imageId ? '生成并插入图片到' : '插入图片到';
+        return `${verb}${target}`;
+      }
       default:
         return call.name;
     }
   }
 
-  async executeTool(call: ToolCallRequest): Promise<ToolCallResult> {
+  async executeTool(
+    call: ToolCallRequest,
+    execContext?: ToolExecutionContext,
+  ): Promise<ToolCallResult> {
     try {
       switch (call.name) {
         case 'word_get_outline':
@@ -850,6 +1008,10 @@ export class WordHostAdapter implements HostAdapter {
           return await this.execResolveTrackedChanges(call);
         case 'word_crop_image':
           return await this.execCropImage(call);
+        case 'word_edit_table':
+          return await this.execEditTable(call);
+        case 'word_insert_image':
+          return await this.execInsertImage(call, execContext);
         default:
           return {
             callId: call.id,
@@ -1442,6 +1604,328 @@ export class WordHostAdapter implements HostAdapter {
       ok: true,
       summary: `已${action === 'accept' ? '接受' : '拒绝'} ${count} 条修订`,
       output: { action, handledCount: count },
+    };
+  }
+
+  private async execEditTable(call: ToolCallRequest): Promise<ToolCallResult> {
+    if (!supportsWordApi('1.3')) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: '当前 Word 版本不支持 WordApi 1.3 表格编辑接口。',
+      };
+    }
+
+    const tableIndex = Math.floor(Number(call.args.tableIndex));
+    if (!Number.isFinite(tableIndex) || tableIndex < 0) {
+      return { callId: call.id, name: call.name, ok: false, error: 'tableIndex 必须是 >= 0 的整数' };
+    }
+    const action = String(call.args.action || '');
+    const trackChanges = call.args.trackChanges !== false;
+
+    const result = await Word.run(async (context) => {
+      const tables = context.document.body.tables;
+      tables.load('items/rowCount');
+      await context.sync();
+      const table = tables.items[tableIndex];
+      if (!table) {
+        throw new Error(`表格索引 ${tableIndex} 越界（共 ${tables.items.length} 张表格）`);
+      }
+
+      if (action === 'set_cells') {
+        const rawCells = Array.isArray(call.args.cells) ? call.args.cells : [];
+        if (rawCells.length === 0) {
+          throw new Error('set_cells 必须提供非空 cells 数组');
+        }
+        table.load('values,rowCount');
+        await context.sync();
+        const existingValues = table.values || [];
+        const trackedRes = await withTrackedChanges(context, trackChanges, async () => {
+          let updated = 0;
+          for (const item of rawCells) {
+            const c = item as { row?: number; col?: number; text?: unknown };
+            const r = Math.floor(Number(c.row));
+            const col = Math.floor(Number(c.col));
+            if (!Number.isFinite(r) || !Number.isFinite(col) || r < 0 || col < 0) {
+              throw new Error(`单元格索引无效：row=${c.row}, col=${c.col}`);
+            }
+            if (r >= table.rowCount) {
+              throw new Error(`行索引 ${r} 越界（共 ${table.rowCount} 行）`);
+            }
+            const colCount = existingValues[r]?.length ?? 0;
+            if (colCount > 0 && col >= colCount) {
+              throw new Error(`第 ${r} 行列索引 ${col} 越界（共 ${colCount} 列）`);
+            }
+            const cell = table.getCell(r, col);
+            cell.body.insertText(String(c.text ?? ''), Word.InsertLocation.replace);
+            updated += 1;
+          }
+          await context.sync();
+          return updated;
+        });
+        return {
+          summary: `已更新第 ${tableIndex + 1} 张表格的 ${trackedRes.value} 个单元格${trackedRes.tracked ? '（修订模式）' : ''}`,
+          output: { tableIndex, action, updatedCells: trackedRes.value, trackedChangesApplied: trackedRes.tracked },
+        };
+      }
+
+      if (action === 'add_rows' || action === 'add_columns') {
+        const loc = call.args.location === 'start' ? Word.InsertLocation.start : Word.InsertLocation.end;
+        const count = Math.max(1, Math.min(50, Math.floor(Number(call.args.count ?? 1))));
+        const rawVals = Array.isArray(call.args.values)
+          ? (call.args.values as unknown[][]).map((row) =>
+              Array.isArray(row) ? row.map((v) => String(v ?? '')) : [String(row ?? '')],
+            )
+          : undefined;
+        table.load('values,rowCount');
+        await context.sync();
+        const existingCols = table.values?.[0]?.length ?? 0;
+
+        if (action === 'add_rows') {
+          const normalized =
+            rawVals && rawVals.length > 0
+              ? rawVals.slice(0, count).map((r) => {
+                  const padded = [...r];
+                  if (existingCols > 0) {
+                    while (padded.length < existingCols) padded.push('');
+                    return padded.slice(0, existingCols);
+                  }
+                  return padded;
+                })
+              : undefined;
+          table.addRows(loc, count, normalized);
+          await context.sync();
+          return {
+            summary: `已在第 ${tableIndex + 1} 张表格${loc === Word.InsertLocation.start ? '开头' : '末尾'}新增 ${count} 行`,
+            output: { tableIndex, action, location: loc, count },
+          };
+        } else {
+          const normalized =
+            rawVals && rawVals.length > 0
+              ? rawVals.slice(0, table.rowCount).map((r) => {
+                  const padded = [...r];
+                  while (padded.length < count) padded.push('');
+                  return padded.slice(0, count);
+                })
+              : undefined;
+          table.addColumns(loc, count, normalized);
+          await context.sync();
+          return {
+            summary: `已在第 ${tableIndex + 1} 张表格${loc === Word.InsertLocation.start ? '开头' : '末尾'}新增 ${count} 列`,
+            output: { tableIndex, action, location: loc, count },
+          };
+        }
+      }
+
+      if (action === 'delete_rows' || action === 'delete_columns') {
+        const startIndex = Math.floor(Number(call.args.startIndex));
+        if (!Number.isFinite(startIndex) || startIndex < 0) {
+          throw new Error(`${action} 必须提供 >= 0 的 startIndex`);
+        }
+        const count = Math.max(1, Math.min(50, Math.floor(Number(call.args.count ?? 1))));
+        table.load('values,rowCount');
+        await context.sync();
+
+        if (action === 'delete_rows') {
+          if (startIndex >= table.rowCount) {
+            throw new Error(`startIndex ${startIndex} 越界（共 ${table.rowCount} 行）`);
+          }
+          table.deleteRows(startIndex, count);
+          await context.sync();
+          return {
+            summary: `已删除第 ${tableIndex + 1} 张表格自第 ${startIndex + 1} 行起的 ${count} 行`,
+            output: { tableIndex, action, startIndex, count },
+          };
+        } else {
+          const colCount = table.values?.[0]?.length ?? 0;
+          if (colCount > 0 && startIndex >= colCount) {
+            throw new Error(`startIndex ${startIndex} 越界（共 ${colCount} 列）`);
+          }
+          table.deleteColumns(startIndex, count);
+          await context.sync();
+          return {
+            summary: `已删除第 ${tableIndex + 1} 张表格自第 ${startIndex + 1} 列起的 ${count} 列`,
+            output: { tableIndex, action, startIndex, count },
+          };
+        }
+      }
+
+      throw new Error(`不支持的表格操作: ${action}`);
+    });
+
+    return {
+      callId: call.id,
+      name: call.name,
+      ok: true,
+      summary: result.summary,
+      output: result.output,
+    };
+  }
+
+  private async execInsertImage(
+    call: ToolCallRequest,
+    execContext?: ToolExecutionContext,
+  ): Promise<ToolCallResult> {
+    const requestedImageId =
+      typeof call.args.imageId === 'string' && call.args.imageId.trim()
+        ? call.args.imageId.trim()
+        : undefined;
+    const prompt =
+      typeof call.args.prompt === 'string' && call.args.prompt.trim()
+        ? call.args.prompt.trim()
+        : undefined;
+    const aspectRatio =
+      typeof call.args.aspectRatio === 'string' && call.args.aspectRatio.trim()
+        ? call.args.aspectRatio.trim()
+        : undefined;
+    const background =
+      call.args.background === 'transparent' || call.args.background === 'opaque'
+        ? call.args.background
+        : undefined;
+
+    let image: GeneratedImageItem | undefined;
+    let generatedNow = false;
+    if (requestedImageId) {
+      image = execContext?.resolveImage(requestedImageId);
+      if (!image) {
+        return {
+          callId: call.id,
+          name: call.name,
+          ok: false,
+          error: `未找到 imageId「${requestedImageId}」对应的图片。`,
+        };
+      }
+    } else {
+      image = execContext?.getUninsertedTurnImage();
+      if (!image && prompt) {
+        const res = await generateImageApi({
+          prompt,
+          providerId: execContext?.providerId,
+          model: execContext?.model,
+          aspectRatio,
+          background,
+        });
+        image = res.image;
+        generatedNow = true;
+        execContext?.registerGeneratedImage(image);
+      } else if (!image) {
+        image = execContext?.resolveImage(undefined);
+      }
+    }
+
+    if (!image) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: '没有可插入的图片。请先生成/上传图片，或在调用 word_insert_image 时提供 prompt 参数。',
+      };
+    }
+
+    let base64 = stripDataUrlPrefix(image.dataBase64);
+    let mimeType = (image.mimeType || 'image/png').toLowerCase();
+    let naturalWidth = 1024;
+    let naturalHeight = 1024;
+
+    const loaded = await loadHtmlImage(`data:${mimeType};base64,${base64}`);
+    if (loaded && loaded.naturalWidth > 0 && loaded.naturalHeight > 0) {
+      naturalWidth = loaded.naturalWidth;
+      naturalHeight = loaded.naturalHeight;
+    }
+
+    // Word insertInlinePictureFromBase64 supports PNG/JPEG reliably; convert WebP/others to PNG
+    if (mimeType !== 'image/png' && mimeType !== 'image/jpeg' && mimeType !== 'image/jpg') {
+      const converted = await cropImageRegionToPng(
+        base64,
+        mimeType,
+        { left: 0, top: 0, right: 0, bottom: 0 },
+        0,
+        1920,
+      );
+      if (converted) {
+        base64 = converted.dataBase64;
+        mimeType = converted.mimeType;
+      }
+    }
+
+    const reqW =
+      typeof call.args.widthPt === 'number' && Number.isFinite(call.args.widthPt) && call.args.widthPt > 0
+        ? call.args.widthPt
+        : undefined;
+    const reqH =
+      typeof call.args.heightPt === 'number' && Number.isFinite(call.args.heightPt) && call.args.heightPt > 0
+        ? call.args.heightPt
+        : undefined;
+    const ratio = naturalHeight > 0 ? naturalWidth / naturalHeight : 1;
+    let targetW: number;
+    let targetH: number;
+    if (reqW !== undefined && reqH !== undefined) {
+      targetW = reqW;
+      targetH = reqH;
+    } else if (reqW !== undefined) {
+      targetW = reqW;
+      targetH = Math.round((reqW / ratio) * 10) / 10;
+    } else if (reqH !== undefined) {
+      targetH = reqH;
+      targetW = Math.round(reqH * ratio * 10) / 10;
+    } else {
+      targetW = Math.min(420, Math.max(120, Math.round(naturalWidth * 0.75)));
+      targetH = Math.round((targetW / ratio) * 10) / 10;
+    }
+
+    const location = String(call.args.location || 'end');
+    const paragraphIndex =
+      call.args.paragraphIndex !== undefined ? Math.floor(Number(call.args.paragraphIndex)) : undefined;
+    const caption = typeof call.args.caption === 'string' ? call.args.caption.trim() : '';
+
+    await Word.run(async (context) => {
+      let pic: Word.InlinePicture;
+      let anchorPara: Word.Paragraph | null = null;
+
+      if (location === 'selection') {
+        pic = context.document.getSelection().insertInlinePictureFromBase64(base64, Word.InsertLocation.replace);
+      } else if (location === 'after_paragraph' && paragraphIndex !== undefined) {
+        const paras = context.document.body.paragraphs;
+        paras.load('items');
+        await context.sync();
+        const targetPara = paras.items[paragraphIndex];
+        if (!targetPara) throw new Error(`段落索引 ${paragraphIndex} 越界（共 ${paras.items.length} 段）`);
+        anchorPara = targetPara.insertParagraph('', Word.InsertLocation.after);
+        pic = anchorPara.insertInlinePictureFromBase64(base64, Word.InsertLocation.start);
+      } else {
+        anchorPara = context.document.body.insertParagraph('', Word.InsertLocation.end);
+        pic = anchorPara.insertInlinePictureFromBase64(base64, Word.InsertLocation.start);
+      }
+
+      pic.width = targetW;
+      pic.height = targetH;
+      if (anchorPara && caption) {
+        anchorPara.alignment = Word.Alignment.centered;
+        const capPara = anchorPara.insertParagraph(caption, Word.InsertLocation.after);
+        capPara.alignment = Word.Alignment.centered;
+        capPara.font.size = 10;
+        capPara.font.italic = true;
+      }
+      await context.sync();
+    });
+
+    execContext?.markImageInserted(image.id);
+    return {
+      callId: call.id,
+      name: call.name,
+      ok: true,
+      summary: `已${generatedNow ? '生成并' : ''}插入图片到 Word（${Math.round(targetW)}×${Math.round(targetH)} pt）`,
+      output: {
+        imageId: image.id,
+        mimeType,
+        generatedNow,
+        location,
+        paragraphIndex,
+        widthPt: targetW,
+        heightPt: targetH,
+        caption: caption || undefined,
+      },
     };
   }
 

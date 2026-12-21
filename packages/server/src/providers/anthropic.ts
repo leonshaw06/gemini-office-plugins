@@ -90,14 +90,39 @@ function toAnthropicMessages(messages: WireMessage[]) {
     }
 
     if (msg.role === 'tool' && msg.toolResults) {
-      const blocks = msg.toolResults.map((res) => ({
-        type: 'tool_result',
-        tool_use_id: res.callId,
-        is_error: !res.ok,
-        content: JSON.stringify(
+      const blocks = msg.toolResults.map((res) => {
+        const jsonText = JSON.stringify(
           res.ok ? { ok: true, result: res.output ?? 'ok' } : { ok: false, error: res.error },
-        ),
-      }));
+        );
+        const validImages =
+          res.ok && res.images
+            ? res.images.filter((img) => img.dataBase64 && img.mimeType)
+            : [];
+        if (validImages.length > 0) {
+          return {
+            type: 'tool_result',
+            tool_use_id: res.callId,
+            is_error: false,
+            content: [
+              { type: 'text', text: jsonText },
+              ...validImages.map((img) => ({
+                type: 'image',
+                source: {
+                  type: 'base64',
+                  media_type: img.mimeType,
+                  data: img.dataBase64,
+                },
+              })),
+            ],
+          };
+        }
+        return {
+          type: 'tool_result',
+          tool_use_id: res.callId,
+          is_error: !res.ok,
+          content: jsonText,
+        };
+      });
       out.push({ role: 'user', content: blocks });
     }
   }

@@ -14,6 +14,10 @@ import {
   extractPptShapeImageApi,
   generateImageApi,
   parsePptThemeApi,
+  readPptNotesComApi,
+  renderPptSlideComApi,
+  setPptNotesComApi,
+  setPptShapeZOrderComApi,
   type PptComCropState,
 } from '../../core/api';
 import {
@@ -150,6 +154,32 @@ type PptUndoSnapshot =
       shapeName?: string;
       fileName?: string;
       previousCrop: PptComCropState;
+      label: string;
+    }
+  | {
+      kind: 'transform';
+      slideId: string;
+      shapeId: string;
+      previousLeft: number;
+      previousTop: number;
+      previousWidth: number;
+      previousHeight: number;
+      label: string;
+    }
+  | {
+      kind: 'notes-com';
+      slideIndex: number;
+      fileName?: string;
+      previousNotes: string;
+      label: string;
+    }
+  | {
+      kind: 'zorder-com';
+      slideIndex: number;
+      shapeId: string;
+      shapeName?: string;
+      fileName?: string;
+      previousZOrderPosition: number;
       label: string;
     };
 
@@ -580,6 +610,96 @@ const PPT_TOOLS: ToolDefinition[] = [
           description: '可选：当 COM 不可用时是否允许像素裁切重插兜底（非 Windows 平台默认启用）',
         },
       },
+    },
+  },
+  {
+    name: 'ppt_render_slide',
+    description:
+      '【视觉闭环自检】将指定幻灯片导出为 PNG 截图并回传给多模态模型查看（Windows 桌面版通过 PowerPoint COM Slide.Export 实现）。新建或修改页面排版、移动缩放元素、插图或裁剪后，强烈建议调用此工具目视检查文字溢出、元素重叠、对齐与配色对比度，发现问题立即修正。',
+    category: 'read',
+    host: 'powerpoint',
+    parameters: {
+      type: 'object',
+      properties: {
+        slideIndex: {
+          type: 'integer',
+          description: '可选：1-based 目标页码（省略则导出当前选中/激活页）',
+        },
+        widthPx: {
+          type: 'integer',
+          description: '可选：导出宽度像素（默认 1280，范围 320~1920，高度自动按页面比例计算）',
+        },
+      },
+    },
+  },
+  {
+    name: 'ppt_read_notes',
+    description: '读取指定幻灯片（1-based）现有的演讲者备注（Speaker Notes）。Windows 桌面版通过 PowerPoint COM 读取。',
+    category: 'read',
+    host: 'powerpoint',
+    parameters: {
+      type: 'object',
+      properties: {
+        slideIndex: {
+          type: 'integer',
+          description: '可选：1-based 页码（省略则读取当前选中页）',
+        },
+      },
+    },
+  },
+  {
+    name: 'ppt_set_notes',
+    description: '向指定幻灯片（1-based）写入或追加演讲者备注（Speaker Notes），自动记录回滚快照。Windows 桌面版通过 PowerPoint COM 写入。',
+    category: 'write',
+    host: 'powerpoint',
+    parameters: {
+      type: 'object',
+      properties: {
+        slideIndex: {
+          type: 'integer',
+          description: '可选：1-based 页码（省略则为当前选中页）',
+        },
+        notes: {
+          type: 'string',
+          description: '演讲者备注内容（多段用 \\n 分隔；传空字符串可清空备注）',
+        },
+        mode: {
+          type: 'string',
+          enum: ['replace', 'append'],
+          description: '可选：replace 覆盖原备注（默认）；append 在现有备注后换行追加',
+        },
+      },
+      required: ['notes'],
+    },
+  },
+  {
+    name: 'ppt_move_resize_shape',
+    description:
+      '调整现有幻灯片上指定形状的位置（left/top）、尺寸（width/height，单位 pt，16:9 为 960×540 pt）以及图层前后顺序（zOrder，需要 PowerPointApi 1.8+）。自动记录几何位置回滚快照。',
+    category: 'write',
+    host: 'powerpoint',
+    parameters: {
+      type: 'object',
+      properties: {
+        slideIndex: {
+          type: 'integer',
+          description: '可选：1-based 目标页码（省略为当前选中页）',
+        },
+        shapeId: {
+          type: 'string',
+          description: '从 ppt_read_slide 获取的目标形状 ID',
+        },
+        left: { type: 'number', description: '可选：新的左边距 (pt)' },
+        top: { type: 'number', description: '可选：新的上边距 (pt)' },
+        width: { type: 'number', description: '可选：新的宽度 (pt，必须 > 0)' },
+        height: { type: 'number', description: '可选：新的高度 (pt，必须 > 0)' },
+        zOrder: {
+          type: 'string',
+          enum: ['BringToFront', 'BringForward', 'SendBackward', 'SendToBack'],
+          description: '可选：调整图层叠放顺序',
+        },
+      },
+      required: ['shapeId'],
     },
   },
 ];
@@ -1287,6 +1407,33 @@ export class PowerPointHostAdapter implements HostAdapter {
     return top ? { canUndo: true, label: `回退 ${top.label}` } : { canUndo: false };
   }
 
+  getUndoDepth(): number {
+    return this.undoStack.length;
+  }
+
+  async undoToDepth(
+    targetDepth: number,
+  ): Promise<{ ok: boolean; undoneCount: number; message: string }> {
+    const safeTarget = Math.max(0, Math.floor(targetDepth));
+    let undoneCount = 0;
+    while (this.undoStack.length > safeTarget) {
+      const res = await this.undoLastMutation();
+      if (!res.ok) {
+        return {
+          ok: false,
+          undoneCount,
+          message: `已回退 ${undoneCount} 步，后续回退失败：${res.message}`,
+        };
+      }
+      undoneCount += 1;
+    }
+    return {
+      ok: true,
+      undoneCount,
+      message: undoneCount > 0 ? `已回滚本轮 ${undoneCount} 步修改` : '无可回滚记录',
+    };
+  }
+
   async undoLastMutation(): Promise<{ ok: boolean; message: string }> {
     const snap = this.undoStack.pop();
     if (!snap) return { ok: false, message: '暂无可回退的 PPT 修改' };
@@ -1306,8 +1453,49 @@ export class PowerPointHostAdapter implements HostAdapter {
       }
       return { ok: true, message: `已回退 ${snap.label}` };
     }
+    if (snap.kind === 'notes-com') {
+      const res = await setPptNotesComApi({
+        slideIndex: snap.slideIndex,
+        fileName: snap.fileName,
+        notes: snap.previousNotes,
+        mode: 'replace',
+      });
+      if (!res.ok) {
+        return {
+          ok: false,
+          message: `回退演讲备注失败：${res.error || 'COM 恢复失败'}`,
+        };
+      }
+      return { ok: true, message: `已回退 ${snap.label}` };
+    }
+    if (snap.kind === 'zorder-com') {
+      const res = await setPptShapeZOrderComApi({
+        slideIndex: snap.slideIndex,
+        shapeId: snap.shapeId,
+        shapeName: snap.shapeName,
+        fileName: snap.fileName,
+        restoreZOrderPosition: snap.previousZOrderPosition,
+      });
+      if (!res.ok) {
+        return {
+          ok: false,
+          message: `回退图层顺序失败：${res.error || 'COM 恢复失败'}`,
+        };
+      }
+      return { ok: true, message: `已回退 ${snap.label}` };
+    }
     try {
       await PowerPoint.run(async (context) => {
+        if (snap.kind === 'transform') {
+          const slide = context.presentation.slides.getItem(snap.slideId);
+          const shape = slide.shapes.getItem(snap.shapeId);
+          shape.left = snap.previousLeft;
+          shape.top = snap.previousTop;
+          shape.width = snap.previousWidth;
+          shape.height = snap.previousHeight;
+          await context.sync();
+          return;
+        }
         if (snap.kind === 'text') {
           const slide = context.presentation.slides.getItem(snap.slideId);
           const shape = slide.shapes.getItem(snap.shapeId);
@@ -1926,8 +2114,10 @@ export class PowerPointHostAdapter implements HostAdapter {
       '3. **新建汇报页/图表页用原生合成引擎**：需要新增含图表、KPI 指标卡片、表格、双栏对比的高审美幻灯片时，直接调用 `ppt_generate_native_slides`——它会自动解析当前 PPT 的母版主题色板、字体与尺寸，生成 100% 原生可编辑的 PowerPoint 对象与图表！',
       '4. **AI 绘图与插图**：用户要求画图、插画、配图或把图片放到 PPT 时，直接调用 `ppt_insert_image`（若本轮已直接生成了图片，可省略 `imageId`/`prompt` 自动贴入当前页；否则传入清晰的 `prompt`、`aspectRatio` 与 `background`）。严禁用基础几何形状拼凑复杂插画，也不要只改文字而漏掉插图。',
       '5. **图片裁剪**：用户要求裁掉图片空白边框、去白边/透明边或按比例裁剪现有图片时，直接调用 `ppt_crop_image`（Windows 桌面版默认执行原生无损裁剪 `PictureFormat.Crop`，保留画质、动画与层级）。不要声称无法裁剪图片。',
-      '6. **表达原则**：标题坚持「结论先行（Action Title）」，每页要点控制在 3~5 条且凝练易读，避免文字堆砌。',
-      '7. **可点击页码引用**：提及特定幻灯片时请使用 `[[ppt:slide:3|第3页]]` 格式（页码从 1 开始）。',
+      '6. **视觉自检闭环**：新建页面、批量调整排版、移动缩放元素（`ppt_move_resize_shape`）或插图裁剪后，可调用 `ppt_render_slide` 导出当前页 PNG 亲自目视检查文字是否溢出、元素是否重叠遮挡、对齐与对比度是否美观，如有问题立即修正。',
+      '7. **演讲者备注**：需要查看或撰写/修改已有幻灯片的演讲备注时，直接调用 `ppt_read_notes` 与 `ppt_set_notes`（支持撤销）。',
+      '8. **表达原则**：标题坚持「结论先行（Action Title）」，每页要点控制在 3~5 条且凝练易读，避免文字堆砌。',
+      '9. **可点击页码引用**：提及特定幻灯片时请使用 `[[ppt:slide:3|第3页]]` 格式（页码从 1 开始）。',
     ].join('\n');
   }
 
@@ -1977,6 +2167,14 @@ export class PowerPointHostAdapter implements HostAdapter {
         const modeLabel = a.mode === 'manual' ? '按比例裁剪' : '自动裁掉空白边框';
         return `${modeLabel}：${target}${a.shapeId ? ` (${String(a.shapeId)})` : '选中图片'}`;
       }
+      case 'ppt_render_slide':
+        return a.slideIndex ? `渲染第 ${String(a.slideIndex)} 页预览截图` : '渲染当前页预览截图';
+      case 'ppt_read_notes':
+        return a.slideIndex ? `读取第 ${String(a.slideIndex)} 页演讲备注` : '读取当前页演讲备注';
+      case 'ppt_set_notes':
+        return `${a.mode === 'append' ? '追加' : '写入'}第 ${String(a.slideIndex || '当前')} 页演讲备注`;
+      case 'ppt_move_resize_shape':
+        return `调整第 ${String(a.slideIndex || '当前')} 页形状位置/尺寸/层级 (${String(a.shapeId || '')})`;
       default:
         return call.name;
     }
@@ -2010,6 +2208,14 @@ export class PowerPointHostAdapter implements HostAdapter {
           return await this.execInsertImage(call, execContext);
         case 'ppt_crop_image':
           return await this.execCropImage(call);
+        case 'ppt_render_slide':
+          return await this.execRenderSlide(call);
+        case 'ppt_read_notes':
+          return await this.execReadNotes(call);
+        case 'ppt_set_notes':
+          return await this.execSetNotes(call);
+        case 'ppt_move_resize_shape':
+          return await this.execMoveResizeShape(call);
         default:
           return {
             callId: call.id,
@@ -2954,6 +3160,379 @@ export class PowerPointHostAdapter implements HostAdapter {
         generatedNow,
         ...placed,
       },
+    };
+  }
+
+  private async execRenderSlide(call: ToolCallRequest): Promise<ToolCallResult> {
+    const fileName = getOfficeDocumentFileName();
+    let slideIndex =
+      call.args.slideIndex !== undefined ? Math.floor(Number(call.args.slideIndex)) : undefined;
+    if (slideIndex !== undefined && (!Number.isFinite(slideIndex) || slideIndex < 1)) {
+      return { callId: call.id, name: call.name, ok: false, error: 'slideIndex 必须是 >= 1 的整数' };
+    }
+    if (slideIndex === undefined && supportsPptApi('1.5')) {
+      try {
+        slideIndex = await PowerPoint.run(async (context) => {
+          const selected = context.presentation.getSelectedSlides();
+          const all = context.presentation.slides;
+          selected.load('items/id');
+          all.load('items/id');
+          await context.sync();
+          const targetId = selected.items[0]?.id;
+          if (!targetId) return undefined;
+          const idx = all.items.findIndex((s) => s.id === targetId);
+          return idx >= 0 ? idx + 1 : undefined;
+        });
+      } catch {
+        // Let COM resolve the active slide
+      }
+    }
+    const widthPx =
+      typeof call.args.widthPx === 'number' && Number.isFinite(call.args.widthPx)
+        ? Math.max(320, Math.min(1920, Math.round(call.args.widthPx)))
+        : 1280;
+
+    const res = await renderPptSlideComApi({ slideIndex, fileName, widthPx });
+    if (!res.ok || !res.dataBase64) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: `渲染幻灯片预览失败：${res.error || '未知错误'}`,
+      };
+    }
+
+    const actualIndex = res.slideIndex || slideIndex || 1;
+    const label = `第 ${actualIndex} 页预览（${res.widthPx}×${res.heightPx}）`;
+    return {
+      callId: call.id,
+      name: call.name,
+      ok: true,
+      summary: `已导出第 ${actualIndex} 页渲染图（${res.widthPx}×${res.heightPx}px），请目视检查排版`,
+      output: {
+        slideIndex: actualIndex,
+        slideCount: res.slideCount,
+        widthPx: res.widthPx,
+        heightPx: res.heightPx,
+        mimeType: res.mimeType || 'image/png',
+      },
+      images: [
+        {
+          mimeType: res.mimeType || 'image/png',
+          dataBase64: res.dataBase64,
+          label,
+          widthPx: res.widthPx,
+          heightPx: res.heightPx,
+        },
+      ],
+    };
+  }
+
+  private async resolveActiveOrGivenSlideIndex(rawArg: unknown): Promise<number | undefined> {
+    if (rawArg !== undefined && rawArg !== null && String(rawArg).trim() !== '') {
+      const n = Math.floor(Number(rawArg));
+      if (!Number.isFinite(n) || n < 1) {
+        throw new Error('slideIndex 必须是 >= 1 的整数');
+      }
+      return n;
+    }
+    if (supportsPptApi('1.5')) {
+      try {
+        return await PowerPoint.run(async (context) => {
+          const selected = context.presentation.getSelectedSlides();
+          const all = context.presentation.slides;
+          selected.load('items/id');
+          all.load('items/id');
+          await context.sync();
+          const targetId = selected.items[0]?.id;
+          if (!targetId) return undefined;
+          const idx = all.items.findIndex((s) => s.id === targetId);
+          return idx >= 0 ? idx + 1 : undefined;
+        });
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+
+  private async execReadNotes(call: ToolCallRequest): Promise<ToolCallResult> {
+    const fileName = getOfficeDocumentFileName();
+    const slideIndex = await this.resolveActiveOrGivenSlideIndex(call.args.slideIndex);
+    const res = await readPptNotesComApi({ slideIndex, fileName });
+    if (!res.ok) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: `读取演讲备注失败：${res.error || '未知错误'}`,
+      };
+    }
+    const idx = res.slideIndex || slideIndex || 1;
+    const notes = res.notes || '';
+    return {
+      callId: call.id,
+      name: call.name,
+      ok: true,
+      summary: notes.trim()
+        ? `已读取第 ${idx} 页演讲备注（${notes.trim().length} 字）`
+        : `第 ${idx} 页当前暂无演讲备注`,
+      output: {
+        slideIndex: idx,
+        slideCount: res.slideCount,
+        hasNotes: Boolean(res.hasNotes),
+        notes,
+      },
+    };
+  }
+
+  private async execSetNotes(call: ToolCallRequest): Promise<ToolCallResult> {
+    if (typeof call.args.notes !== 'string') {
+      return { callId: call.id, name: call.name, ok: false, error: 'notes 必须是字符串' };
+    }
+    const fileName = getOfficeDocumentFileName();
+    const slideIndex = await this.resolveActiveOrGivenSlideIndex(call.args.slideIndex);
+    const mode = call.args.mode === 'append' ? 'append' : 'replace';
+    const res = await setPptNotesComApi({
+      slideIndex,
+      fileName,
+      notes: call.args.notes,
+      mode,
+    });
+    if (!res.ok) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: `写入演讲备注失败：${res.error || '未知错误'}`,
+      };
+    }
+    const idx = res.slideIndex || slideIndex || 1;
+    if (typeof res.previousNotes === 'string') {
+      this.undoStack.push({
+        kind: 'notes-com',
+        slideIndex: idx,
+        fileName,
+        previousNotes: res.previousNotes,
+        label: `第 ${idx} 页演讲备注`,
+      });
+      if (this.undoStack.length > 20) this.undoStack.shift();
+    }
+    const finalNotes = res.notes ?? call.args.notes;
+    return {
+      callId: call.id,
+      name: call.name,
+      ok: true,
+      summary: finalNotes.trim()
+        ? `已${mode === 'append' ? '追加' : '更新'}第 ${idx} 页演讲备注（${finalNotes.trim().length} 字）`
+        : `已清空第 ${idx} 页演讲备注`,
+      output: {
+        slideIndex: idx,
+        mode,
+        notes: finalNotes,
+      },
+    };
+  }
+
+  private async execMoveResizeShape(call: ToolCallRequest): Promise<ToolCallResult> {
+    const shapeId = String(call.args.shapeId || '').trim();
+    if (!shapeId) {
+      return { callId: call.id, name: call.name, ok: false, error: '缺少必填参数 shapeId' };
+    }
+    const left = typeof call.args.left === 'number' && Number.isFinite(call.args.left) ? call.args.left : undefined;
+    const top = typeof call.args.top === 'number' && Number.isFinite(call.args.top) ? call.args.top : undefined;
+    const width =
+      typeof call.args.width === 'number' && Number.isFinite(call.args.width) ? call.args.width : undefined;
+    const height =
+      typeof call.args.height === 'number' && Number.isFinite(call.args.height) ? call.args.height : undefined;
+    const zOrderRaw = typeof call.args.zOrder === 'string' ? call.args.zOrder.trim() : '';
+    const validZOrder =
+      zOrderRaw === 'BringToFront' ||
+      zOrderRaw === 'BringForward' ||
+      zOrderRaw === 'SendBackward' ||
+      zOrderRaw === 'SendToBack'
+        ? zOrderRaw
+        : undefined;
+
+    if (width !== undefined && width <= 0) {
+      return { callId: call.id, name: call.name, ok: false, error: 'width 必须大于 0' };
+    }
+    if (height !== undefined && height <= 0) {
+      return { callId: call.id, name: call.name, ok: false, error: 'height 必须大于 0' };
+    }
+    if (
+      left === undefined &&
+      top === undefined &&
+      width === undefined &&
+      height === undefined &&
+      !validZOrder
+    ) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: '请至少指定 left、top、width、height 或 zOrder 中的一项',
+      };
+    }
+
+    const slideIndexArg =
+      call.args.slideIndex !== undefined ? Math.floor(Number(call.args.slideIndex)) : undefined;
+
+    const out = await PowerPoint.run(async (context) => {
+      const slides = context.presentation.slides;
+      slides.load('items/id');
+      let targetSlideId: string | undefined;
+      let resolvedSlideIndex = slideIndexArg;
+
+      if (slideIndexArg === undefined && supportsPptApi('1.5')) {
+        const selected = context.presentation.getSelectedSlides();
+        selected.load('items/id');
+        await context.sync();
+        targetSlideId = selected.items[0]?.id;
+        if (targetSlideId) {
+          const idx = slides.items.findIndex((s) => s.id === targetSlideId);
+          if (idx >= 0) resolvedSlideIndex = idx + 1;
+        }
+      } else {
+        await context.sync();
+      }
+
+      if (!targetSlideId) {
+        const idx = (slideIndexArg ?? 1) - 1;
+        if (idx < 0 || idx >= slides.items.length) {
+          throw new Error(`页码 ${slideIndexArg ?? 1} 越界（共 ${slides.items.length} 页）`);
+        }
+        targetSlideId = slides.items[idx]!.id;
+        resolvedSlideIndex = idx + 1;
+      }
+
+      const slide = slides.getItem(targetSlideId);
+      const shape = slide.shapes.getItem(shapeId);
+      shape.load('id,name,left,top,width,height');
+      await context.sync();
+
+      const prev = {
+        left: shape.left,
+        top: shape.top,
+        width: shape.width,
+        height: shape.height,
+      };
+
+      const geometryChanged =
+        left !== undefined || top !== undefined || width !== undefined || height !== undefined;
+      if (geometryChanged) {
+        this.undoStack.push({
+          kind: 'transform',
+          slideId: targetSlideId,
+          shapeId: shape.id,
+          previousLeft: prev.left,
+          previousTop: prev.top,
+          previousWidth: prev.width,
+          previousHeight: prev.height,
+          label: `第 ${resolvedSlideIndex ?? 1} 页形状位置/尺寸 (${shape.name || shape.id})`,
+        });
+        if (this.undoStack.length > 20) this.undoStack.shift();
+      }
+
+      if (left !== undefined) shape.left = left;
+      if (top !== undefined) shape.top = top;
+      if (width !== undefined) shape.width = width;
+      if (height !== undefined) shape.height = height;
+
+      let zOrderApplied = false;
+      let zOrderMethod: 'office-js' | 'com' | undefined;
+      let zOrderNote: string | undefined;
+      if (validZOrder && supportsPptApi('1.8')) {
+        shape.setZOrder(validZOrder);
+        zOrderApplied = true;
+        zOrderMethod = 'office-js';
+      }
+
+      await context.sync();
+      shape.load('left,top,width,height');
+      await context.sync();
+
+      return {
+        slideIndex: resolvedSlideIndex ?? 1,
+        shapeId: shape.id,
+        shapeName: shape.name,
+        previous: prev,
+        current: {
+          left: Math.round(shape.left * 100) / 100,
+          top: Math.round(shape.top * 100) / 100,
+          width: Math.round(shape.width * 100) / 100,
+          height: Math.round(shape.height * 100) / 100,
+        },
+        zOrderApplied,
+        zOrderMethod,
+        zOrder: validZOrder,
+        zOrderNote,
+        previousZOrderPosition: undefined as number | undefined,
+        currentZOrderPosition: undefined as number | undefined,
+      };
+    });
+
+    // Windows desktop fallback when PowerPoint build is below PowerPointApi 1.8
+    if (validZOrder && !out.zOrderApplied) {
+      const fileName = getOfficeDocumentFileName();
+      const comRes = await setPptShapeZOrderComApi({
+        slideIndex: out.slideIndex,
+        fileName,
+        shapeId: out.shapeId,
+        shapeName: out.shapeName,
+        zOrder: validZOrder,
+      });
+      if (comRes.ok) {
+        out.zOrderApplied = true;
+        out.zOrderMethod = 'com';
+        out.previousZOrderPosition = comRes.previousZOrderPosition;
+        out.currentZOrderPosition = comRes.currentZOrderPosition;
+        if (
+          typeof comRes.previousZOrderPosition === 'number' &&
+          comRes.previousZOrderPosition >= 1 &&
+          comRes.previousZOrderPosition !== comRes.currentZOrderPosition
+        ) {
+          this.undoStack.push({
+            kind: 'zorder-com',
+            slideIndex: out.slideIndex,
+            shapeId: out.shapeId,
+            shapeName: out.shapeName,
+            fileName,
+            previousZOrderPosition: comRes.previousZOrderPosition,
+            label: `第 ${out.slideIndex} 页形状层级 (${out.shapeName || out.shapeId})`,
+          });
+          if (this.undoStack.length > 20) this.undoStack.shift();
+        }
+      } else {
+        out.zOrderNote = `Office.js (<1.8) 不支持且 COM 调整失败：${comRes.error || '未知错误'}`;
+      }
+    }
+
+    const parts: string[] = [];
+    if (left !== undefined || top !== undefined || width !== undefined || height !== undefined) {
+      parts.push(
+        `位置 (${out.current.left}, ${out.current.top}) 尺寸 ${out.current.width}×${out.current.height} pt`,
+      );
+    }
+    if (out.zOrderApplied) {
+      const posNote =
+        typeof out.previousZOrderPosition === 'number' &&
+        typeof out.currentZOrderPosition === 'number'
+          ? `（${out.previousZOrderPosition}→${out.currentZOrderPosition}）`
+          : '';
+      parts.push(
+        `层级 ${out.zOrder}${posNote}${out.zOrderMethod === 'com' ? ' [COM]' : ''}`,
+      );
+    } else if (out.zOrderNote) {
+      parts.push(out.zOrderNote);
+    }
+
+    return {
+      callId: call.id,
+      name: call.name,
+      ok: true,
+      summary: `已更新第 ${out.slideIndex} 页形状「${out.shapeName || out.shapeId}」：${parts.join('，')}`,
+      output: out,
     };
   }
 

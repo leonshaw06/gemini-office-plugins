@@ -21,6 +21,8 @@ import {
   normalizeThinkingLevelForModel,
   type AppConfigPublic,
   type ModelInfo,
+  type OfficeHostType,
+  type PromptSkill,
   type ProviderKind,
   type ThinkingLevel,
 } from '@gemini-office/shared';
@@ -94,6 +96,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
   const [customSystemPrompt, setCustomSystemPrompt] = useState<string>(
     config.customSystemPrompt || '',
   );
+  const [brandMemory, setBrandMemory] = useState<string>(config.brandMemory || '');
+  const [customSkills, setCustomSkills] = useState<PromptSkill[]>(
+    () => config.customSkills || [],
+  );
+  const [newSkillName, setNewSkillName] = useState('');
+  const [newSkillHost, setNewSkillHost] = useState<OfficeHostType | 'common'>('common');
+  const [newSkillPrompt, setNewSkillPrompt] = useState('');
   const [chatHistoryDir, setChatHistoryDir] = useState<string>(config.chatHistoryDir || '');
   const [pickingFolder, setPickingFolder] = useState(false);
   const [pickFolderError, setPickFolderError] = useState<string | null>(null);
@@ -158,6 +167,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
     if (thinkingLevel !== initialThinkingLevel) return true;
     if (enableWebSearch !== config.enableWebSearch) return true;
     if (customSystemPrompt !== (config.customSystemPrompt || '')) return true;
+    if (brandMemory !== (config.brandMemory || '')) return true;
+    if (JSON.stringify(customSkills) !== JSON.stringify(config.customSkills || [])) return true;
     if (chatHistoryDir.trim() !== (config.chatHistoryDir || '').trim()) return true;
     if (providers.length !== config.providers.length) return true;
 
@@ -181,6 +192,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
     initialThinkingLevel,
     enableWebSearch,
     customSystemPrompt,
+    brandMemory,
+    customSkills,
     chatHistoryDir,
     providers,
     config,
@@ -344,6 +357,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
     setApiKeyError(null);
   };
 
+  const handleAddCustomSkill = () => {
+    const name = newSkillName.trim();
+    const prompt = newSkillPrompt.trim();
+    if (!name || !prompt) return;
+    const item: PromptSkill = {
+      id: `custom_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+      host: newSkillHost,
+      name,
+      description: '自定义技能',
+      prompt,
+    };
+    setCustomSkills((prev) => [...prev, item]);
+    setNewSkillName('');
+    setNewSkillPrompt('');
+  };
+
   const persistCurrent = async (): Promise<AppConfigPublic> => {
     const saved = await saveConfig({
       activeProviderId: selectedId,
@@ -352,6 +381,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
       thinkingLevel,
       enableWebSearch,
       customSystemPrompt,
+      brandMemory,
+      customSkills,
       chatHistoryDir: chatHistoryDir.trim(),
       providers: providers.map((p) => ({
         id: p.id,
@@ -968,6 +999,102 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
               placeholder="可选，输入默认风格或偏好…"
               className={`block ${INPUT_CLASS} resize-none overflow-y-hidden min-h-[52px]`}
             />
+          </section>
+
+          {/* Group 5: Brand Memory */}
+          <section className="space-y-1.5">
+            <div className="flex items-center gap-1 px-0.5">
+              <span className="text-[11.5px] font-semibold text-slate-500">品牌规范与长期记忆</span>
+              <FieldHint text="可选，每次对话自动注入：例如公司品牌主色 #1E3A8A、标准字体微软雅黑、术语规范、合同审查红线清单等" />
+            </div>
+            <textarea
+              rows={3}
+              value={brandMemory}
+              onChange={(e) => setBrandMemory(e.target.value)}
+              placeholder="例如：主色 #1E3A8A，正文微软雅黑 11pt；合同必须约定 30 日内违约整改期…"
+              className={`block ${INPUT_CLASS} resize-y min-h-[60px]`}
+            />
+          </section>
+
+          {/* Group 6: Custom Skills */}
+          <section className="space-y-1.5">
+            <div className="flex items-center gap-1 px-0.5">
+              <span className="text-[11.5px] font-semibold text-slate-500">自定义技能（/ 快捷命令）</span>
+              <FieldHint text="保存常用提示词模板，在输入框键入 / 或点击魔法棒图标即可一键调用" />
+            </div>
+            <div className="p-2.5 rounded-lg bg-slate-50/80 border border-slate-200 space-y-2">
+              {customSkills.length > 0 && (
+                <div className="space-y-1 max-h-36 overflow-y-auto">
+                  {customSkills.map((sk) => (
+                    <div
+                      key={sk.id}
+                      className="flex items-start justify-between gap-2 rounded-md bg-white border border-slate-200 px-2 py-1.5 text-[12px]"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-medium text-black truncate">{sk.name}</span>
+                          <span className="px-1 py-px rounded bg-slate-100 text-[10.5px] text-slate-600 shrink-0">
+                            {sk.host}
+                          </span>
+                        </div>
+                        <div className="text-[11.5px] text-slate-500 truncate mt-0.5">
+                          {sk.prompt}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCustomSkills((prev) => prev.filter((item) => item.id !== sk.id))
+                        }
+                        title="删除技能"
+                        className="p-0.5 text-slate-400 hover:text-rose-700 cursor-pointer shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="space-y-1.5">
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={newSkillName}
+                    onChange={(e) => setNewSkillName(e.target.value)}
+                    placeholder="技能名称（如 周报润色）"
+                    className={`${INPUT_CLASS} flex-1 min-w-0`}
+                  />
+                  <select
+                    value={newSkillHost}
+                    onChange={(e) =>
+                      setNewSkillHost(e.target.value as OfficeHostType | 'common')
+                    }
+                    className="rounded-md border border-slate-300 bg-white px-2 py-1 text-[12px] text-black focus:outline-none focus:border-blue-500 shrink-0"
+                  >
+                    <option value="common">通用</option>
+                    <option value="word">Word</option>
+                    <option value="excel">Excel</option>
+                    <option value="powerpoint">PPT</option>
+                  </select>
+                </div>
+                <textarea
+                  rows={2}
+                  value={newSkillPrompt}
+                  onChange={(e) => setNewSkillPrompt(e.target.value)}
+                  placeholder="输入点击后填入或发送的指令模板…"
+                  className={`block ${INPUT_CLASS} resize-y min-h-[44px]`}
+                />
+                <button
+                  type="button"
+                  onClick={handleAddCustomSkill}
+                  disabled={!newSkillName.trim() || !newSkillPrompt.trim()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-[12px] font-medium text-black cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  添加到技能列表
+                </button>
+              </div>
+            </div>
           </section>
 
           {saveError && (

@@ -73,6 +73,7 @@ import {
   RichComposerInput,
   type RichComposerChangePayload,
   type RichComposerHandle,
+  type TriggerState,
 } from './components/RichComposerInput';
 import { HistoryDrawer } from './components/HistoryDrawer';
 import { SettingsModal } from './components/SettingsModal';
@@ -189,6 +190,11 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     Record<string, { ok: boolean; message: string }>
   >({});
   const [undoVersion, setUndoVersion] = useState(0);
+  const [turnCheckpoints, setTurnCheckpoints] = useState<
+    Record<string, { startDepth: number; count: number }>
+  >({});
+  const [triggerState, setTriggerState] = useState<TriggerState>({ trigger: null, query: '' });
+  const [autocompleteIdx, setAutocompleteIdx] = useState(0);
   const [composerHighlight, setComposerHighlight] = useState(false);
   const [chatSelectionBubble, setChatSelectionBubble] = useState<{
     text: string;
@@ -775,15 +781,122 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   }, [config]);
 
   const hostSkills = useMemo(() => {
-    return BUILTIN_SKILLS.filter(
-      (s) => s.host === adapter.host || s.host === 'common',
-    );
-  }, [adapter.host]);
+    const merged = [...BUILTIN_SKILLS, ...(config?.customSkills || [])];
+    return merged.filter((s) => s.host === adapter.host || s.host === 'common');
+  }, [adapter.host, config?.customSkills]);
+
+  const autocompleteItems = useMemo(() => {
+    if (!triggerState.trigger) return [] as Array<{
+      id: string;
+      kind: 'skill' | 'workspace';
+      title: string;
+      subtitle: string;
+      replacement: string;
+      badge?: string;
+    }>;
+    const q = triggerState.query.trim().toLowerCase();
+    if (triggerState.trigger === '/') {
+      return hostSkills
+        .filter(
+          (s) =>
+            !q ||
+            s.name.toLowerCase().includes(q) ||
+            (s.description || '').toLowerCase().includes(q),
+        )
+        .slice(0, 8)
+        .map((s) => ({
+          id: `sk_${s.id}`,
+          kind: 'skill' as const,
+          title: s.name,
+          subtitle: s.description || s.prompt.slice(0, 40),
+          replacement: s.prompt,
+          badge: s.id.startsWith('custom_') ? '自定义' : undefined,
+        }));
+    }
+    return workspaceArtifacts
+      .filter(
+        (a) =>
+          !q ||
+          a.title.toLowerCase().includes(q) ||
+          a.sourceHost.toLowerCase().includes(q),
+      )
+      .slice(0, 8)
+      .map((a) => ({
+        id: `ws_${a.id}`,
+        kind: 'workspace' as const,
+        title: a.title,
+        subtitle: `${a.sourceHost} · ${a.kind}`,
+        replacement: `@「${a.title}」 `,
+        badge: a.sourceHost,
+      }));
+  }, [triggerState, hostSkills, workspaceArtifacts]);
+
+  useEffect(() => {
+    setAutocompleteIdx(0);
+  }, [triggerState.trigger, triggerState.query]);
+
+  const handleSelectAutocomplete = useCallback(
+    (item: (typeof autocompleteItems)[number]) => {
+      composerRef.current?.replaceActiveTriggerToken(item.replacement);
+      setTriggerState({ trigger: null, query: '' });
+      setAutocompleteIdx(0);
+    },
+    [],
+  );
+
+  const handleAutocompleteKey = useCallback(
+    (key: 'ArrowUp' | 'ArrowDown' | 'Enter' | 'Tab' | 'Escape'): boolean => {
+      if (!triggerState.trigger || autocompleteItems.length === 0) {
+        if (key === 'Escape' && triggerState.trigger) {
+          setTriggerState({ trigger: null, query: '' });
+          return true;
+        }
+        return false;
+      }
+      if (key === 'ArrowDown') {
+        setAutocompleteIdx((i) => (i + 1) % autocompleteItems.length);
+        return true;
+      }
+      if (key === 'ArrowUp') {
+        setAutocompleteIdx((i) => (i - 1 + autocompleteItems.length) % autocompleteItems.length);
+        return true;
+      }
+      if (key === 'Enter' || key === 'Tab') {
+        const chosen = autocompleteItems[autocompleteIdx] || autocompleteItems[0];
+        if (chosen) {
+          handleSelectAutocomplete(chosen);
+          return true;
+        }
+      }
+      if (key === 'Escape') {
+        setTriggerState({ trigger: null, query: '' });
+        return true;
+      }
+      return false;
+    },
+    [triggerState.trigger, autocompleteItems, autocompleteIdx, handleSelectAutocomplete],
+  );
 
   const undoState = useMemo(() => {
     void undoVersion;
     return adapter.getUndoState ? adapter.getUndoState() : { canUndo: false };
   }, [adapter, undoVersion]);
+
+  const undoDepth = useMemo(() => {
+    void undoVersion;
+    return adapter.getUndoDepth ? adapter.getUndoDepth() : 0;
+  }, [adapter, undoVersion]);
+
+  const latestTurnCheckpoint = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i]!;
+      const cp = turnCheckpoints[m.id];
+      if (cp && undoDepth > cp.startDepth) {
+        return { msgId: m.id, startDepth: cp.startDepth, remaining: undoDepth - cp.startDepth };
+      }
+    }
+    return null;
+  }, [messages, turnCheckpoints, undoDepth]);
 
   const handleToggleWebSearch = async () => {
     if (!config) return;
@@ -911,6 +1024,20 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   const handleUndoMutation = async () => {
     if (!adapter.undoLastMutation) return;
     await adapter.undoLastMutation();
+    setUndoVersion((v) => v + 1);
+    await refreshContext();
+  };
+
+  const handleRollbackTurn = async (startDepth: number) => {
+    if (!adapter.undoToDepth) return;
+    await adapter.undoToDepth(startDepth);
+    setTurnCheckpoints((prev) => {
+      const next: Record<string, { startDepth: number; count: number }> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (v.startDepth < startDepth) next[k] = v;
+      }
+      return next;
+    });
     setUndoVersion((v) => v + 1);
     await refreshContext();
   };
@@ -1047,6 +1174,8 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       });
     };
 
+    const turnStartDepth = adapter.getUndoDepth ? adapter.getUndoDepth() : 0;
+
     try {
       await runAgentConversationTurn({
         adapter,
@@ -1056,6 +1185,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
         thinkingLevel: config.thinkingLevel,
         enableWebSearch: config.enableWebSearch,
         customSystemPrompt: config.customSystemPrompt,
+        brandMemory: config.brandMemory,
         workspaceArtifacts,
         history: nextHistory,
         signal: controller.signal,
@@ -1073,6 +1203,14 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
         updateAssistant((prev) => ({ ...prev, error: errMsg }));
       }
     } finally {
+      const endDepth = adapter.getUndoDepth ? adapter.getUndoDepth() : 0;
+      if (endDepth > turnStartDepth) {
+        setTurnCheckpoints((prev) => ({
+          ...prev,
+          [assistantId]: { startDepth: turnStartDepth, count: endDepth - turnStartDepth },
+        }));
+      }
+      setUndoVersion((v) => v + 1);
       abortRef.current = null;
       approvalResolversRef.current.clear();
       setIsStreaming(false);
@@ -1155,6 +1293,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
               activeConversationIdRef.current = null;
               setActiveConversationId(null);
               setMessages([]);
+              setTurnCheckpoints({});
               setPendingQuotes([]);
               setQuotesTrayExpanded(false);
               composerRef.current?.clear();
@@ -1231,7 +1370,18 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
 
       {/* Conditional Undo Bar */}
       {undoState.canUndo && (
-        <div className="shrink-0 bg-white border-b border-slate-200 pl-3 pr-6 py-1.5 flex items-center justify-end">
+        <div className="shrink-0 bg-white border-b border-slate-200 pl-3 pr-6 py-1.5 flex items-center justify-end gap-1.5">
+          {latestTurnCheckpoint && latestTurnCheckpoint.remaining >= 2 && adapter.undoToDepth && (
+            <button
+              type="button"
+              onClick={() => void handleRollbackTurn(latestTurnCheckpoint.startDepth)}
+              title={`一次回滚本轮全部 ${latestTurnCheckpoint.remaining} 步修改`}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-50 border border-rose-300 text-rose-900 hover:bg-rose-100 text-[12.5px] font-medium cursor-pointer"
+            >
+              <RotateCcw className="w-3 h-3" />
+              回滚本轮 ({latestTurnCheckpoint.remaining})
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void handleUndoMutation()}
@@ -1505,25 +1655,37 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                         ? `Tokens: ${msg.usage.inputTokens ?? '-'} in / ${msg.usage.outputTokens} out`
                         : ''}
                     </span>
-                    {msg.text && (
-                      <button
-                        type="button"
-                        onClick={() => void handleCopy(msg)}
-                        className="inline-flex items-center gap-1 hover:underline cursor-pointer text-black"
-                      >
-                        {copiedId === msg.id ? (
-                          <>
-                            <Check className="w-3.5 h-3.5 text-emerald-600" />
-                            <span>已复制</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3.5 h-3.5" />
-                            <span>复制</span>
-                          </>
-                        )}
-                      </button>
-                    )}
+                    <span className="flex items-center gap-3">
+                      {latestTurnCheckpoint?.msgId === msg.id && adapter.undoToDepth && (
+                        <button
+                          type="button"
+                          onClick={() => void handleRollbackTurn(latestTurnCheckpoint.startDepth)}
+                          className="inline-flex items-center gap-1 text-rose-800 hover:underline cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>回滚本轮({latestTurnCheckpoint.remaining})</span>
+                        </button>
+                      )}
+                      {msg.text && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCopy(msg)}
+                          className="inline-flex items-center gap-1 hover:underline cursor-pointer text-black"
+                        >
+                          {copiedId === msg.id ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-600" />
+                              <span>已复制</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" />
+                              <span>复制</span>
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </span>
                   </div>
                 )}
               </div>
@@ -1643,6 +1805,36 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
           </div>
         )}
 
+        {/* Slash (/) Skills & At (@) Workspace Autocomplete */}
+        {triggerState.trigger && autocompleteItems.length > 0 && (
+          <div className="absolute bottom-full left-2.5 right-2.5 mb-2 bg-white rounded-xl border border-slate-300 shadow-xl p-1.5 max-h-56 overflow-y-auto z-30 space-y-0.5">
+            <div className="px-2 py-1 text-[11.5px] font-semibold text-slate-500">
+              {triggerState.trigger === '/' ? '技能命令（/）' : '共享工作区素材（@）'}
+            </div>
+            {autocompleteItems.map((item, idx) => (
+              <button
+                key={item.id}
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => handleSelectAutocomplete(item)}
+                className={`w-full text-left px-2.5 py-1.5 rounded-lg text-[12.5px] cursor-pointer ${
+                  idx === autocompleteIdx ? 'bg-blue-50 text-black' : 'hover:bg-slate-50 text-black'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium truncate">{item.title}</span>
+                  {item.badge && (
+                    <span className="px-1 py-px rounded bg-slate-100 text-[10.5px] text-slate-600 shrink-0">
+                      {item.badge}
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11.5px] text-slate-500 truncate">{item.subtitle}</div>
+              </button>
+            ))}
+          </div>
+        )}
+
         <div
           className={`rounded-xl border bg-white transition-all ${
             composerHighlight
@@ -1657,12 +1849,14 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             onSubmit={() => void handleSend()}
             onChange={handleComposerChange}
             onRemoveQuote={handleDeleteQuote}
+            onTriggerChange={setTriggerState}
+            onAutocompleteKey={handleAutocompleteKey}
             placeholder={
               pendingComments.length > 0
                 ? `补充说明，Enter 提交 ${pendingComments.length} 条评论，Shift+Enter 换行`
                 : pendingQuotes.length > 0
                   ? `已引用 ${pendingQuotes.length} 处，Enter 发送，Shift+Enter 换行`
-                  : '输入指令，Enter 发送，Shift+Enter 换行'
+                  : '输入指令，/ 技能，@ 素材，Enter 发送'
             }
           />
           <div className="px-2.5 pt-1 pb-2 flex items-center justify-between gap-2">
@@ -1889,6 +2083,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
               activeConversationIdRef.current = rec.id;
               setActiveConversationId(rec.id);
               setMessages(rec.messages);
+              setTurnCheckpoints({});
               setShowHistory(false);
             } catch (err) {
               setHistoryError(err instanceof Error ? err.message : String(err));

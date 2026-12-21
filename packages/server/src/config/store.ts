@@ -120,12 +120,44 @@ export interface SaveConfigPatch {
   thinkingLevel?: AppConfig['thinkingLevel'];
   enableWebSearch?: boolean;
   customSystemPrompt?: string;
+  brandMemory?: string;
+  customSkills?: AppConfig['customSkills'];
   chatHistoryDir?: string;
   providers?: Array<
     Omit<ProviderProfile, 'apiKey'> & {
       apiKey?: string;
     }
   >;
+}
+
+function sanitizeCustomSkills(raw: AppConfig['customSkills']): NonNullable<AppConfig['customSkills']> {
+  if (!Array.isArray(raw)) return [];
+  const allowedHosts = new Set(['word', 'excel', 'powerpoint', 'common']);
+  const allowedModes = new Set(['ask', 'review', 'auto']);
+  const out: NonNullable<AppConfig['customSkills']> = [];
+  const seen = new Set<string>();
+  for (const item of raw.slice(0, 50)) {
+    if (!item || typeof item !== 'object') continue;
+    const name = String(item.name || '').trim().slice(0, 60);
+    const prompt = String(item.prompt || '').trim().slice(0, 8000);
+    if (!name || !prompt) continue;
+    let id = String(item.id || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 64);
+    if (!id || seen.has(id)) {
+      id = `custom_${out.length + 1}_${Math.random().toString(36).slice(2, 6)}`;
+    }
+    seen.add(id);
+    const host = allowedHosts.has(item.host) ? item.host : 'common';
+    const description = String(item.description || '').trim().slice(0, 140);
+    const recommendedMode =
+      item.recommendedMode && allowedModes.has(item.recommendedMode)
+        ? item.recommendedMode
+        : undefined;
+    out.push({ id, host, name, description, prompt, recommendedMode });
+  }
+  return out;
 }
 
 export function saveConfig(patch: SaveConfigPatch): AppConfig {
@@ -184,6 +216,14 @@ export function saveConfig(patch: SaveConfigPatch): AppConfig {
     enableWebSearch: patch.enableWebSearch ?? current.enableWebSearch,
     customSystemPrompt:
       patch.customSystemPrompt !== undefined ? patch.customSystemPrompt : current.customSystemPrompt,
+    brandMemory:
+      patch.brandMemory !== undefined
+        ? patch.brandMemory.slice(0, 12000)
+        : current.brandMemory,
+    customSkills:
+      patch.customSkills !== undefined
+        ? sanitizeCustomSkills(patch.customSkills)
+        : current.customSkills,
     chatHistoryDir: nextChatHistoryDir,
   };
 
@@ -225,6 +265,8 @@ export function toPublicConfig(config: AppConfig): AppConfigPublic {
     thinkingLevel: config.thinkingLevel,
     enableWebSearch: config.enableWebSearch,
     customSystemPrompt: config.customSystemPrompt,
+    brandMemory: config.brandMemory,
+    customSkills: config.customSkills,
     chatHistoryDir: config.chatHistoryDir,
   };
 }

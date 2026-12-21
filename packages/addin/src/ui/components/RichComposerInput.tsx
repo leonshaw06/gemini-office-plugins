@@ -14,12 +14,18 @@ export interface RichComposerChangePayload {
   quoteIds: string[];
 }
 
+export interface TriggerState {
+  trigger: '/' | '@' | null;
+  query: string;
+}
+
 export interface RichComposerHandle {
   focus: () => void;
   clear: () => void;
   setText: (text: string) => void;
   appendText: (text: string) => void;
   insertQuote: (quote: PendingQuoteItem) => void;
+  replaceActiveTriggerToken: (replacement: string) => void;
   getSegments: () => ComposerSegment[];
   getPlainText: () => string;
 }
@@ -31,6 +37,36 @@ interface RichComposerInputProps {
   onSubmit: () => void;
   onChange: (payload: RichComposerChangePayload) => void;
   onRemoveQuote: (quoteId: string) => void;
+  onTriggerChange?: (state: TriggerState) => void;
+  onAutocompleteKey?: (key: 'ArrowUp' | 'ArrowDown' | 'Enter' | 'Tab' | 'Escape') => boolean;
+}
+
+const TRIGGER_TOKEN_RE = /(?:^|\s)([/@])([^\s/@]*)$/;
+
+function findActiveTriggerMatch(
+  editor: HTMLElement,
+): { trigger: '/' | '@'; query: string; node: Text; start: number; end: number } | null {
+  const sel = window.getSelection();
+  if (!sel || !sel.isCollapsed || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!editor.contains(range.startContainer) || range.startContainer.nodeType !== Node.TEXT_NODE) {
+    return null;
+  }
+  const textNode = range.startContainer as Text;
+  const caretOffset = range.startOffset;
+  const beforeCaret = (textNode.nodeValue || '').slice(0, caretOffset);
+  const m = TRIGGER_TOKEN_RE.exec(beforeCaret);
+  if (!m) return null;
+  const trigger = m[1] as '/' | '@';
+  const query = m[2] || '';
+  const tokenLen = 1 + query.length;
+  return {
+    trigger,
+    query,
+    node: textNode,
+    start: caretOffset - tokenLen,
+    end: caretOffset,
+  };
 }
 
 function summarizeQuoteText(text: string): string {
@@ -183,7 +219,19 @@ function isSegmentsEmpty(plainText: string, quoteIds: string[]): boolean {
  * atomic inline quote chips (Antigravity-style).
  */
 export const RichComposerInput = forwardRef<RichComposerHandle, RichComposerInputProps>(
-  ({ placeholder, quotes, onFocus, onSubmit, onChange, onRemoveQuote }, ref) => {
+  (
+    {
+      placeholder,
+      quotes,
+      onFocus,
+      onSubmit,
+      onChange,
+      onRemoveQuote,
+      onTriggerChange,
+      onAutocompleteKey,
+    },
+    ref,
+  ) => {
     const editorRef = useRef<HTMLDivElement | null>(null);
     const savedRangeRef = useRef<Range | null>(null);
     const isComposingRef = useRef(false);
@@ -211,6 +259,19 @@ export const RichComposerInput = forwardRef<RichComposerHandle, RichComposerInpu
       setIsEmpty(isSegmentsEmpty(extractPlainText(segments), extractQuoteIds(segments)));
     }, []);
 
+    const emitTrigger = useCallback(() => {
+      if (!onTriggerChange) return;
+      const editor = editorRef.current;
+      if (!editor || isComposingRef.current) {
+        onTriggerChange({ trigger: null, query: '' });
+        return;
+      }
+      const match = findActiveTriggerMatch(editor);
+      onTriggerChange(
+        match ? { trigger: match.trigger, query: match.query } : { trigger: null, query: '' },
+      );
+    }, [onTriggerChange]);
+
     const emitChange = useCallback(() => {
       const editor = editorRef.current;
       if (!editor) return;
@@ -219,7 +280,8 @@ export const RichComposerInput = forwardRef<RichComposerHandle, RichComposerInpu
       const quoteIds = extractQuoteIds(segments);
       setIsEmpty(isSegmentsEmpty(plainText, quoteIds));
       onChange({ segments, plainText, quoteIds });
-    }, [onChange]);
+      emitTrigger();
+    }, [onChange, emitTrigger]);
 
     useEffect(() => {
       if (previewQuoteId && !quotes.some((q) => q.id === previewQuoteId)) {
@@ -312,6 +374,31 @@ export const RichComposerInput = forwardRef<RichComposerHandle, RichComposerInpu
           placeCaretAfter(anchor);
           emitChange();
         },
+        replaceActiveTriggerToken: (replacement: string) => {
+          const editor = editorRef.current;
+          if (!editor) return;
+          const match = findActiveTriggerMatch(editor);
+          if (!match) {
+            const currentPlain = extractPlainText(parseEditorSegments(editor));
+            const prefix =
+              currentPlain && !currentPlain.endsWith(' ') && !currentPlain.endsWith('\n') ? ' ' : '';
+            const node = document.createTextNode(`${prefix}${replacement}`);
+            editor.appendChild(node);
+            editor.focus();
+            placeCaretAfter(node);
+            emitChange();
+            return;
+          }
+          const range = document.createRange();
+          range.setStart(match.node, match.start);
+          range.setEnd(match.node, match.end);
+          range.deleteContents();
+          const inserted = document.createTextNode(replacement);
+          range.insertNode(inserted);
+          editor.focus();
+          placeCaretAfter(inserted);
+          emitChange();
+        },
         getSegments: () => {
           const editor = editorRef.current;
           return editor ? parseEditorSegments(editor) : [];
@@ -359,10 +446,23 @@ export const RichComposerInput = forwardRef<RichComposerHandle, RichComposerInpu
     };
 
     const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-      if (e.key === 'Enter' && !e.shiftKey) {
-        if (e.nativeEvent.isComposing || isComposingRef.current) {
+      if (e.nativeEvent.isComposing || isComposingRef.current) {
+        return;
+      }
+      if (
+        onAutocompleteKey &&
+        (e.key === 'ArrowUp' ||
+          e.key === 'ArrowDown' ||
+          e.key === 'Enter' ||
+          e.key === 'Tab' ||
+          e.key === 'Escape')
+      ) {
+        if (onAutocompleteKey(e.key)) {
+          e.preventDefault();
           return;
         }
+      }
+      if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         onSubmit();
       }
@@ -419,8 +519,14 @@ export const RichComposerInput = forwardRef<RichComposerHandle, RichComposerInpu
               onFocus?.();
             }}
             onBlur={saveSelection}
-            onMouseUp={saveSelection}
-            onKeyUp={saveSelection}
+            onMouseUp={() => {
+              saveSelection();
+              emitTrigger();
+            }}
+            onKeyUp={() => {
+              saveSelection();
+              emitTrigger();
+            }}
             onClick={handleClick}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}

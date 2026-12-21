@@ -92,6 +92,7 @@ function toOpenAIMessages(systemPrompt: string, messages: WireMessage[]): OpenAI
     }
 
     if (msg.role === 'tool' && msg.toolResults) {
+      const imageParts: Array<Record<string, unknown>> = [];
       for (const res of msg.toolResults) {
         out.push({
           role: 'tool',
@@ -100,6 +101,26 @@ function toOpenAIMessages(systemPrompt: string, messages: WireMessage[]): OpenAI
             res.ok ? { ok: true, result: res.output ?? 'ok' } : { ok: false, error: res.error },
           ),
         });
+        if (res.ok && res.images && res.images.length > 0) {
+          for (const img of res.images) {
+            if (!img.dataBase64 || !img.mimeType) continue;
+            const label = img.label ? `：${img.label}` : '';
+            imageParts.push({
+              type: 'text',
+              text: `[工具 ${res.name} 返回的图片预览${label}]`,
+            });
+            imageParts.push({
+              type: 'image_url',
+              image_url: {
+                url: `data:${img.mimeType};base64,${img.dataBase64}`,
+              },
+            });
+          }
+        }
+      }
+      // OpenAI Chat Completions expects image_url blocks in a follow-up user turn after tool messages
+      if (imageParts.length > 0) {
+        out.push({ role: 'user', content: imageParts });
       }
     }
   }

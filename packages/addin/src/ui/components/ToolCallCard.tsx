@@ -10,6 +10,7 @@ import {
   Ban,
 } from 'lucide-react';
 import type { ApprovalDecision, UIMessageToolRecord } from '../../core/agentRunner';
+import { ToolDiffPreview } from './ToolDiffPreview';
 
 interface ToolCallCardProps {
   record: UIMessageToolRecord;
@@ -18,6 +19,7 @@ interface ToolCallCardProps {
 
 export const ToolCallCard: React.FC<ToolCallCardProps> = ({ record, onDecide }) => {
   const [expanded, setExpanded] = useState(record.status === 'pending_approval');
+  const [showRawArgs, setShowRawArgs] = useState(false);
 
   const isPending = record.status === 'pending_approval';
   const isRunning = record.status === 'running';
@@ -68,6 +70,12 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ record, onDecide }) 
         </span>
       </button>
 
+      {isPending && (
+        <div className="px-2.5 pt-1.5 pb-1 border-t border-amber-200/70 bg-white/80 empty:hidden">
+          <ToolDiffPreview request={record.request} />
+        </div>
+      )}
+
       {isPending && onDecide && (
         <div className="px-2.5 pb-2.5 pt-1.5 flex flex-wrap items-center gap-2 border-t border-amber-200/70 bg-amber-50/90">
           <button
@@ -94,15 +102,53 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ record, onDecide }) 
         </div>
       )}
 
+      {record.result?.images && record.result.images.length > 0 && (
+        <div className="px-2.5 pb-2 pt-0.5 flex flex-wrap gap-2">
+          {record.result.images.map((img, idx) => (
+            <figure
+              key={`${record.request.id}-img-${idx}`}
+              className="m-0 rounded border border-slate-200 bg-white overflow-hidden max-w-full"
+            >
+              <img
+                src={`data:${img.mimeType};base64,${img.dataBase64}`}
+                alt={img.label || `工具预览图 ${idx + 1}`}
+                className="block max-h-44 w-auto max-w-full object-contain bg-slate-50"
+              />
+              {img.label && (
+                <figcaption className="px-1.5 py-0.5 text-[11px] text-slate-600 bg-slate-50 border-t border-slate-100 truncate">
+                  {img.label}
+                </figcaption>
+              )}
+            </figure>
+          ))}
+        </div>
+      )}
+
       {expanded && (
         <div className="px-2.5 py-2 border-t border-slate-200/80 bg-white/90 space-y-1.5">
-          <div className="flex items-center gap-1 text-[12px] text-black">
-            <Wrench className="w-3.5 h-3.5" />
-            <span>{record.request.name}</span>
+          {!isPending && record.category === 'write' && (
+            <ToolDiffPreview request={record.request} />
+          )}
+          <div className="flex items-center justify-between gap-2 text-[12px] text-black">
+            <span className="inline-flex items-center gap-1">
+              <Wrench className="w-3.5 h-3.5" />
+              <span>{record.request.name}</span>
+            </span>
+            {isPending && (
+              <button
+                type="button"
+                onClick={() => setShowRawArgs((v) => !v)}
+                className="text-[11.5px] text-slate-600 hover:text-black hover:underline cursor-pointer"
+              >
+                {showRawArgs ? '隐藏原始 JSON' : '查看原始 JSON'}
+              </button>
+            )}
           </div>
-          <pre className="text-[12.5px] bg-slate-900 text-white p-2 rounded overflow-x-auto max-h-40">
-            {JSON.stringify(record.request.args, null, 2)}
-          </pre>
+          {(!isPending || showRawArgs) && (
+            <pre className="text-[12.5px] bg-slate-900 text-white p-2 rounded overflow-x-auto max-h-40">
+              {JSON.stringify(record.request.args, null, 2)}
+            </pre>
+          )}
           {record.result && (
             <div className="space-y-0.5">
               <div className="text-[12px] text-black font-medium">

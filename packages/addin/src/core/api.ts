@@ -27,6 +27,8 @@ export interface SaveConfigPayload {
   thinkingLevel?: AppConfigPublic['thinkingLevel'];
   enableWebSearch?: boolean;
   customSystemPrompt?: string;
+  brandMemory?: string;
+  customSkills?: AppConfigPublic['customSkills'];
   chatHistoryDir?: string;
   providers?: Array<{
     id: string;
@@ -402,6 +404,129 @@ export async function cropPptImageComApi(payload: {
       ok: false,
       unsupported: res.status === 501,
       error: `裁剪接口异常 (HTTP ${res.status})`,
+    };
+  }
+  return data;
+}
+
+export interface PptRenderSlideComApiResponse {
+  ok: boolean;
+  unsupported?: boolean;
+  slideIndex?: number;
+  slideCount?: number;
+  mimeType?: string;
+  dataBase64?: string;
+  widthPx?: number;
+  heightPx?: number;
+  error?: string;
+}
+
+export async function renderPptSlideComApi(payload: {
+  slideIndex?: number;
+  fileName?: string;
+  widthPx?: number;
+}): Promise<PptRenderSlideComApiResponse> {
+  const res = await fetch('/api/ppt/render-slide-com', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as PptRenderSlideComApiResponse;
+  if (!data || typeof data.ok !== 'boolean') {
+    return {
+      ok: false,
+      unsupported: res.status === 501,
+      error: `渲染幻灯片接口异常 (HTTP ${res.status})`,
+    };
+  }
+  return data;
+}
+
+export interface PptNotesComApiResponse {
+  ok: boolean;
+  unsupported?: boolean;
+  slideIndex?: number;
+  slideCount?: number;
+  notes?: string;
+  previousNotes?: string;
+  hasNotes?: boolean;
+  error?: string;
+}
+
+export async function readPptNotesComApi(payload: {
+  slideIndex?: number;
+  fileName?: string;
+}): Promise<PptNotesComApiResponse> {
+  const res = await fetch('/api/ppt/read-notes-com', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as PptNotesComApiResponse;
+  if (!data || typeof data.ok !== 'boolean') {
+    return {
+      ok: false,
+      unsupported: res.status === 501,
+      error: `读取演讲备注接口异常 (HTTP ${res.status})`,
+    };
+  }
+  return data;
+}
+
+export async function setPptNotesComApi(payload: {
+  slideIndex?: number;
+  fileName?: string;
+  notes: string;
+  mode?: 'replace' | 'append';
+}): Promise<PptNotesComApiResponse> {
+  const res = await fetch('/api/ppt/set-notes-com', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as PptNotesComApiResponse;
+  if (!data || typeof data.ok !== 'boolean') {
+    return {
+      ok: false,
+      unsupported: res.status === 501,
+      error: `写入演讲备注接口异常 (HTTP ${res.status})`,
+    };
+  }
+  return data;
+}
+
+export interface PptZOrderComApiResponse {
+  ok: boolean;
+  unsupported?: boolean;
+  method?: 'com';
+  slideIndex?: number;
+  shapeId?: string;
+  shapeName?: string;
+  previousZOrderPosition?: number;
+  currentZOrderPosition?: number;
+  zOrder?: string;
+  error?: string;
+}
+
+export async function setPptShapeZOrderComApi(payload: {
+  slideIndex?: number;
+  fileName?: string;
+  shapeId?: string;
+  shapeName?: string;
+  zOrder?: 'BringToFront' | 'BringForward' | 'SendBackward' | 'SendToBack';
+  restoreZOrderPosition?: number;
+}): Promise<PptZOrderComApiResponse> {
+  const res = await fetch('/api/ppt/zorder-com', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as PptZOrderComApiResponse;
+  if (!data || typeof data.ok !== 'boolean') {
+    return {
+      ok: false,
+      unsupported: res.status === 501,
+      error: `调整图层顺序接口异常 (HTTP ${res.status})`,
     };
   }
   return data;

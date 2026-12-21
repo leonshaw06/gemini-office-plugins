@@ -130,6 +130,14 @@ type ExcelUndoSnapshot =
       label: string;
     }
   | {
+      kind: 'visibility';
+      sheetName: string;
+      address: string;
+      target: 'row' | 'column';
+      previousHidden: boolean;
+      label: string;
+    }
+  | {
       kind: 'crop-com';
       sheetName?: string;
       shapeId?: string;
@@ -431,6 +439,147 @@ const EXCEL_TOOLS: ToolDefinition[] = [
       },
     },
   },
+  {
+    name: 'excel_find_cells',
+    description:
+      '在当前工作表或整个工作簿中快速搜索匹配关键词的单元格（支持同时搜索显示值与原始公式），返回匹配单元格坐标、数值与公式，避免为了定位数据而大范围分页读取。',
+    category: 'read',
+    host: 'excel',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: '要搜索的关键词或公式片段',
+        },
+        sheetName: {
+          type: 'string',
+          description: '可选：仅搜索指定工作表；省略则搜索全部工作表',
+        },
+        searchIn: {
+          type: 'string',
+          enum: ['both', 'values', 'formulas'],
+          description: '搜索范围：both 同时搜数值和公式（默认）、values 仅值、formulas 仅公式',
+        },
+        matchCase: {
+          type: 'boolean',
+          description: '是否区分大小写（默认 false）',
+        },
+        completeMatch: {
+          type: 'boolean',
+          description: '是否全字精确匹配（默认 false，子串包含匹配）',
+        },
+        maxResults: {
+          type: 'integer',
+          description: '最多返回匹配条数（默认 50，上限 150）',
+        },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'excel_modify_rows_cols',
+    description:
+      '在指定工作表中插入、删除、隐藏或取消隐藏行或列。删除后会自动扫描当前工作表是否引入新的 #REF! 等公式错误并提示自修复；隐藏/取消隐藏操作支持撤销。',
+    category: 'write',
+    host: 'excel',
+    parameters: {
+      type: 'object',
+      properties: {
+        sheetName: {
+          type: 'string',
+          description: '可选：目标工作表名称（省略为当前激活工作表）',
+        },
+        target: {
+          type: 'string',
+          enum: ['row', 'column'],
+          description: '操作对象：row（行）或 column（列）',
+        },
+        action: {
+          type: 'string',
+          enum: ['insert', 'delete', 'hide', 'unhide'],
+          description: '操作类型',
+        },
+        start: {
+          type: 'string',
+          description: '起始位置：行请传 1-based 行号（如 "5"），列请传列字母（如 "C"）或 1-based 列号（如 "3"）',
+        },
+        count: {
+          type: 'integer',
+          description: '连续操作的行数或列数（默认 1，上限 100）',
+        },
+      },
+      required: ['target', 'action', 'start'],
+    },
+  },
+  {
+    name: 'excel_sort_filter',
+    description:
+      '对工作表区域执行多列排序（sort）、启用或应用自动筛选（filter，需要 ExcelApi 1.9+），或清除筛选条件（clear_filter）。列定位支持表头名称、列字母（如 "C"）或区域内 0-based 列偏移。',
+    category: 'write',
+    host: 'excel',
+    parameters: {
+      type: 'object',
+      properties: {
+        sheetName: { type: 'string', description: '可选：工作表名称（省略为当前激活工作表）' },
+        address: {
+          type: 'string',
+          description: '可选：目标数据区域如 "A1:F50"（省略则使用当前工作表 UsedRange）',
+        },
+        mode: {
+          type: 'string',
+          enum: ['sort', 'filter', 'clear_filter'],
+          description: '操作模式：sort 排序、filter 自动筛选、clear_filter 清除筛选',
+        },
+        sortBy: {
+          type: 'array',
+          description: 'mode=sort 必填：排序字段列表（按优先级顺序）',
+          items: {
+            type: 'object',
+            properties: {
+              column: {
+                type: 'string',
+                description: '表头名（如 "销售额"）、列字母（如 "D"）或区域内 0-based 列偏移（如 "2"）',
+              },
+              ascending: { type: 'boolean', description: '是否升序（默认 true）' },
+            },
+            required: ['column'],
+          },
+        },
+        hasHeaders: { type: 'boolean', description: 'sort 时首行是否为表头（默认 true）' },
+        matchCase: { type: 'boolean', description: 'sort 时是否区分大小写（默认 false）' },
+        chineseMethod: {
+          type: 'string',
+          enum: ['PinYin', 'StrokeCount'],
+          description: '可选：中文排序方式（拼音 PinYin 或笔画 StrokeCount）',
+        },
+        column: {
+          type: 'string',
+          description: 'mode=filter 可选：要筛选的列名/列字母/0-based 列偏移（省略则仅打开筛选下拉按钮）',
+        },
+        filterValues: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：按枚举值筛选（保留列表中的值）',
+        },
+        criterion1: {
+          type: 'string',
+          description: '可选：自定义条件 1（如 ">1000"、"<>0"、"=华东*"）',
+        },
+        criterion2: { type: 'string', description: '可选：自定义条件 2' },
+        operator: {
+          type: 'string',
+          enum: ['And', 'Or'],
+          description: '可选：criterion1 与 criterion2 的组合逻辑（默认 And）',
+        },
+        topItems: {
+          type: 'integer',
+          description: '可选：筛选前 N 项（如 10 表示 Top 10）',
+        },
+      },
+      required: ['mode'],
+    },
+  },
 ];
 
 function coerceCellInput(raw: unknown): string | number | boolean {
@@ -471,6 +620,33 @@ export class ExcelHostAdapter implements HostAdapter {
     return top ? { canUndo: true, label: `回退 ${top.label}` } : { canUndo: false };
   }
 
+  getUndoDepth(): number {
+    return this.undoStack.length;
+  }
+
+  async undoToDepth(
+    targetDepth: number,
+  ): Promise<{ ok: boolean; undoneCount: number; message: string }> {
+    const safeTarget = Math.max(0, Math.floor(targetDepth));
+    let undoneCount = 0;
+    while (this.undoStack.length > safeTarget) {
+      const res = await this.undoLastMutation();
+      if (!res.ok) {
+        return {
+          ok: false,
+          undoneCount,
+          message: `已回退 ${undoneCount} 步，后续回退失败：${res.message}`,
+        };
+      }
+      undoneCount += 1;
+    }
+    return {
+      ok: true,
+      undoneCount,
+      message: undoneCount > 0 ? `已回滚本轮 ${undoneCount} 步修改` : '无可回滚记录',
+    };
+  }
+
   async undoLastMutation(): Promise<{ ok: boolean; message: string }> {
     const snap = this.undoStack.pop();
     if (!snap) {
@@ -489,6 +665,26 @@ export class ExcelHostAdapter implements HostAdapter {
         return { ok: false, message: `回退裁剪失败：${res.error || 'COM 恢复失败'}` };
       }
       return { ok: true, message: `已回退 ${snap.label}` };
+    }
+    if (snap.kind === 'visibility') {
+      try {
+        await Excel.run(async (context) => {
+          const ws = context.workbook.worksheets.getItem(snap.sheetName);
+          const range = ws.getRange(snap.address);
+          if (snap.target === 'row') {
+            range.rowHidden = snap.previousHidden;
+          } else {
+            range.columnHidden = snap.previousHidden;
+          }
+          await context.sync();
+        });
+        return { ok: true, message: `已回退 ${snap.label}` };
+      } catch (err) {
+        return {
+          ok: false,
+          message: `回退失败：${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
     }
     try {
       await Excel.run(async (context) => {
@@ -563,37 +759,53 @@ export class ExcelHostAdapter implements HostAdapter {
       }
     }
 
-    return Excel.run(async (context) => {
-      const activeChart = context.workbook.getActiveChartOrNullObject();
-      activeChart.load('isNullObject,name,left,top,width,height');
-      const selection = context.workbook.getSelectedRange();
-      selection.load('address,rowCount,columnCount');
-      await context.sync();
-
-      if (!activeChart.isNullObject && activeChart.name) {
-        const activeWs = context.workbook.worksheets.getActiveWorksheet();
-        activeWs.load('name');
+    let chartQuote: SelectionQuote | null = null;
+    try {
+      chartQuote = await Excel.run(async (context) => {
+        const activeChart = context.workbook.getActiveChartOrNullObject();
+        activeChart.load('isNullObject,name,left,top,width,height');
         await context.sync();
-        const sheetName = activeWs.name || '';
-        const labelParts = [sheetName, '图表', activeChart.name];
-        if (fileName) labelParts.push(fileName);
-        const wPt = Math.round(activeChart.width || 0);
-        const hPt = Math.round(activeChart.height || 0);
-        return {
-          source: encodeExcelVisualSource(sheetName, activeChart.name),
-          label: labelParts.filter(Boolean).join(' · '),
-          text: `[Excel 图表] ${sheetName} · ${activeChart.name}${wPt > 0 && hPt > 0 ? `（${wPt}×${hPt} pt）` : ''}`,
-          kind: 'visual' as const,
-          boundsPt:
-            activeChart.width > 0 && activeChart.height > 0
-              ? {
-                  left: Number(activeChart.left || 0),
-                  top: Number(activeChart.top || 0),
-                  width: Number(activeChart.width),
-                  height: Number(activeChart.height),
-                }
-              : undefined,
-        };
+        if (!activeChart.isNullObject && activeChart.name) {
+          const activeWs = context.workbook.worksheets.getActiveWorksheet();
+          activeWs.load('name');
+          await context.sync();
+          const sheetName = activeWs.name || '';
+          const labelParts = [sheetName, '图表', activeChart.name];
+          if (fileName) labelParts.push(fileName);
+          const wPt = Math.round(activeChart.width || 0);
+          const hPt = Math.round(activeChart.height || 0);
+          return {
+            source: encodeExcelVisualSource(sheetName, activeChart.name),
+            label: labelParts.filter(Boolean).join(' · '),
+            text: `[Excel 图表] ${sheetName} · ${activeChart.name}${wPt > 0 && hPt > 0 ? `（${wPt}×${hPt} pt）` : ''}`,
+            kind: 'visual' as const,
+            boundsPt:
+              activeChart.width > 0 && activeChart.height > 0
+                ? {
+                    left: Number(activeChart.left || 0),
+                    top: Number(activeChart.top || 0),
+                    width: Number(activeChart.width),
+                    height: Number(activeChart.height),
+                  }
+                : undefined,
+          };
+        }
+        return null;
+      });
+    } catch {
+      chartQuote = null;
+    }
+    if (chartQuote) return chartQuote;
+
+    return Excel.run(async (context) => {
+      let selection: Excel.Range;
+      try {
+        selection = context.workbook.getSelectedRange();
+        selection.load('address,rowCount,columnCount');
+        await context.sync();
+      } catch {
+        // Non-range selections (pictures, shapes, charts, multi-area ranges) throw InvalidSelection
+        return null;
       }
 
       const selAddr = selection.address;
@@ -745,44 +957,91 @@ export class ExcelHostAdapter implements HostAdapter {
   }
 
   async getContextSnapshot(): Promise<HostContextSnapshot> {
-    return Excel.run(async (context) => {
+    const base = await Excel.run(async (context) => {
       const sheets = context.workbook.worksheets;
       const activeSheet = sheets.getActiveWorksheet();
-      const selection = context.workbook.getSelectedRange();
-
       sheets.load('items/name');
       activeSheet.load('name');
-      selection.load('address,rowCount,columnCount,values,formulas');
       await context.sync();
+      return {
+        sheetNames: sheets.items.map((s) => s.name),
+        activeSheetName: activeSheet.name,
+      };
+    });
 
-      const sheetNames = sheets.items.map((s) => s.name);
-      const selAddr = selection.address;
-      const rowCount = selection.rowCount;
-      const colCount = selection.columnCount;
-      const cellTotal = rowCount * colCount;
+    const promptLines = [
+      `- 工作簿包含 ${base.sheetNames.length} 个工作表：${base.sheetNames.join('、')}`,
+      `- 当前激活工作表：${base.activeSheetName}`,
+    ];
 
-      const previewRows = selection.values.slice(0, 15).map((r) => r.slice(0, 10));
+    try {
+      const selInfo = await Excel.run(async (context) => {
+        const selection = context.workbook.getSelectedRange();
+        selection.load('address,rowCount,columnCount');
+        await context.sync();
+        const previewRowsCount = Math.min(selection.rowCount, 15);
+        const previewColsCount = Math.min(selection.columnCount, 10);
+        if (previewRowsCount <= 0 || previewColsCount <= 0) {
+          return {
+            address: selection.address,
+            rowCount: selection.rowCount,
+            colCount: selection.columnCount,
+            previewRows: [] as unknown[][],
+          };
+        }
+        const previewRange =
+          selection.rowCount > 15 || selection.columnCount > 10
+            ? selection.getCell(0, 0).getResizedRange(previewRowsCount - 1, previewColsCount - 1)
+            : selection;
+        previewRange.load('values');
+        await context.sync();
+        return {
+          address: selection.address,
+          rowCount: selection.rowCount,
+          colCount: selection.columnCount,
+          previewRows: previewRange.values,
+        };
+      });
+
+      const cellTotal = selInfo.rowCount * selInfo.colCount;
       const selectionMd =
-        cellTotal > 1 || String(previewRows[0]?.[0] ?? '').trim() !== ''
-          ? formatMatrixAsMarkdown(previewRows, 15, 10)
+        selInfo.previewRows.length > 0 &&
+        (cellTotal > 1 || String(selInfo.previewRows[0]?.[0] ?? '').trim() !== '')
+          ? formatMatrixAsMarkdown(selInfo.previewRows, 15, 10)
           : '';
 
-      const promptLines = [
-        `- 工作簿包含 ${sheetNames.length} 个工作表：${sheetNames.join('、')}`,
-        `- 当前激活工作表：${activeSheet.name}`,
-        `- 当前选中区域：${selAddr}（${rowCount} 行 × ${colCount} 列）`,
-      ];
-
+      promptLines.push(
+        `- 当前选中区域：${selInfo.address}（${selInfo.rowCount} 行 × ${selInfo.colCount} 列）`,
+      );
       if (selectionMd) {
         promptLines.push(`- 当前选区内容预览：\n${selectionMd}`);
       }
 
       return {
-        badge: `${activeSheet.name} · 选区 ${selAddr.replace(/^[^!]+!/, '')} (${rowCount}×${colCount})`,
+        badge: `${base.activeSheetName} · 选区 ${selInfo.address.replace(/^[^!]+!/, '')} (${selInfo.rowCount}×${selInfo.colCount})`,
         promptContext: promptLines.join('\n'),
-        selectionText: selectionMd ? `来源: ${selAddr}\n\n${selectionMd}` : undefined,
+        selectionText: selectionMd ? `来源: ${selInfo.address}\n\n${selectionMd}` : undefined,
       };
-    });
+    } catch {
+      // Non-range selections (pictures, shapes, charts, multi-area ranges) throw InvalidSelection
+      const fileName = getOfficeDocumentFileName();
+      const visual = await inspectOfficeVisualSelectionApi({ host: 'excel', fileName }).catch(
+        () => null,
+      );
+      if (visual) {
+        const desc = `${visual.typeLabel}${visual.shapeName ? `「${visual.shapeName}」` : ''}`;
+        promptLines.push(`- 当前选中对象：${desc}（非单元格选区，可用 excel_crop_image 等视觉工具处理）`);
+        return {
+          badge: `${base.activeSheetName} · ${desc}`,
+          promptContext: promptLines.join('\n'),
+        };
+      }
+      promptLines.push('- 当前选中对象：非单一连续单元格区域（可能为图片/图形/图表或多区域选区）');
+      return {
+        badge: `${base.activeSheetName} · 非单元格选区`,
+        promptContext: promptLines.join('\n'),
+      };
+    }
   }
 
   getSystemPromptAddon(): string {
@@ -790,9 +1049,10 @@ export class ExcelHostAdapter implements HostAdapter {
       '你是 Excel 财务建模、数据分析与公式审计专家（对标 Claude for Excel 体验）：',
       '1. **先读结构再行动**：复杂多 Sheet 工作簿先调 `excel_get_workbook_overview`，再按需用 `excel_read_range` 读取必要区域，绝不凭空编造数据。',
       '2. **公式优先（严禁硬编码计算结果）**：合计、均值、同比/环比、占比、查找匹配一律写入标准英文 Excel 公式（如 `=SUM(...)`、`=SUMIFS(...)`、`=XLOOKUP(...)`、`=IFERROR(...)`），保留动态联动。',
-      '3. **报错自修复闭环**：每次调用 `excel_write_range` 后检查返回的 `formulaErrors`，只要出现 `#REF!` / `#DIV/0!` / `#NAME?` / `#VALUE!` / `#N/A` 必须立即查明并修复，直到零错误再向用户汇报。',
-      '4. **图片裁剪**：用户要求裁掉工作表图片空白边框、去白边/透明边或按比例裁剪现有图片时，直接调用 `excel_crop_image`（Windows 桌面版通过 Excel COM `PictureFormat.Crop` 执行原生无损裁剪，支持撤销）。',
-      '5. **可点击单元格引用**：引用关键数据或问题单元格时务必使用 `[[excel:SheetName!A1:D10]]` 或 `[[excel:SheetName!B4|标签]]`。',
+      '3. **报错自修复闭环**：每次调用 `excel_write_range` 或删除行列（`excel_modify_rows_cols`）后检查返回的 `formulaErrors`，只要出现 `#REF!` / `#DIV/0!` / `#NAME?` / `#VALUE!` / `#N/A` 必须立即查明并修复，直到零错误再向用户汇报。',
+      '4. **精准定位与结构操作**：大表定位关键字/公式优先用 `excel_find_cells`；插删或隐藏行列用 `excel_modify_rows_cols`；排序与筛选用 `excel_sort_filter`。',
+      '5. **图片裁剪**：用户要求裁掉工作表图片空白边框、去白边/透明边或按比例裁剪现有图片时，直接调用 `excel_crop_image`（Windows 桌面版通过 Excel COM `PictureFormat.Crop` 执行原生无损裁剪，支持撤销）。',
+      '6. **可点击单元格引用**：引用关键数据或问题单元格时务必使用 `[[excel:SheetName!A1:D10]]` 或 `[[excel:SheetName!B4|标签]]`。',
     ].join('\n');
   }
 
@@ -829,6 +1089,26 @@ export class ExcelHostAdapter implements HostAdapter {
         return `创建数据透视表「${String(a.name || '')}」`;
       case 'excel_crop_image':
         return a.mode === 'manual' ? '按比例无损裁剪 Excel 图片' : '自动裁掉 Excel 图片空白边框';
+      case 'excel_find_cells':
+        return `搜索单元格「${String(a.query || '')}」${a.sheetName ? `（${String(a.sheetName)}）` : '（全工作簿）'}`;
+      case 'excel_modify_rows_cols': {
+        const targetLabel = a.target === 'column' ? '列' : '行';
+        const actionLabel =
+          a.action === 'delete'
+            ? '删除'
+            : a.action === 'hide'
+              ? '隐藏'
+              : a.action === 'unhide'
+                ? '取消隐藏'
+                : '插入';
+        return `${actionLabel}${targetLabel} ${String(a.start || '')}（共 ${Number(a.count ?? 1)} ${targetLabel}）`;
+      }
+      case 'excel_sort_filter':
+        return a.mode === 'clear_filter'
+          ? '清除自动筛选'
+          : a.mode === 'filter'
+            ? `筛选区域 ${String(a.address || 'UsedRange')}`
+            : `排序区域 ${String(a.address || 'UsedRange')}`;
       default:
         return call.name;
     }
@@ -859,6 +1139,12 @@ export class ExcelHostAdapter implements HostAdapter {
           return await this.execCreatePivotTable(call);
         case 'excel_crop_image':
           return await this.execCropImage(call);
+        case 'excel_find_cells':
+          return await this.execFindCells(call);
+        case 'excel_modify_rows_cols':
+          return await this.execModifyRowsCols(call);
+        case 'excel_sort_filter':
+          return await this.execSortFilter(call);
         default:
           return {
             callId: call.id,
@@ -1525,6 +1811,431 @@ export class ExcelHostAdapter implements HostAdapter {
       ok: true,
       summary: `已创建数据透视表「${name}」于 ${destSheetName}!${destCell}`,
       output: out,
+    };
+  }
+
+  private async execFindCells(call: ToolCallRequest): Promise<ToolCallResult> {
+    const queryRaw = String(call.args.query ?? '');
+    if (!queryRaw) {
+      return { callId: call.id, name: call.name, ok: false, error: 'query 不能为空' };
+    }
+    const targetSheet = call.args.sheetName ? String(call.args.sheetName) : undefined;
+    const searchIn =
+      call.args.searchIn === 'values' || call.args.searchIn === 'formulas'
+        ? call.args.searchIn
+        : 'both';
+    const matchCase = Boolean(call.args.matchCase);
+    const completeMatch = Boolean(call.args.completeMatch);
+    const maxResults = Math.max(1, Math.min(150, Math.floor(Number(call.args.maxResults ?? 50))));
+    const needle = matchCase ? queryRaw : queryRaw.toLowerCase();
+
+    const isMatch = (candidate: unknown): boolean => {
+      if (candidate === null || candidate === undefined || candidate === '') return false;
+      const text = matchCase ? String(candidate) : String(candidate).toLowerCase();
+      return completeMatch ? text === needle : text.includes(needle);
+    };
+
+    const res = await Excel.run(async (context) => {
+      const sheets = context.workbook.worksheets;
+      sheets.load('items/name');
+      await context.sync();
+
+      const targets = targetSheet
+        ? sheets.items.filter((s) => s.name === targetSheet)
+        : sheets.items;
+      if (targetSheet && targets.length === 0) {
+        throw new Error(`未找到工作表「${targetSheet}」`);
+      }
+
+      const matches: Array<{
+        sheet: string;
+        cell: string;
+        value: unknown;
+        formula: string | null;
+        matchedIn: 'value' | 'formula' | 'both';
+      }> = [];
+      let totalMatches = 0;
+      let truncated = false;
+
+      for (const ws of targets) {
+        const used = ws.getUsedRangeOrNullObject(true);
+        used.load('isNullObject,rowIndex,columnIndex,rowCount,columnCount');
+        await context.sync();
+        if (used.isNullObject) continue;
+
+        const rCount = Math.min(used.rowCount, 2000);
+        const cCount = Math.min(used.columnCount, 60);
+        const scanRange =
+          rCount < used.rowCount || cCount < used.columnCount
+            ? used.getCell(0, 0).getResizedRange(rCount - 1, cCount - 1)
+            : used;
+        scanRange.load('values,formulas');
+        await context.sync();
+
+        for (let r = 0; r < scanRange.values.length; r++) {
+          const vRow = scanRange.values[r] || [];
+          const fRow = scanRange.formulas[r] || [];
+          for (let c = 0; c < vRow.length; c++) {
+            const val = vRow[c];
+            const form = fRow[c];
+            const valHit = (searchIn === 'both' || searchIn === 'values') && isMatch(val);
+            const formHit =
+              (searchIn === 'both' || searchIn === 'formulas') &&
+              typeof form === 'string' &&
+              form.startsWith('=') &&
+              isMatch(form);
+            if (!valHit && !formHit) continue;
+            totalMatches += 1;
+            if (matches.length < maxResults) {
+              matches.push({
+                sheet: ws.name,
+                cell: `${colIndexToLetter(used.columnIndex + c)}${used.rowIndex + r + 1}`,
+                value: val,
+                formula: typeof form === 'string' && form.startsWith('=') ? form : null,
+                matchedIn: valHit && formHit ? 'both' : valHit ? 'value' : 'formula',
+              });
+            } else {
+              truncated = true;
+            }
+          }
+        }
+      }
+
+      return { totalMatches, truncated, matches };
+    });
+
+    return {
+      callId: call.id,
+      name: call.name,
+      ok: true,
+      summary:
+        res.totalMatches === 0
+          ? `未找到匹配「${queryRaw}」的单元格`
+          : `共找到 ${res.totalMatches} 个匹配单元格${res.truncated ? `（仅展示前 ${res.matches.length} 个）` : ''}`,
+      output: res,
+    };
+  }
+
+  private async execModifyRowsCols(call: ToolCallRequest): Promise<ToolCallResult> {
+    const target = call.args.target === 'column' ? 'column' : call.args.target === 'row' ? 'row' : null;
+    if (!target) {
+      return { callId: call.id, name: call.name, ok: false, error: 'target 必须是 row 或 column' };
+    }
+    const action = String(call.args.action || '');
+    if (!['insert', 'delete', 'hide', 'unhide'].includes(action)) {
+      return { callId: call.id, name: call.name, ok: false, error: `不支持的 action: ${action}` };
+    }
+    const rawStart = String(call.args.start ?? '').trim();
+    if (!rawStart) {
+      return { callId: call.id, name: call.name, ok: false, error: '缺少必填参数 start' };
+    }
+    const count = Math.max(1, Math.min(100, Math.floor(Number(call.args.count ?? 1))));
+    const sheetName = call.args.sheetName ? String(call.args.sheetName) : undefined;
+
+    const parseColZeroBased = (token: string): number => {
+      if (/^[A-Za-z]+$/.test(token)) {
+        let acc = 0;
+        for (const ch of token.toUpperCase()) {
+          acc = acc * 26 + (ch.charCodeAt(0) - 64);
+        }
+        return acc - 1;
+      }
+      const n = Math.floor(Number(token));
+      if (!Number.isFinite(n) || n < 1) {
+        throw new Error(`无效的列标识「${token}」，请传列字母（如 "C"）或 1-based 列号`);
+      }
+      return n - 1;
+    };
+
+    const result = await Excel.run(async (context) => {
+      const ws = getWorksheet(context, sheetName);
+      ws.load('name');
+      let rangeAddress: string;
+      if (target === 'row') {
+        const startRow = Math.floor(Number(rawStart));
+        if (!Number.isFinite(startRow) || startRow < 1) {
+          throw new Error(`无效的起始行号「${rawStart}」，请传 >= 1 的整数`);
+        }
+        rangeAddress = `${startRow}:${startRow + count - 1}`;
+      } else {
+        const startCol0 = parseColZeroBased(rawStart);
+        rangeAddress = `${colIndexToLetter(startCol0)}:${colIndexToLetter(startCol0 + count - 1)}`;
+      }
+      const range = ws.getRange(rangeAddress);
+      await context.sync();
+
+      let formulaErrors: Array<{ cell: string; error: string; formula: string }> = [];
+
+      if (action === 'insert') {
+        range.insert(
+          target === 'row' ? Excel.InsertShiftDirection.down : Excel.InsertShiftDirection.right,
+        );
+        await context.sync();
+      } else if (action === 'delete') {
+        range.delete(
+          target === 'row' ? Excel.DeleteShiftDirection.up : Excel.DeleteShiftDirection.left,
+        );
+        context.workbook.application.calculate(Excel.CalculationType.recalculate);
+        await context.sync();
+        // Post-delete formula error audit
+        const used = ws.getUsedRangeOrNullObject(true);
+        used.load('isNullObject,rowIndex,columnIndex,rowCount,columnCount');
+        await context.sync();
+        if (!used.isNullObject) {
+          const rCount = Math.min(used.rowCount, 500);
+          const cCount = Math.min(used.columnCount, 50);
+          const scan =
+            rCount < used.rowCount || cCount < used.columnCount
+              ? used.getCell(0, 0).getResizedRange(rCount - 1, cCount - 1)
+              : used;
+          scan.load('values,formulas');
+          await context.sync();
+          for (let r = 0; r < scan.values.length; r++) {
+            const vr = scan.values[r] || [];
+            const fr = scan.formulas[r] || [];
+            for (let c = 0; c < vr.length; c++) {
+              if (isExcelErrorValue(vr[c])) {
+                formulaErrors.push({
+                  cell: `${colIndexToLetter(used.columnIndex + c)}${used.rowIndex + r + 1}`,
+                  error: String(vr[c]),
+                  formula: String(fr[c] ?? ''),
+                });
+              }
+            }
+          }
+        }
+      } else {
+        const shouldHide = action === 'hide';
+        if (target === 'row') {
+          range.load('rowHidden');
+          await context.sync();
+          this.undoStack.push({
+            kind: 'visibility',
+            sheetName: ws.name,
+            address: rangeAddress,
+            target: 'row',
+            previousHidden: Boolean(range.rowHidden),
+            label: `${ws.name} 第 ${rangeAddress} 行显示状态`,
+          });
+          range.rowHidden = shouldHide;
+        } else {
+          range.load('columnHidden');
+          await context.sync();
+          this.undoStack.push({
+            kind: 'visibility',
+            sheetName: ws.name,
+            address: rangeAddress,
+            target: 'column',
+            previousHidden: Boolean(range.columnHidden),
+            label: `${ws.name} 第 ${rangeAddress} 列显示状态`,
+          });
+          range.columnHidden = shouldHide;
+        }
+        if (this.undoStack.length > 20) this.undoStack.shift();
+        await context.sync();
+      }
+
+      return { sheetName: ws.name, rangeAddress, formulaErrors: formulaErrors.slice(0, 30) };
+    });
+
+    const targetLabel = target === 'row' ? '行' : '列';
+    const actionLabel =
+      action === 'insert' ? '插入' : action === 'delete' ? '删除' : action === 'hide' ? '隐藏' : '取消隐藏';
+    const errHint =
+      result.formulaErrors.length > 0
+        ? `（检测到 ${result.formulaErrors.length} 个公式错误，请及时修复）`
+        : '';
+    return {
+      callId: call.id,
+      name: call.name,
+      ok: true,
+      summary: `已在「${result.sheetName}」${actionLabel}${targetLabel} ${result.rangeAddress}${errHint}`,
+      output: {
+        sheetName: result.sheetName,
+        target,
+        action,
+        rangeAddress: result.rangeAddress,
+        count,
+        formulaErrors: result.formulaErrors,
+      },
+    };
+  }
+
+  private async execSortFilter(call: ToolCallRequest): Promise<ToolCallResult> {
+    const mode = String(call.args.mode || '');
+    if (!['sort', 'filter', 'clear_filter'].includes(mode)) {
+      return { callId: call.id, name: call.name, ok: false, error: `不支持的 mode: ${mode}` };
+    }
+    const sheetName = call.args.sheetName ? String(call.args.sheetName) : undefined;
+    const rawAddress = call.args.address ? String(call.args.address).trim() : '';
+
+    const resolveColOffset = (
+      raw: unknown,
+      rangeStartCol: number,
+      colCount: number,
+      headers: unknown[],
+    ): number => {
+      const token = String(raw ?? '').trim();
+      if (!token) throw new Error('列标识不能为空');
+      // 1. Header match first when headers are present
+      if (headers.length > 0) {
+        const lower = token.toLowerCase();
+        const hdrIdx = headers.findIndex((h) => String(h ?? '').trim().toLowerCase() === lower);
+        if (hdrIdx >= 0) return hdrIdx;
+      }
+      // 2. Column letter (e.g. "B", "AA") relative to rangeStartCol
+      if (/^[A-Za-z]+$/.test(token)) {
+        let acc = 0;
+        for (const ch of token.toUpperCase()) {
+          acc = acc * 26 + (ch.charCodeAt(0) - 64);
+        }
+        const offset = acc - 1 - rangeStartCol;
+        if (offset < 0 || offset >= colCount) {
+          throw new Error(`列「${token}」不在目标区域内`);
+        }
+        return offset;
+      }
+      // 3. 0-based numeric offset inside range
+      const num = Math.floor(Number(token));
+      if (Number.isFinite(num) && num >= 0 && num < colCount) {
+        return num;
+      }
+      throw new Error(`无法解析列「${token}」（请传表头名、列字母或 0~${colCount - 1} 的列偏移）`);
+    };
+
+    const out = await Excel.run(async (context) => {
+      const ws = getWorksheet(context, sheetName);
+      ws.load('name');
+
+      if (mode === 'clear_filter') {
+        if (!supportsExcelApi('1.9')) {
+          throw new Error('当前 Excel 版本低于 ExcelApi 1.9，不支持 autoFilter 接口。');
+        }
+        ws.autoFilter.clearCriteria();
+        await context.sync();
+        return {
+          summary: `已清除「${ws.name}」的自动筛选条件`,
+          output: { sheetName: ws.name, mode },
+        };
+      }
+
+      const target = rawAddress
+        ? ws.getRange(rawAddress)
+        : ws.getUsedRangeOrNullObject(true);
+      target.load('isNullObject,address,columnIndex,rowCount,columnCount');
+      await context.sync();
+      if (target.isNullObject || target.rowCount === 0 || target.columnCount === 0) {
+        throw new Error('目标区域为空，无法执行排序或筛选');
+      }
+
+      const headerRange = target.getCell(0, 0).getResizedRange(0, target.columnCount - 1);
+      headerRange.load('values');
+      await context.sync();
+      const headers = headerRange.values[0] || [];
+
+      if (mode === 'sort') {
+        const rawSortBy = Array.isArray(call.args.sortBy) ? call.args.sortBy : [];
+        if (rawSortBy.length === 0) {
+          throw new Error('mode=sort 必须提供非空 sortBy 数组');
+        }
+        const hasHeaders = call.args.hasHeaders !== false;
+        const matchCase = Boolean(call.args.matchCase);
+        const method: Excel.SortMethod =
+          call.args.chineseMethod === 'StrokeCount'
+            ? Excel.SortMethod.strokeCount
+            : Excel.SortMethod.pinYin;
+
+        const fields: Excel.SortField[] = rawSortBy.map((item) => {
+          const entry = item as { column?: unknown; ascending?: boolean };
+          return {
+            key: resolveColOffset(
+              entry.column,
+              target.columnIndex,
+              target.columnCount,
+              hasHeaders ? headers : [],
+            ),
+            ascending: entry.ascending !== false,
+          };
+        });
+
+        target.sort.apply(fields, matchCase, hasHeaders, Excel.SortOrientation.rows, method);
+        await context.sync();
+        return {
+          summary: `已对 ${target.address} 按 ${fields.length} 个字段完成排序`,
+          output: { sheetName: ws.name, address: target.address, mode, fields, hasHeaders },
+        };
+      }
+
+      // mode === 'filter'
+      if (!supportsExcelApi('1.9')) {
+        throw new Error('当前 Excel 版本低于 ExcelApi 1.9，不支持 autoFilter 接口。');
+      }
+
+      const colArg = call.args.column;
+      if (colArg === undefined || colArg === null || String(colArg).trim() === '') {
+        ws.autoFilter.apply(target);
+        await context.sync();
+        return {
+          summary: `已在 ${target.address} 启用自动筛选下拉按钮`,
+          output: { sheetName: ws.name, address: target.address, mode },
+        };
+      }
+
+      const colOffset = resolveColOffset(colArg, target.columnIndex, target.columnCount, headers);
+      let criteria: Excel.FilterCriteria;
+      if (Array.isArray(call.args.filterValues) && call.args.filterValues.length > 0) {
+        criteria = {
+          filterOn: Excel.FilterOn.values,
+          values: call.args.filterValues.map((v) => String(v)),
+        };
+      } else if (typeof call.args.topItems === 'number' && call.args.topItems > 0) {
+        criteria = {
+          filterOn: Excel.FilterOn.topItems,
+          criterion1: String(Math.floor(call.args.topItems)),
+        };
+      } else if (typeof call.args.criterion1 === 'string' && call.args.criterion1.trim()) {
+        const crit1 = call.args.criterion1.trim();
+        const crit2 =
+          typeof call.args.criterion2 === 'string' && call.args.criterion2.trim()
+            ? call.args.criterion2.trim()
+            : undefined;
+        criteria = {
+          filterOn: Excel.FilterOn.custom,
+          criterion1: crit1,
+          ...(crit2
+            ? {
+                criterion2: crit2,
+                operator:
+                  call.args.operator === 'Or'
+                    ? Excel.FilterOperator.or
+                    : Excel.FilterOperator.and,
+              }
+            : {}),
+        };
+      } else {
+        throw new Error('指定 column 后，请提供 filterValues、topItems 或 criterion1 中的至少一项');
+      }
+
+      ws.autoFilter.apply(target, colOffset, criteria);
+      await context.sync();
+      return {
+        summary: `已在 ${target.address} 对第 ${colOffset + 1} 列应用自动筛选`,
+        output: {
+          sheetName: ws.name,
+          address: target.address,
+          mode,
+          columnIndex: colOffset,
+          criteria,
+        },
+      };
+    });
+
+    return {
+      callId: call.id,
+      name: call.name,
+      ok: true,
+      summary: out.summary,
+      output: out.output,
     };
   }
 

@@ -29,6 +29,8 @@ export interface AppConfig {
   thinkingLevel: ThinkingLevel;
   enableWebSearch: boolean;
   customSystemPrompt?: string;
+  brandMemory?: string;
+  customSkills?: PromptSkill[];
   chatHistoryDir?: string;
 }
 
@@ -74,6 +76,8 @@ export interface AttachmentItem {
   mimeType: string;
   dataBase64: string;
   sizeBytes: number;
+  /** Internal disk reference when offloaded to .media/ inside conversation storage */
+  mediaRef?: string;
 }
 
 export interface ToolCallRequest {
@@ -84,6 +88,16 @@ export interface ToolCallRequest {
   thoughtSignature?: string;
 }
 
+export interface ToolResultImage {
+  mimeType: string;
+  dataBase64: string;
+  label?: string;
+  widthPx?: number;
+  heightPx?: number;
+  /** Internal disk reference when offloaded to .media/ inside conversation storage */
+  mediaRef?: string;
+}
+
 export interface ToolCallResult {
   callId: string;
   name: string;
@@ -91,6 +105,8 @@ export interface ToolCallResult {
   output?: unknown;
   error?: string;
   summary?: string;
+  /** Optional rendered visual previews returned by tools (e.g. slide screenshots) for multimodal inspection */
+  images?: ToolResultImage[];
 }
 
 export interface GroundingSource {
@@ -125,6 +141,8 @@ export interface GeneratedImageItem {
   dataBase64: string;
   prompt?: string;
   sizeBytes: number;
+  /** Internal disk reference when offloaded to .media/ inside conversation storage */
+  mediaRef?: string;
 }
 
 export type StreamEvent =

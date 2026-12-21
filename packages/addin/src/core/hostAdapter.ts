@@ -150,7 +150,9 @@ export interface HostAdapter {
   executeTool(call: ToolCallRequest, execContext?: ToolExecutionContext): Promise<ToolCallResult>;
   navigateToCitation(target: CitationTarget): Promise<void>;
   getUndoState?(): UndoCapability;
+  getUndoDepth?(): number;
   undoLastMutation?(): Promise<{ ok: boolean; message: string }>;
+  undoToDepth?(targetDepth: number): Promise<{ ok: boolean; undoneCount: number; message: string }>;
   insertGeneratedImage?(image: GeneratedImageItem): Promise<{ ok: boolean; message: string }>;
 }
 

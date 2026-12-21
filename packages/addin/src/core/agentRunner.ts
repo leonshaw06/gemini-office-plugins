@@ -30,6 +30,7 @@ export interface AgentRunOptions {
   thinkingLevel: ThinkingLevel;
   enableWebSearch: boolean;
   customSystemPrompt?: string;
+  brandMemory?: string;
   workspaceArtifacts: WorkspaceArtifact[];
   history: UIMessage[];
   signal: AbortSignal;
@@ -46,6 +47,7 @@ function buildSystemPrompt(opts: {
   permissionMode: PermissionMode;
   contextPrompt: string;
   workspaceArtifacts: WorkspaceArtifact[];
+  brandMemory?: string;
   customSystemPrompt?: string;
 }): string {
   const modeNote =
@@ -77,6 +79,9 @@ function buildSystemPrompt(opts: {
     `\n## 当前宿主专有指引\n${opts.adapter.getSystemPromptAddon()}`,
     `\n## 当前打开文档的实时快照\n${opts.contextPrompt}`,
     wsSummary,
+    opts.brandMemory?.trim()
+      ? `\n## 品牌规范与长期记忆（请严格遵守）\n${opts.brandMemory.trim()}`
+      : '',
     opts.customSystemPrompt?.trim()
       ? `\n## 用户自定义指令\n${opts.customSystemPrompt.trim()}`
       : '',
@@ -271,6 +276,7 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
     permissionMode: opts.permissionMode,
     contextPrompt: snapshot.promptContext,
     workspaceArtifacts: opts.workspaceArtifacts,
+    brandMemory: opts.brandMemory,
     customSystemPrompt: opts.customSystemPrompt,
   });
 

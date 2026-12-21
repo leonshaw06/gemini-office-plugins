@@ -135,6 +135,21 @@ function toGeminiContents(messages: WireMessage[]): Content[] {
             : { ok: false, error: res.error || 'Tool execution failed' },
         },
       }));
+      // Append visual tool outputs as sibling inlineData parts for broad Gemini model/relay compatibility
+      for (const res of msg.toolResults) {
+        if (!res.ok || !res.images || res.images.length === 0) continue;
+        for (const img of res.images) {
+          if (!img.dataBase64 || !img.mimeType) continue;
+          const label = img.label ? `：${img.label}` : '';
+          parts.push({ text: `[工具 ${res.name} 返回的图片预览${label}]` });
+          parts.push({
+            inlineData: {
+              mimeType: img.mimeType,
+              data: img.dataBase64,
+            },
+          });
+        }
+      }
       contents.push({ role: 'user', parts });
     }
   }

@@ -34,6 +34,7 @@ import {
   type UpsertArtifactInput,
 } from './workspace/store.js';
 import {
+  compactAllConversationMedia,
   deleteConversation,
   deleteConversations,
   getConversation,
@@ -44,6 +45,13 @@ import {
 } from './conversations/store.js';
 import { pickLocalFolder } from './system/pickFolder.js';
 import { applyPptCropViaCom, type PptComCropState } from './system/pptCropCom.js';
+import {
+  exportPptSlideImageViaCom,
+  readPptNotesViaCom,
+  setPptNotesViaCom,
+  setPptShapeZOrderViaCom,
+  type PptZOrderCommand,
+} from './system/pptSlideCom.js';
 import {
   applyOfficeCropViaCom,
   exportWordVisualViaCom,
@@ -140,7 +148,12 @@ export function createApp(): Hono {
   const LOCAL_ONLY_PATHS = new Set([
     '/api/config/key',
     '/api/system/pick-folder',
+    '/api/conversations/compact-media',
     '/api/ppt/crop-image-com',
+    '/api/ppt/render-slide-com',
+    '/api/ppt/read-notes-com',
+    '/api/ppt/set-notes-com',
+    '/api/ppt/zorder-com',
     '/api/office/visual-selection',
     '/api/office/crop-image-com',
     '/api/office/export-visual-com',
@@ -330,6 +343,18 @@ export function createApp(): Hono {
     }
     const result = deleteConversations(body.ids as string[]);
     return c.json({ ok: true, ...result });
+  });
+
+  app.post('/api/conversations/compact-media', (c) => {
+    const denied = validateLocalSameOrigin({
+      fetchSite: c.req.header('sec-fetch-site'),
+      origin: c.req.header('origin'),
+    });
+    if (denied) {
+      return c.json({ ok: false, error: denied }, 403);
+    }
+    const stats = compactAllConversationMedia();
+    return c.json({ ok: true, ...stats });
   });
 
   app.delete('/api/conversations/:id', (c) => {
@@ -1092,6 +1117,176 @@ export function createApp(): Hono {
       dryRun: Boolean(body.dryRun),
     });
 
+    if (!result.ok) {
+      return c.json(result, result.unsupported ? 501 : 500);
+    }
+    return c.json(result);
+  });
+
+  app.post('/api/ppt/render-slide-com', async (c) => {
+    const denied = validateLocalSameOrigin({
+      fetchSite: c.req.header('sec-fetch-site'),
+      origin: c.req.header('origin'),
+    });
+    if (denied) {
+      return c.json({ ok: false, error: denied }, 403);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      slideIndex?: number;
+      fileName?: string;
+      widthPx?: number;
+    };
+    const slideIndex =
+      typeof body.slideIndex === 'number' && Number.isFinite(body.slideIndex) && body.slideIndex >= 1
+        ? Math.floor(body.slideIndex)
+        : undefined;
+    const widthPx =
+      typeof body.widthPx === 'number' && Number.isFinite(body.widthPx)
+        ? Math.max(320, Math.min(1920, Math.round(body.widthPx)))
+        : 1280;
+    const fileName =
+      typeof body.fileName === 'string' && body.fileName.trim()
+        ? body.fileName.trim().slice(0, 260)
+        : undefined;
+
+    const result = await exportPptSlideImageViaCom({ slideIndex, fileName, widthPx });
+    if (!result.ok) {
+      return c.json(result, result.unsupported ? 501 : 500);
+    }
+    return c.json(result);
+  });
+
+  app.post('/api/ppt/read-notes-com', async (c) => {
+    const denied = validateLocalSameOrigin({
+      fetchSite: c.req.header('sec-fetch-site'),
+      origin: c.req.header('origin'),
+    });
+    if (denied) {
+      return c.json({ ok: false, error: denied }, 403);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      slideIndex?: number;
+      fileName?: string;
+    };
+    const slideIndex =
+      typeof body.slideIndex === 'number' && Number.isFinite(body.slideIndex) && body.slideIndex >= 1
+        ? Math.floor(body.slideIndex)
+        : undefined;
+    const fileName =
+      typeof body.fileName === 'string' && body.fileName.trim()
+        ? body.fileName.trim().slice(0, 260)
+        : undefined;
+
+    const result = await readPptNotesViaCom({ slideIndex, fileName });
+    if (!result.ok) {
+      return c.json(result, result.unsupported ? 501 : 500);
+    }
+    return c.json(result);
+  });
+
+  app.post('/api/ppt/set-notes-com', async (c) => {
+    const denied = validateLocalSameOrigin({
+      fetchSite: c.req.header('sec-fetch-site'),
+      origin: c.req.header('origin'),
+    });
+    if (denied) {
+      return c.json({ ok: false, error: denied }, 403);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      slideIndex?: number;
+      fileName?: string;
+      notes?: unknown;
+      mode?: string;
+    };
+    if (typeof body.notes !== 'string') {
+      return c.json({ ok: false, error: 'notes 必须是字符串' }, 400);
+    }
+    const slideIndex =
+      typeof body.slideIndex === 'number' && Number.isFinite(body.slideIndex) && body.slideIndex >= 1
+        ? Math.floor(body.slideIndex)
+        : undefined;
+    const fileName =
+      typeof body.fileName === 'string' && body.fileName.trim()
+        ? body.fileName.trim().slice(0, 260)
+        : undefined;
+    const mode = body.mode === 'append' ? 'append' : 'replace';
+
+    const result = await setPptNotesViaCom({
+      slideIndex,
+      fileName,
+      notes: body.notes.slice(0, 20000),
+      mode,
+    });
+    if (!result.ok) {
+      return c.json(result, result.unsupported ? 501 : 500);
+    }
+    return c.json(result);
+  });
+
+  app.post('/api/ppt/zorder-com', async (c) => {
+    const denied = validateLocalSameOrigin({
+      fetchSite: c.req.header('sec-fetch-site'),
+      origin: c.req.header('origin'),
+    });
+    if (denied) {
+      return c.json({ ok: false, error: denied }, 403);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      slideIndex?: number;
+      fileName?: string;
+      shapeId?: string;
+      shapeName?: string;
+      zOrder?: string;
+      restoreZOrderPosition?: number;
+    };
+    const shapeId = typeof body.shapeId === 'string' ? body.shapeId.trim().slice(0, 64) : undefined;
+    const shapeName =
+      typeof body.shapeName === 'string' ? body.shapeName.trim().slice(0, 200) : undefined;
+    if (!shapeId && !shapeName) {
+      return c.json({ ok: false, error: '请提供 shapeId 或 shapeName' }, 400);
+    }
+
+    const allowedZOrder = new Set<PptZOrderCommand>([
+      'BringToFront',
+      'BringForward',
+      'SendBackward',
+      'SendToBack',
+    ]);
+    const validZOrder =
+      typeof body.zOrder === 'string' && allowedZOrder.has(body.zOrder as PptZOrderCommand)
+        ? (body.zOrder as PptZOrderCommand)
+        : undefined;
+    const restorePos =
+      typeof body.restoreZOrderPosition === 'number' &&
+      Number.isFinite(body.restoreZOrderPosition) &&
+      body.restoreZOrderPosition >= 1
+        ? Math.floor(body.restoreZOrderPosition)
+        : undefined;
+    if (!validZOrder && restorePos === undefined) {
+      return c.json({ ok: false, error: '请提供合法的 zOrder 或 restoreZOrderPosition' }, 400);
+    }
+
+    const slideIndex =
+      typeof body.slideIndex === 'number' && Number.isFinite(body.slideIndex) && body.slideIndex >= 1
+        ? Math.floor(body.slideIndex)
+        : undefined;
+    const fileName =
+      typeof body.fileName === 'string' && body.fileName.trim()
+        ? body.fileName.trim().slice(0, 260)
+        : undefined;
+
+    const result = await setPptShapeZOrderViaCom({
+      slideIndex,
+      fileName,
+      shapeId,
+      shapeName,
+      zOrder: validZOrder,
+      restoreZOrderPosition: restorePos,
+    });
     if (!result.ok) {
       return c.json(result, result.unsupported ? 501 : 500);
     }
