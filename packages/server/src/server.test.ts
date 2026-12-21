@@ -1202,3 +1202,247 @@ test('PPTX buildNativeSlidesBase64 preserves ultra-wide PNG aspect ratio on imag
   const ratio = cx / cy;
   assert.ok(Math.abs(ratio - 1548 / 118) < 0.2, `Expected ratio ~13.12, got ${ratio}`);
 });
+
+test('P2 MCP and Python routes enforce same-origin and opt-in gating', async () => {
+  const app = createApp();
+  const endpoints: Array<{ method: 'GET' | 'POST'; path: string }> = [
+    { method: 'GET', path: '/api/mcp/tools' },
+    { method: 'POST', path: '/api/mcp/call' },
+    { method: 'POST', path: '/api/mcp/reset' },
+    { method: 'GET', path: '/api/tools/python/status' },
+    { method: 'POST', path: '/api/tools/python/exec' },
+  ];
+
+  for (const ep of endpoints) {
+    const crossOrigin = await app.request(ep.path, {
+      method: ep.method,
+      headers: {
+        Origin: 'https://evil.example',
+        ...(ep.method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: ep.method === 'POST' ? JSON.stringify({}) : undefined,
+    });
+    assert.equal(crossOrigin.status, 403, `Expected 403 cross-origin for ${ep.method} ${ep.path}`);
+    assert.equal(crossOrigin.headers.get('access-control-allow-origin'), null);
+
+    const crossSite = await app.request(ep.path, {
+      method: ep.method,
+      headers: {
+        'Sec-Fetch-Site': 'cross-site',
+        ...(ep.method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: ep.method === 'POST' ? JSON.stringify({}) : undefined,
+    });
+    assert.equal(crossSite.status, 403, `Expected 403 cross-site for ${ep.method} ${ep.path}`);
+  }
+
+  // Python exec must be rejected with 403 when enablePythonSandbox is disabled (default)
+  const cfg = (await (await app.request('/api/config')).json()) as {
+    enablePythonSandbox?: boolean;
+  };
+  if (!cfg.enablePythonSandbox) {
+    const disabledExec = await app.request('/api/tools/python/exec', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://localhost:3443',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code: 'print(1+1)' }),
+    });
+    assert.equal(disabledExec.status, 403);
+  }
+});
+
+test('P2 buildMcpQualifiedName sanitizes names and caps length at 63 chars', async () => {
+  const { buildMcpQualifiedName, resolveMcpServerToolSlug } = await import('./system/mcpClient.js');
+
+  const simple = buildMcpQualifiedName('fs:local', 'read.file');
+  assert.equal(simple, 'mcp__fs_local__read_file');
+
+  const veryLong = buildMcpQualifiedName(
+    'enterprise_analytics_server_with_long_name',
+    'compute_quarterly_revenue_breakdown_with_adjustments_and_forecasts',
+  );
+  assert.ok(veryLong.length <= 63, `Expected <= 63 chars, got ${veryLong.length}`);
+  assert.match(veryLong, /^mcp__[a-zA-Z0-9_-]+$/);
+
+  const used = new Set<string>();
+  assert.equal(resolveMcpServerToolSlug({ id: 'mcp_mxwzbj4s_axs', name: 'consensus' }, used), 'consensus');
+  assert.equal(resolveMcpServerToolSlug({ id: 'mcp_abcd1234_xyz', name: 'consensus' }, used), 'consensus_2');
+  assert.equal(resolveMcpServerToolSlug({ id: 'custom_id', name: 'Ignored Name' }, used), 'custom_id');
+});
+
+test('P2 Python sandbox probes runtime, runs math/inputs safely, and handles errors', async () => {
+  const { probePythonRuntime, runPythonInSandbox } = await import('./system/pythonSandbox.js');
+
+  const status = await probePythonRuntime();
+  assert.equal(status.ok, true, `Expected local python available, got error: ${status.error}`);
+  assert.ok(status.version);
+  assert.equal(typeof status.packages.numpy, 'boolean');
+
+  // Arithmetic + sanitized input filename (path traversal stripped to basename inside temp dir)
+  const okRes = await runPythonInSandbox({
+    code: [
+      'import csv, os',
+      'assert os.path.exists("evil.csv"), "missing sanitized file"',
+      'with open("evil.csv", "r", encoding="utf-8") as f:',
+      '    rows = list(csv.DictReader(f))',
+      'total = sum(int(r["v"]) for r in rows)',
+      'with open("chart.png", "wb") as img:',
+      '    img.write(bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082"))',
+      'print(f"TOTAL={total}")',
+    ].join('\n'),
+    inputs: [{ name: '../nested/../evil.csv', content: 'v\n10\n25\n7\n' }],
+    timeoutSec: 15,
+  });
+  assert.equal(okRes.ok, true, okRes.error || okRes.stderr);
+  assert.ok(okRes.stdout.includes('TOTAL=42'));
+  assert.equal(okRes.images.length, 1);
+  assert.equal(okRes.images[0]?.mimeType, 'image/png');
+  assert.equal(okRes.images[0]?.label, 'chart.png');
+  assert.ok(okRes.outputFiles.some((f) => f.name === 'chart.png'));
+
+  // Nonzero / syntax error path
+  const badRes = await runPythonInSandbox({
+    code: 'raise ValueError("boom_test")',
+    timeoutSec: 10,
+  });
+  assert.equal(badRes.ok, false);
+  assert.ok((badRes.stderr + (badRes.error || '')).includes('boom_test'));
+
+  // Empty code rejected cleanly
+  const emptyRes = await runPythonInSandbox({ code: '   ' });
+  assert.equal(emptyRes.ok, false);
+});
+
+test('P2 McpClientManager connects to stdio mock server, lists tools, maps images, and resets', async () => {
+  const { mcpManager } = await import('./system/mcpClient.js');
+
+  const png1x1 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const mockServerScript = [
+    'const rl = require("readline").createInterface({ input: process.stdin, crlfDelay: Infinity });',
+    'rl.on("line", (line) => {',
+    '  if (!line.trim()) return;',
+    '  const msg = JSON.parse(line);',
+    '  if (msg.method === "initialize") {',
+    '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "mock", version: "1.0" } } }) + "\\n");',
+    '  } else if (msg.method === "tools/list") {',
+    '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo_chart", description: "returns text and png", inputSchema: { type: "object", properties: { label: { type: "string" } } } }] } }) + "\\n");',
+    '  } else if (msg.method === "tools/call") {',
+    `    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "ok:" + (msg.params?.arguments?.label || "") }, { type: "image", mimeType: "image/png", data: "${png1x1}" }] } }) + "\\n");`,
+    '  }',
+    '});',
+  ].join('\n');
+
+  const servers = [
+    {
+      id: 'mock_stdio',
+      name: 'Mock STDIO',
+      transport: 'stdio' as const,
+      enabled: true,
+      command: process.execPath,
+      args: ['-e', mockServerScript],
+    },
+  ];
+
+  try {
+    const listed = await mcpManager.listAllTools(servers);
+    assert.equal(listed.errors.length, 0, JSON.stringify(listed.errors));
+    assert.equal(listed.tools.length, 1);
+    assert.equal(listed.tools[0]?.qualifiedName, 'mcp__mock_stdio__echo_chart');
+
+    const callRes = await mcpManager.callTool(servers, {
+      qualifiedName: 'mcp__mock_stdio__echo_chart',
+      args: { label: 'sales' },
+    });
+    assert.equal(callRes.ok, true);
+    assert.equal(callRes.output, 'ok:sales');
+    assert.equal(callRes.images?.length, 1);
+    assert.equal(callRes.images?.[0]?.mimeType, 'image/png');
+    assert.equal(callRes.images?.[0]?.dataBase64, png1x1);
+  } finally {
+    mcpManager.resetAll();
+  }
+});
+
+test('P2 McpClientManager supports Streamable HTTP JSON and SSE responses', async () => {
+  const http = await import('node:http');
+  const { mcpManager } = await import('./system/mcpClient.js');
+
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += String(chunk);
+    });
+    req.on('end', () => {
+      const msg = raw ? (JSON.parse(raw) as { id?: number; method?: string }) : {};
+      res.setHeader('Mcp-Session-Id', 'sess-test-1');
+      if (msg.method === 'notifications/initialized') {
+        res.statusCode = 202;
+        res.end();
+        return;
+      }
+      if (msg.method === 'initialize') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { protocolVersion: '2024-11-05', capabilities: {}, serverInfo: { name: 'http-mock', version: '1.0' } },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'tools/list') {
+        res.setHeader('Content-Type', 'text/event-stream');
+        res.end(
+          `data: ${JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { tools: [{ name: 'ping_http', description: 'ping', inputSchema: { type: 'object', properties: {} } }] },
+          })}\n\n`,
+        );
+        return;
+      }
+      if (msg.method === 'tools/call') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { content: [{ type: 'text', text: `sid:${req.headers['mcp-session-id']}` }] },
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const url = `http://127.0.0.1:${addr.port}/mcp`;
+
+  const servers = [
+    { id: 'mock_http', name: 'Mock HTTP', transport: 'http' as const, enabled: true, url },
+  ];
+
+  try {
+    const listed = await mcpManager.listAllTools(servers);
+    assert.equal(listed.errors.length, 0, JSON.stringify(listed.errors));
+    assert.equal(listed.tools[0]?.qualifiedName, 'mcp__mock_http__ping_http');
+
+    const callRes = await mcpManager.callTool(servers, {
+      qualifiedName: 'mcp__mock_http__ping_http',
+      args: {},
+    });
+    assert.equal(callRes.ok, true);
+    assert.equal(callRes.output, 'sid:sess-test-1');
+  } finally {
+    mcpManager.resetAll();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

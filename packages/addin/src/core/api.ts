@@ -30,7 +30,12 @@ export interface SaveConfigPayload {
   webSearchApiKey?: string;
   customSystemPrompt?: string;
   brandMemory?: string;
+  brandRulesEnabled?: AppConfigPublic['brandRulesEnabled'];
+  brandRules?: AppConfigPublic['brandRules'];
   customSkills?: AppConfigPublic['customSkills'];
+  enablePythonSandbox?: boolean;
+  pythonPath?: string;
+  mcpServers?: AppConfigPublic['mcpServers'];
   chatHistoryDir?: string;
   providers?: Array<{
     id: string;
@@ -301,6 +306,104 @@ export async function runWebFetchTool(url: string): Promise<{
     content: string;
     truncated: boolean;
   }>(res);
+}
+
+export async function fetchMcpToolsApi(): Promise<{
+  tools: import('@gemini-office/shared').McpToolInfo[];
+  errors: Array<{ serverId: string; serverName: string; error: string }>;
+}> {
+  const res = await fetch('/api/mcp/tools');
+  return jsonOrThrow(res);
+}
+
+export async function callMcpToolApi(payload: {
+  qualifiedName: string;
+  args: Record<string, unknown>;
+}): Promise<{
+  ok: boolean;
+  summary?: string;
+  output?: unknown;
+  images?: import('@gemini-office/shared').ToolResultImage[];
+  error?: string;
+}> {
+  const res = await fetch('/api/mcp/call', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return (await res.json().catch(() => ({ ok: false, error: `MCP 调用失败 (${res.status})` }))) as {
+    ok: boolean;
+    summary?: string;
+    output?: unknown;
+    images?: import('@gemini-office/shared').ToolResultImage[];
+    error?: string;
+  };
+}
+
+export async function fetchPythonStatusApi(pythonPath?: string): Promise<{
+  ok: boolean;
+  executable: string;
+  version?: string;
+  packages: Record<string, boolean>;
+  error?: string;
+}> {
+  const qs = pythonPath?.trim() ? `?pythonPath=${encodeURIComponent(pythonPath.trim())}` : '';
+  const res = await fetch(`/api/tools/python/status${qs}`);
+  return (await res.json().catch(() => ({
+    ok: false,
+    executable: 'python',
+    packages: {},
+    error: `HTTP ${res.status}`,
+  }))) as {
+    ok: boolean;
+    executable: string;
+    version?: string;
+    packages: Record<string, boolean>;
+    error?: string;
+  };
+}
+
+export async function runPythonExecTool(payload: {
+  code: string;
+  timeoutSec?: number;
+  inputs?: Array<{ name: string; content: string; base64?: boolean }>;
+}): Promise<{
+  ok: boolean;
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  elapsedMs: number;
+  images: import('@gemini-office/shared').ToolResultImage[];
+  outputFiles: Array<{ name: string; sizeBytes: number }>;
+  error?: string;
+}> {
+  const res = await fetch('/api/tools/python/exec', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return (await res.json().catch(() => ({
+    ok: false,
+    stdout: '',
+    stderr: '',
+    exitCode: null,
+    timedOut: false,
+    elapsedMs: 0,
+    images: [],
+    outputFiles: [],
+    error: `HTTP ${res.status}`,
+  }))) as {
+    ok: boolean;
+    stdout: string;
+    stderr: string;
+    exitCode: number | null;
+    timedOut: boolean;
+    elapsedMs: number;
+    images: import('@gemini-office/shared').ToolResultImage[];
+    outputFiles: Array<{ name: string; sizeBytes: number }>;
+    error?: string;
+  };
 }
 
 export async function listWorkspaceArtifacts(): Promise<WorkspaceArtifact[]> {

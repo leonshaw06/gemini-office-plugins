@@ -1,5 +1,7 @@
 import {
+  formatBrandRulesForHost,
   getCitationInstructionForHost,
+  type BrandRuleItem,
   type GeneratedImageItem,
   type GroundingSource,
   type PendingQuoteItem,
@@ -14,7 +16,7 @@ import {
   type WireMessage,
   type WorkspaceArtifact,
 } from '@gemini-office/shared';
-import { streamChatTurn } from './api';
+import { callMcpToolApi, fetchMcpToolsApi, streamChatTurn } from './api';
 import { executeCommonTool, getCommonTools, isCommonTool } from './commonTools';
 import type { HostAdapter, ToolExecutionContext } from './hostAdapter';
 
@@ -29,8 +31,12 @@ export interface AgentRunOptions {
   permissionMode: PermissionMode;
   thinkingLevel: ThinkingLevel;
   enableWebSearch: boolean;
+  enablePythonSandbox?: boolean;
+  hasMcpServers?: boolean;
   customSystemPrompt?: string;
   brandMemory?: string;
+  brandRulesEnabled?: boolean;
+  brandRules?: BrandRuleItem[];
   workspaceArtifacts: WorkspaceArtifact[];
   history: UIMessage[];
   signal: AbortSignal;
@@ -48,6 +54,8 @@ function buildSystemPrompt(opts: {
   contextPrompt: string;
   workspaceArtifacts: WorkspaceArtifact[];
   brandMemory?: string;
+  brandRulesEnabled?: boolean;
+  brandRules?: BrandRuleItem[];
   customSystemPrompt?: string;
 }): string {
   const modeNote =
@@ -66,6 +74,14 @@ function buildSystemPrompt(opts: {
       : '';
 
   const citationRule = getCitationInstructionForHost(opts.adapter.host);
+  const brandRulesText = formatBrandRulesForHost(
+    {
+      brandRulesEnabled: opts.brandRulesEnabled,
+      brandRules: opts.brandRules,
+      brandMemory: opts.brandMemory,
+    },
+    opts.adapter.host,
+  );
 
   return [
     `你是嵌入在 Microsoft ${opts.adapter.displayName} 侧边栏中的专业 AI 办公代理（Gemini Office）。`,
@@ -79,11 +95,9 @@ function buildSystemPrompt(opts: {
     `\n## 当前宿主专有指引\n${opts.adapter.getSystemPromptAddon()}`,
     `\n## 当前打开文档的实时快照\n${opts.contextPrompt}`,
     wsSummary,
-    opts.brandMemory?.trim()
-      ? `\n## 品牌规范与长期记忆（请严格遵守）\n${opts.brandMemory.trim()}`
-      : '',
+    brandRulesText ? `\n## 品牌与文档规范（请严格遵守）\n${brandRulesText}` : '',
     opts.customSystemPrompt?.trim()
-      ? `\n## 用户自定义指令\n${opts.customSystemPrompt.trim()}`
+      ? `\n## 回答风格\n${opts.customSystemPrompt.trim()}`
       : '',
   ]
     .filter(Boolean)
@@ -277,12 +291,29 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
     contextPrompt: snapshot.promptContext,
     workspaceArtifacts: opts.workspaceArtifacts,
     brandMemory: opts.brandMemory,
+    brandRulesEnabled: opts.brandRulesEnabled,
+    brandRules: opts.brandRules,
     customSystemPrompt: opts.customSystemPrompt,
   });
 
   const allHostTools = opts.adapter.getTools();
-  const allCommonTools = getCommonTools(opts.enableWebSearch);
-  const combinedTools: ToolDefinition[] = [...allHostTools, ...allCommonTools];
+  const allCommonTools = getCommonTools(opts.enableWebSearch, Boolean(opts.enablePythonSandbox));
+  let mcpToolDefs: ToolDefinition[] = [];
+  if (opts.hasMcpServers) {
+    try {
+      const mcpRes = await fetchMcpToolsApi();
+      mcpToolDefs = (mcpRes.tools || []).map((t) => ({
+        name: t.qualifiedName,
+        description: t.description,
+        category: 'write' as const,
+        host: 'common' as const,
+        parameters: t.inputSchema,
+      }));
+    } catch {
+      // Keep running even if an external MCP server is unreachable
+    }
+  }
+  const combinedTools: ToolDefinition[] = [...allHostTools, ...allCommonTools, ...mcpToolDefs];
   const toolMap = new Map<string, ToolDefinition>(combinedTools.map((t) => [t.name, t]));
 
   const exposedTools =
@@ -448,7 +479,9 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
       const category = def?.category || 'write';
       const preview = isCommonTool(call.name)
         ? describeCommonTool(call)
-        : opts.adapter.describeActionPreview(call);
+        : call.name.startsWith('mcp__')
+          ? `调用外部 MCP 工具：${call.name}`
+          : opts.adapter.describeActionPreview(call);
 
       const initialStatus: ToolStatus =
         category === 'write' && !approveAllRemaining ? 'pending_approval' : 'running';
@@ -502,10 +535,37 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
           opts.providerId,
           opts.onWorkspaceChanged,
         );
+      } else if (call.name.startsWith('mcp__')) {
+        const mcpRes = await callMcpToolApi({
+          qualifiedName: call.name,
+          args: call.args || {},
+        });
+        result = {
+          callId: call.id,
+          name: call.name,
+          ok: mcpRes.ok,
+          summary: mcpRes.summary,
+          output: mcpRes.output,
+          images: mcpRes.images,
+          error: mcpRes.error,
+        };
       } else {
         result = await opts.adapter.executeTool(call, execContext);
         if (result.ok && category === 'write') {
           opts.onMutationApplied?.();
+        }
+      }
+      // Register any returned PNG charts (e.g. from python_exec / MCP) so PPT/Word can insert them immediately
+      if (result.ok && result.images && result.images.length > 0) {
+        for (const img of result.images) {
+          if (!img.dataBase64 || !img.mimeType.startsWith('image/')) continue;
+          execContext.registerGeneratedImage({
+            id: `toolimg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+            mimeType: img.mimeType,
+            dataBase64: img.dataBase64,
+            prompt: img.label || call.name,
+            sizeBytes: Math.floor((img.dataBase64.length * 3) / 4),
+          });
         }
       }
 
@@ -541,6 +601,8 @@ function describeCommonTool(call: ToolCallRequest): string {
       return `联网检索：${String(call.args.query || '')}`;
     case 'web_fetch':
       return `抓取网页正文：${String(call.args.url || '')}`;
+    case 'python_exec':
+      return `执行本地 Python 脚本（${Number(call.args.timeoutSec ?? 20)}s 超时）`;
     default:
       return call.name;
   }

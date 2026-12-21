@@ -8,11 +8,15 @@ import {
   getWorkspaceArtifact,
   listWorkspaceArtifacts,
   pushWorkspaceArtifact,
+  runPythonExecTool,
   runWebFetchTool,
   runWebSearchTool,
 } from './api';
 
-export function getCommonTools(enableWebSearch: boolean): ToolDefinition[] {
+export function getCommonTools(
+  enableWebSearch: boolean,
+  enablePythonSandbox = false,
+): ToolDefinition[] {
   const tools: ToolDefinition[] = [
     {
       name: 'workspace_list_artifacts',
@@ -108,6 +112,43 @@ export function getCommonTools(enableWebSearch: boolean): ToolDefinition[] {
     });
   }
 
+  if (enablePythonSandbox) {
+    tools.push({
+      name: 'python_exec',
+      description:
+        '【本地 Python 计算/绘图沙盒】在独立临时目录中执行 Python 3 代码（支持 numpy / pandas / openpyxl / matplotlib 等已安装库），适合复杂统计分析、预测回归、大表清洗与高质量出图。生成的 .png/.jpg 图片会自动回传展示并可用于插图。',
+      category: 'write',
+      host: 'common',
+      parameters: {
+        type: 'object',
+        properties: {
+          code: {
+            type: 'string',
+            description: '要执行的 Python 3 脚本源码（可将图片保存到当前工作目录，如 plt.savefig("chart.png")）',
+          },
+          timeoutSec: {
+            type: 'integer',
+            description: '可选：超时秒数（默认 20，最大 60）',
+          },
+          inputs: {
+            type: 'array',
+            description: '可选：写入沙盒临时目录的输入文件列表（如 CSV / JSON 数据）',
+            items: {
+              type: 'object',
+              properties: {
+                name: { type: 'string', description: '文件名，如 data.csv' },
+                content: { type: 'string', description: '文本内容或 Base64' },
+                base64: { type: 'boolean', description: '若 content 为 Base64 则设为 true' },
+              },
+              required: ['name', 'content'],
+            },
+          },
+        },
+        required: ['code'],
+      },
+    });
+  }
+
   return tools;
 }
 
@@ -117,7 +158,8 @@ export function isCommonTool(name: string): boolean {
     name === 'workspace_read_artifact' ||
     name === 'workspace_push_artifact' ||
     name === 'web_search' ||
-    name === 'web_fetch'
+    name === 'web_fetch' ||
+    name === 'python_exec'
   );
 }
 
@@ -209,6 +251,37 @@ export async function executeCommonTool(
         ok: true,
         summary: `已抓取网页${res.title ? `「${res.title.slice(0, 28)}」` : ''}（${res.content.length} 字）`,
         output: res,
+      };
+    }
+
+    if (call.name === 'python_exec') {
+      const code = String(call.args.code || '').trim();
+      if (!code) {
+        return { callId: call.id, name: call.name, ok: false, error: '缺少 code 参数' };
+      }
+      const res = await runPythonExecTool({
+        code,
+        timeoutSec: typeof call.args.timeoutSec === 'number' ? call.args.timeoutSec : undefined,
+        inputs: Array.isArray(call.args.inputs)
+          ? (call.args.inputs as Array<{ name: string; content: string; base64?: boolean }>)
+          : undefined,
+      });
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: res.ok,
+        summary: res.ok
+          ? `Python 执行完成（${res.elapsedMs}ms${res.images.length > 0 ? ` · ${res.images.length} 张图` : ''}）`
+          : undefined,
+        error: res.ok ? undefined : res.error || res.stderr || 'Python 执行失败',
+        output: {
+          stdout: res.stdout,
+          stderr: res.stderr,
+          exitCode: res.exitCode,
+          elapsedMs: res.elapsedMs,
+          outputFiles: res.outputFiles,
+        },
+        images: res.images.length > 0 ? res.images : undefined,
       };
     }
 

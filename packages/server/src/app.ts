@@ -26,6 +26,8 @@ import {
 } from './config/store.js';
 import { generateGeminiImage, getProviderAdapter } from './providers/index.js';
 import { fetchWebPageMarkdown, runPluggableWebSearch } from './system/webTools.js';
+import { mcpManager } from './system/mcpClient.js';
+import { probePythonRuntime, runPythonInSandbox } from './system/pythonSandbox.js';
 import {
   clearArtifacts,
   deleteArtifact,
@@ -150,6 +152,11 @@ export function createApp(): Hono {
     '/api/config/key',
     '/api/system/pick-folder',
     '/api/conversations/compact-media',
+    '/api/mcp/tools',
+    '/api/mcp/call',
+    '/api/mcp/reset',
+    '/api/tools/python/status',
+    '/api/tools/python/exec',
     '/api/ppt/crop-image-com',
     '/api/ppt/render-slide-com',
     '/api/ppt/read-notes-com',
@@ -213,6 +220,9 @@ export function createApp(): Hono {
     try {
       const patch = (await c.req.json()) as SaveConfigPatch;
       const saved = saveConfig(patch);
+      if (patch.mcpServers !== undefined) {
+        mcpManager.resetAll();
+      }
       return c.json(toPublicConfig(saved));
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -513,6 +523,92 @@ export function createApp(): Hono {
         message.includes('禁止访问') || message.includes('无效的 URL') || message.includes('仅支持');
       return c.json({ ok: false, error: message }, isPolicyErr ? 400 : 500);
     }
+  });
+
+  // Local MCP Client routes (strictly same-origin / localhost)
+  app.get('/api/mcp/tools', async (c) => {
+    const denied = validateLocalSameOrigin({
+      fetchSite: c.req.header('sec-fetch-site'),
+      origin: c.req.header('origin'),
+    });
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const config = loadConfig();
+    const servers = config.mcpServers || [];
+    if (servers.filter((s) => s.enabled).length === 0) {
+      return c.json({ ok: true, tools: [], errors: [] });
+    }
+    const result = await mcpManager.listAllTools(servers);
+    return c.json({ ok: true, ...result });
+  });
+
+  app.post('/api/mcp/call', async (c) => {
+    const denied = validateLocalSameOrigin({
+      fetchSite: c.req.header('sec-fetch-site'),
+      origin: c.req.header('origin'),
+    });
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      qualifiedName?: string;
+      serverId?: string;
+      toolName?: string;
+      args?: Record<string, unknown>;
+    };
+    const config = loadConfig();
+    const res = await mcpManager.callTool(config.mcpServers || [], body);
+    return c.json(res, res.ok ? 200 : 400);
+  });
+
+  app.post('/api/mcp/reset', (c) => {
+    const denied = validateLocalSameOrigin({
+      fetchSite: c.req.header('sec-fetch-site'),
+      origin: c.req.header('origin'),
+    });
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    mcpManager.resetAll();
+    return c.json({ ok: true });
+  });
+
+  // Local Python compute & chart sandbox (strictly same-origin + opt-in config flag)
+  app.get('/api/tools/python/status', async (c) => {
+    const denied = validateLocalSameOrigin({
+      fetchSite: c.req.header('sec-fetch-site'),
+      origin: c.req.header('origin'),
+    });
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const config = loadConfig();
+    const customPath = c.req.query('pythonPath')?.trim() || config.pythonPath;
+    const status = await probePythonRuntime(customPath);
+    return c.json(status);
+  });
+
+  app.post('/api/tools/python/exec', async (c) => {
+    const denied = validateLocalSameOrigin({
+      fetchSite: c.req.header('sec-fetch-site'),
+      origin: c.req.header('origin'),
+    });
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const config = loadConfig();
+    if (!config.enablePythonSandbox) {
+      return c.json(
+        {
+          ok: false,
+          error: '本地 Python 计算沙盒尚未启用，请在「设置 → 扩展能力」中勾选启用。',
+        },
+        403,
+      );
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      code?: string;
+      timeoutSec?: number;
+      inputs?: Array<{ name: string; content: string; base64?: boolean }>;
+    };
+    const result = await runPythonInSandbox({
+      code: String(body.code || ''),
+      pythonPath: config.pythonPath,
+      timeoutSec: body.timeoutSec,
+      inputs: body.inputs,
+    });
+    return c.json(result, result.ok ? 200 : 400);
   });
 
   const waitForHeartbeat = (ms: number, onCancel: (cancel: () => void) => void) =>

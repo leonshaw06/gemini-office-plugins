@@ -297,5 +297,44 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
     );
   }
 
+  if (request.name === 'python_exec') {
+    const inputs = Array.isArray(a.inputs)
+      ? (a.inputs as Array<{ name?: unknown }>).map((f) => String(f?.name || '')).filter(Boolean)
+      : [];
+    return (
+      <div className="space-y-1 text-[12px]">
+        <div className="flex flex-wrap items-center gap-1">
+          <Badge tone="amber">Python 沙盒</Badge>
+          {typeof a.timeoutSec === 'number' && <Badge tone="slate">超时 {a.timeoutSec}s</Badge>}
+          {inputs.length > 0 && (
+            <Badge tone="blue">输入：{inputs.join(', ').slice(0, 60)}</Badge>
+          )}
+        </div>
+        {typeof a.code === 'string' && a.code && (
+          <pre className="text-[11px] bg-slate-900 text-slate-100 px-2 py-1.5 rounded overflow-x-auto max-h-36">
+            {a.code.slice(0, 800)}
+          </pre>
+        )}
+      </div>
+    );
+  }
+
+  if (request.name.startsWith('mcp__')) {
+    const hasArgs = Object.keys(a).length > 0;
+    return (
+      <div className="space-y-1 text-[12px]">
+        <div className="flex flex-wrap items-center gap-1">
+          <Badge tone="blue">MCP 工具</Badge>
+          <Badge tone="slate">{request.name}</Badge>
+        </div>
+        {hasArgs && (
+          <pre className="text-[11px] bg-slate-50 border border-slate-200 text-slate-800 px-2 py-1 rounded overflow-x-auto max-h-24">
+            {JSON.stringify(a, null, 2).slice(0, 500)}
+          </pre>
+        )}
+      </div>
+    );
+  }
+
   return null;
 };

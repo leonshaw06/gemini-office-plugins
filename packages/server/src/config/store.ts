@@ -2,11 +2,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Agent, ProxyAgent, setGlobalDispatcher } from 'undici';
-import type {
-  AppConfig,
-  AppConfigPublic,
-  ProviderProfile,
-  ProviderProfilePublic,
+import {
+  resolveBrandRules,
+  type AppConfig,
+  type AppConfigPublic,
+  type BrandRuleCategory,
+  type BrandRuleItem,
+  type ProviderProfile,
+  type ProviderProfilePublic,
 } from '@gemini-office/shared';
 
 const CONFIG_DIR = path.join(os.homedir(), '.gemini-office');
@@ -123,13 +126,48 @@ export interface SaveConfigPatch {
   webSearchApiKey?: string;
   customSystemPrompt?: string;
   brandMemory?: string;
+  brandRulesEnabled?: boolean;
+  brandRules?: BrandRuleItem[];
   customSkills?: AppConfig['customSkills'];
+  enablePythonSandbox?: boolean;
+  pythonPath?: string;
+  mcpServers?: AppConfig['mcpServers'];
   chatHistoryDir?: string;
   providers?: Array<
     Omit<ProviderProfile, 'apiKey'> & {
       apiKey?: string;
     }
   >;
+}
+
+function sanitizeBrandRules(raw: AppConfig['brandRules']): BrandRuleItem[] {
+  if (!Array.isArray(raw)) return [];
+  const allowedCategories = new Set<BrandRuleCategory>(['common', 'word', 'excel', 'powerpoint']);
+  const out: BrandRuleItem[] = [];
+  const seen = new Set<string>();
+  for (const item of raw.slice(0, 100)) {
+    if (!item || typeof item !== 'object') continue;
+    const text = String(item.text || '').trim().slice(0, 2000);
+    if (!text) continue;
+    let id = String(item.id || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 64);
+    if (!id || seen.has(id)) {
+      id = `rule_${out.length + 1}_${Math.random().toString(36).slice(2, 6)}`;
+    }
+    seen.add(id);
+    const category: BrandRuleCategory = allowedCategories.has(item.category)
+      ? item.category
+      : 'common';
+    out.push({
+      id,
+      category,
+      text,
+      enabled: item.enabled !== false,
+    });
+  }
+  return out;
 }
 
 function sanitizeCustomSkills(raw: AppConfig['customSkills']): NonNullable<AppConfig['customSkills']> {
@@ -158,6 +196,110 @@ function sanitizeCustomSkills(raw: AppConfig['customSkills']): NonNullable<AppCo
         ? item.recommendedMode
         : undefined;
     out.push({ id, host, name, description, prompt, recommendedMode });
+  }
+  return out;
+}
+
+const SECRET_MASK = '••••••••';
+
+function maskSecretMap(raw?: Record<string, string>): Record<string, string> | undefined {
+  if (!raw) return undefined;
+  const entries = Object.entries(raw);
+  if (entries.length === 0) return undefined;
+  return Object.fromEntries(entries.map(([k]) => [k, SECRET_MASK]));
+}
+
+function mergeSecretMap(
+  incoming?: Record<string, string>,
+  previous?: Record<string, string>,
+): Record<string, string> | undefined {
+  if (!incoming) return previous;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(incoming)) {
+    const key = k.trim();
+    if (!key) continue;
+    const val = String(v);
+    out[key] = val === SECRET_MASK ? previous?.[key] ?? '' : val;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function sanitizeMcpServers(
+  raw: AppConfig['mcpServers'],
+  previous?: AppConfig['mcpServers'],
+): NonNullable<AppConfig['mcpServers']> {
+  if (!Array.isArray(raw)) return [];
+  const prevById = new Map((previous || []).map((s) => [s.id, s]));
+  const out: NonNullable<AppConfig['mcpServers']> = [];
+  const seen = new Set<string>();
+  for (const item of raw.slice(0, 20)) {
+    if (!item || typeof item !== 'object') continue;
+    const transport = item.transport === 'http' ? 'http' : 'stdio';
+    const name = String(item.name || '').trim().slice(0, 60);
+    const command = typeof item.command === 'string' ? item.command.trim().slice(0, 260) : undefined;
+    const url = typeof item.url === 'string' ? item.url.trim().slice(0, 500) : undefined;
+    if (transport === 'stdio' && !command) continue;
+    if (transport === 'http' && !url) continue;
+    let id = String(item.id || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 32);
+    if (!id || seen.has(id)) {
+      const slug = name
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '_')
+        .replace(/^[_-]+|[_-]+$/g, '')
+        .slice(0, 20);
+      const base = slug || `mcp_${out.length + 1}`;
+      id = base;
+      let n = 2;
+      while (seen.has(id)) {
+        const suffix = `_${n++}`;
+        id = `${base.slice(0, Math.max(1, 20 - suffix.length))}${suffix}`;
+      }
+    }
+    seen.add(id);
+    const prevServer = prevById.get(id);
+    const args = Array.isArray(item.args)
+      ? item.args.map((a) => String(a)).slice(0, 40)
+      : undefined;
+    const rawEnv =
+      item.env && typeof item.env === 'object'
+        ? Object.fromEntries(
+            Object.entries(item.env)
+              .filter(([k]) => Boolean(k.trim()))
+              .slice(0, 30)
+              .map(([k, v]) => [k.trim(), String(v)]),
+          )
+        : undefined;
+    const rawHeaders =
+      item.headers && typeof item.headers === 'object'
+        ? Object.fromEntries(
+            Object.entries(item.headers)
+              .filter(([k]) => Boolean(k.trim()))
+              .slice(0, 20)
+              .map(([k, v]) => [k.trim(), String(v)]),
+          )
+        : undefined;
+    const env = mergeSecretMap(rawEnv, prevServer?.env);
+    const headers = mergeSecretMap(rawHeaders, prevServer?.headers);
+    const rawTimeout = Number(item.timeoutSeconds);
+    const timeoutSeconds =
+      Number.isFinite(rawTimeout) && rawTimeout > 0
+        ? Math.min(600, Math.max(5, Math.round(rawTimeout)))
+        : undefined;
+    out.push({
+      id,
+      name: name || id,
+      transport,
+      enabled: item.enabled !== false,
+      command: transport === 'stdio' ? command : undefined,
+      args: transport === 'stdio' ? args : undefined,
+      url: transport === 'http' ? url : undefined,
+      env: transport === 'stdio' ? env : undefined,
+      headers: transport === 'http' ? headers : undefined,
+      timeoutSeconds,
+    });
   }
   return out;
 }
@@ -228,11 +370,29 @@ export function saveConfig(patch: SaveConfigPatch): AppConfig {
     brandMemory:
       patch.brandMemory !== undefined
         ? patch.brandMemory.slice(0, 12000)
-        : current.brandMemory,
+        : patch.brandRules !== undefined
+          ? undefined
+          : current.brandMemory,
+    brandRulesEnabled:
+      patch.brandRulesEnabled !== undefined
+        ? Boolean(patch.brandRulesEnabled)
+        : current.brandRulesEnabled ?? true,
+    brandRules:
+      patch.brandRules !== undefined ? sanitizeBrandRules(patch.brandRules) : current.brandRules,
     customSkills:
       patch.customSkills !== undefined
         ? sanitizeCustomSkills(patch.customSkills)
         : current.customSkills,
+    enablePythonSandbox:
+      patch.enablePythonSandbox !== undefined
+        ? Boolean(patch.enablePythonSandbox)
+        : Boolean(current.enablePythonSandbox),
+    pythonPath:
+      patch.pythonPath !== undefined ? patch.pythonPath.trim() || undefined : current.pythonPath,
+    mcpServers:
+      patch.mcpServers !== undefined
+        ? sanitizeMcpServers(patch.mcpServers, current.mcpServers)
+        : current.mcpServers,
     chatHistoryDir: nextChatHistoryDir,
   };
 
@@ -278,7 +438,16 @@ export function toPublicConfig(config: AppConfig): AppConfigPublic {
     webSearchApiKeyMasked: maskKey(config.webSearchApiKey || ''),
     customSystemPrompt: config.customSystemPrompt,
     brandMemory: config.brandMemory,
+    brandRulesEnabled: config.brandRulesEnabled !== false,
+    brandRules: resolveBrandRules(config.brandRules, config.brandMemory),
     customSkills: config.customSkills,
+    enablePythonSandbox: Boolean(config.enablePythonSandbox),
+    pythonPath: config.pythonPath,
+    mcpServers: config.mcpServers?.map((s) => ({
+      ...s,
+      env: maskSecretMap(s.env),
+      headers: maskSecretMap(s.headers),
+    })),
     chatHistoryDir: config.chatHistoryDir,
   };
 }

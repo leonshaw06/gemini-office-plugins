@@ -8,6 +8,30 @@ export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhi
 
 export type WebSearchBackend = 'auto' | 'gemini' | 'tavily' | 'exa' | 'duckduckgo';
 
+export type McpServerTransport = 'stdio' | 'http';
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  transport: McpServerTransport;
+  enabled: boolean;
+  command?: string;
+  args?: string[];
+  url?: string;
+  env?: Record<string, string>;
+  headers?: Record<string, string>;
+  timeoutSeconds?: number;
+}
+
+export interface McpToolInfo {
+  serverId: string;
+  serverName: string;
+  name: string;
+  qualifiedName: string;
+  description: string;
+  inputSchema: JsonSchemaObject;
+}
+
 export interface ProviderProfile {
   id: string;
   name: string;
@@ -23,6 +47,15 @@ export interface ProviderProfilePublic extends Omit<ProviderProfile, 'apiKey'> {
   apiKeyMasked: string;
 }
 
+export type BrandRuleCategory = 'common' | 'word' | 'excel' | 'powerpoint';
+
+export interface BrandRuleItem {
+  id: string;
+  category: BrandRuleCategory;
+  text: string;
+  enabled: boolean;
+}
+
 export interface AppConfig {
   activeProviderId: string;
   activeModel: string;
@@ -34,7 +67,12 @@ export interface AppConfig {
   webSearchApiKey?: string;
   customSystemPrompt?: string;
   brandMemory?: string;
+  brandRulesEnabled?: boolean;
+  brandRules?: BrandRuleItem[];
   customSkills?: PromptSkill[];
+  enablePythonSandbox?: boolean;
+  pythonPath?: string;
+  mcpServers?: McpServerConfig[];
   chatHistoryDir?: string;
 }
 
