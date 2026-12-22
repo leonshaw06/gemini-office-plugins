@@ -64,7 +64,7 @@
     - 工具调用卡片内置执行参数/变更差异预览（`ToolDiffPreview`），提供一键复制与 **整轮回滚（回滚本轮）** 检查点按钮
   - **分级设置面板**：分为「模型接口 / 网络 / 回答风格 / 品牌与文档规范 / 自定义技能（/ 快捷命令） / 扩展能力（Python 沙盒 & MCP 服务） / 会话存储」七组，冗长说明收敛到图标悬停提示；支持绿色对勾标识已配置接口、API Key 眼睛显隐切换（`GET /api/config/key`，仅限本机同源访问）、已配置 Key 后自动加载模型列表并支持模糊搜索（与顶栏共享缓存）、原生选文件夹按钮（`POST /api/system/pick-folder`，仅限本机同源访问）、无未保存更改时自动禁用保存按钮与自动增高输入框
   - **本地 Hub 连接稳定性与安全边界**：延长 HTTP/1.1 keep-alive 超时至 65s 并在 Windows 下自动镜像监听 `::1` 与 `127.0.0.1` 双回环地址；`saveConfig` 遇到瞬断时自动重试一次，任务窗格避免重复 `createRoot` 挂载；敏感配置、扩展能力与本机 COM 操作接口（`/api/config/key`、`/api/system/pick-folder`、`/api/conversations/compact-media`、`/api/mcp/*`、`/api/tools/python/*`、`/api/ppt/crop-image-com`、`/api/ppt/render-slide-com`、`/api/ppt/read-notes-com`、`/api/ppt/set-notes-com`、`/api/ppt/zorder-com`、`/api/office/visual-selection`、`/api/office/crop-image-com`、`/api/office/export-visual-com`）均严格限定本机同源访问
-  - 拖入图片 / PDF / CSV / TXT 多模态附件提问（输入框附件栏与已发送用户消息气泡均支持图片缩略图预览）、深度思考折叠展示、联网检索开关；所有配置与 API Key 仅保存于本机 `~/.gemini-office/config.json`，支持 HTTP/HTTPS 网络代理
+  - 拖入或 `Ctrl+V` 粘贴图片 / 截图 / PDF / CSV / TXT 多模态附件提问（兼容剪贴板文件项、`data:image/*` 内联图与 Word `\uFFFC` 占位符，自动过滤 Office 复制文本/单元格时附带的合成位图预览图；输入框附件栏与已发送用户消息气泡均支持图片缩略图及双击放大预览，弹窗支持适应窗口 / 原尺寸切换与 `Esc` 关闭）、深度思考折叠展示、联网检索开关；所有配置与 API Key 仅保存于本机 `~/.gemini-office/config.json`，支持 HTTP/HTTPS 网络代理
 
 ---
 
@@ -75,7 +75,7 @@ gemini-office-plugins/
 ├── packages/
 │   ├── shared/              # 共享类型定义、分宿主品牌规范（brandRules）、Citation 协议、选区类型（text/visual）、模型模糊搜索与工具契约
 │   ├── server/              # 本地 HTTPS Hub、多模型网关、联网检索/抓取（webTools）、Python 沙盒、MCP 客户端、`.media` 附件外置会话存储、原生目录选择、SSE 选区桥接、Office 媒体提取/COM 幻灯片与无损裁剪及 PPT 合成引擎
-│   └── addin/               # Office.js 任务窗格（React + Vite，Word/Excel/PPT 适配器、Mermaid/SVG 图表渲染、图像白边检测与裁剪、`/` & `@` 自动补全、内联引用输入框、工具差异预览、历史抽屉与托盘组件）
+│   └── addin/               # Office.js 任务窗格（React + Vite，Word/Excel/PPT 适配器、剪贴板图片粘贴与放大预览、Mermaid/SVG 图表渲染、图像白边检测与裁剪、`/` & `@` 自动补全、内联引用输入框、工具差异预览、历史抽屉与托盘组件）
 ├── native/
 │   └── windows-bubble/      # 原生 Windows 悬浮气泡伴侣源码（C# / WPF）与构建脚本
 ├── manifests/               # 生成的三端 Manifest 与 catalog/ 受信任目录副本

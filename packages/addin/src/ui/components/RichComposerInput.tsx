@@ -7,6 +7,7 @@ import React, {
   useState,
 } from 'react';
 import type { ComposerSegment, PendingQuoteItem } from '@gemini-office/shared';
+import { extractClipboardPaste } from '../../core/clipboardFiles';
 
 export interface RichComposerChangePayload {
   segments: ComposerSegment[];
@@ -37,6 +38,7 @@ interface RichComposerInputProps {
   onSubmit: () => void;
   onChange: (payload: RichComposerChangePayload) => void;
   onRemoveQuote: (quoteId: string) => void;
+  onPasteFiles?: (files: File[]) => void;
   onTriggerChange?: (state: TriggerState) => void;
   onAutocompleteKey?: (key: 'ArrowUp' | 'ArrowDown' | 'Enter' | 'Tab' | 'Escape') => boolean;
 }
@@ -227,6 +229,7 @@ export const RichComposerInput = forwardRef<RichComposerHandle, RichComposerInpu
       onSubmit,
       onChange,
       onRemoveQuote,
+      onPasteFiles,
       onTriggerChange,
       onAutocompleteKey,
     },
@@ -470,15 +473,18 @@ export const RichComposerInput = forwardRef<RichComposerHandle, RichComposerInpu
 
     const handlePaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
       e.preventDefault();
-      const plain = e.clipboardData.getData('text/plain');
-      if (!plain) return;
-      const inserted = document.execCommand?.('insertText', false, plain);
+      const { files, plainText } = extractClipboardPaste(e.clipboardData);
+      if (files.length > 0 && onPasteFiles) {
+        onPasteFiles(files);
+      }
+      if (!plainText) return;
+      const inserted = document.execCommand?.('insertText', false, plainText);
       if (!inserted) {
         const sel = window.getSelection();
         if (sel && sel.rangeCount > 0) {
           const range = sel.getRangeAt(0);
           range.deleteContents();
-          const node = document.createTextNode(plain);
+          const node = document.createTextNode(plainText);
           range.insertNode(node);
           placeCaretAfter(node);
         }

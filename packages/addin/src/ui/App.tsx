@@ -24,6 +24,8 @@ import {
   Square,
   Wand2,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   BUILTIN_SKILLS,
@@ -58,6 +60,7 @@ import {
   type UIMessageToolRecord,
 } from '../core/agentRunner';
 import type { HostAdapter, HostContextSnapshot, SelectionQuote } from '../core/hostAdapter';
+import { extractClipboardPaste, inferMimeType } from '../core/clipboardFiles';
 import { MarkdownWithCitations } from './components/MarkdownWithCitations';
 import { ExecutionTracePanel } from './components/ExecutionTracePanel';
 import { ModelPickerPopover } from './components/ModelPickerPopover';
@@ -142,7 +145,7 @@ function readFileAsAttachment(file: File): Promise<AttachmentItem> {
       resolve({
         id: `att_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
         name: file.name,
-        mimeType: file.type || 'application/octet-stream',
+        mimeType: inferMimeType(file),
         dataBase64: base64,
         sizeBytes: file.size,
       });
@@ -182,6 +185,11 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [showHelp, setShowHelp] = useState(false);
+  const [previewImage, setPreviewImage] = useState<{
+    src: string;
+    name: string;
+  } | null>(null);
+  const [previewImageActualSize, setPreviewImageActualSize] = useState(false);
   const [showSkillsMenu, setShowSkillsMenu] = useState(false);
   const [showPermissionMenu, setShowPermissionMenu] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -910,7 +918,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     }
   };
 
-  const handleFilesSelected = async (fileList: FileList | null) => {
+  const handleFilesSelected = async (fileList: FileList | File[] | null) => {
     if (!fileList || fileList.length === 0) return;
     const added: AttachmentItem[] = [];
     for (const f of Array.from(fileList)) {
@@ -1276,9 +1284,49 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     }
   };
 
+  useEffect(() => {
+    if (!previewImage) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPreviewImage(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [previewImage]);
+
+  const openImagePreview = (src: string, name: string) => {
+    setPreviewImageActualSize(false);
+    setPreviewImage({ src, name });
+  };
+
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     void handleFilesSelected(e.dataTransfer.files);
+  };
+
+  const handleContainerPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    if (
+      e.defaultPrevented ||
+      showSettings ||
+      showHistory ||
+      showWorkspace ||
+      showHelp ||
+      previewImage
+    ) {
+      return;
+    }
+    if (
+      e.target instanceof Element &&
+      e.target.closest('input, textarea, [contenteditable]:not([contenteditable="false"])')
+    ) {
+      return;
+    }
+    const { files } = extractClipboardPaste(e.clipboardData);
+    if (files.length === 0) return;
+    e.preventDefault();
+    void handleFilesSelected(files);
+    composerRef.current?.focus();
   };
 
   return (
@@ -1286,6 +1334,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       className="h-screen w-full flex flex-col bg-white text-black select-text"
       onDragOver={(e) => e.preventDefault()}
       onDrop={handleDrop}
+      onPaste={handleContainerPaste}
     >
       {/* Top Bar */}
       <header className="shrink-0 bg-white border-b border-slate-200 pl-1.5 pr-6 py-1.5 flex items-center justify-between gap-1.5">
@@ -1482,14 +1531,21 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                             <div className="flex flex-wrap gap-1.5">
                               {msg.attachments.map((att) => {
                                 const isImg = att.mimeType.startsWith('image/') && Boolean(att.dataBase64);
+                                const imgSrc = isImg ? `data:${att.mimeType};base64,${att.dataBase64}` : '';
                                 return (
                                   <span
                                     key={att.id}
-                                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-white/20 text-[12.5px]"
+                                    onDoubleClick={
+                                      isImg ? () => openImagePreview(imgSrc, att.name) : undefined
+                                    }
+                                    title={isImg ? '双击放大预览' : undefined}
+                                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-white/20 text-[12.5px] ${
+                                      isImg ? 'cursor-zoom-in select-none hover:bg-white/30 transition-colors' : ''
+                                    }`}
                                   >
                                     {isImg ? (
                                       <img
-                                        src={`data:${att.mimeType};base64,${att.dataBase64}`}
+                                        src={imgSrc}
                                         alt={att.name}
                                         className="w-5 h-5 rounded object-cover shrink-0 border border-white/30"
                                       />
@@ -1779,14 +1835,21 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
           <div className="flex flex-wrap gap-1.5">
             {attachments.map((att) => {
               const isImg = att.mimeType.startsWith('image/') && Boolean(att.dataBase64);
+              const imgSrc = isImg ? `data:${att.mimeType};base64,${att.dataBase64}` : '';
               return (
                 <span
                   key={att.id}
-                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-blue-50 border border-blue-300 text-[12.5px] text-black"
+                  onDoubleClick={
+                    isImg ? () => openImagePreview(imgSrc, att.name) : undefined
+                  }
+                  title={isImg ? '双击放大预览' : undefined}
+                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-blue-50 border border-blue-300 text-[12.5px] text-black ${
+                    isImg ? 'cursor-zoom-in select-none hover:bg-blue-100/80 transition-colors' : ''
+                  }`}
                 >
                   {isImg ? (
                     <img
-                      src={`data:${att.mimeType};base64,${att.dataBase64}`}
+                      src={imgSrc}
                       alt={att.name}
                       className="w-5 h-5 rounded object-cover shrink-0 border border-blue-200"
                     />
@@ -1796,6 +1859,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                   <span className="truncate max-w-[160px]">{att.name}</span>
                   <button
                     type="button"
+                    onDoubleClick={(e) => e.stopPropagation()}
                     onClick={() =>
                       setAttachments((prev) => prev.filter((item) => item.id !== att.id))
                     }
@@ -1853,6 +1917,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             onSubmit={() => void handleSend()}
             onChange={handleComposerChange}
             onRemoveQuote={handleDeleteQuote}
+            onPasteFiles={(files) => void handleFilesSelected(files)}
             onTriggerChange={setTriggerState}
             onAutocompleteKey={handleAutocompleteKey}
             placeholder={
@@ -2055,6 +2120,77 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                   <strong>跨应用协同</strong>：点击顶部工作区图标，可在 Word / Excel / PPT 间无缝传递表格与摘要。
                 </li>
               </ul>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {previewImage && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`预览图片：${previewImage.name}`}
+          className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-[1px] flex items-center justify-center p-3"
+          onClick={() => setPreviewImage(null)}
+        >
+          <div
+            className="bg-white rounded-xl shadow-2xl border border-slate-300 w-full max-w-[96vw] max-h-[92vh] flex flex-col overflow-hidden text-black"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-3 py-2 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2 shrink-0">
+              <span className="text-[13px] font-medium truncate">{previewImage.name}</span>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setPreviewImageActualSize((v) => !v)}
+                  title={previewImageActualSize ? '适应窗口' : '查看原尺寸'}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded hover:bg-slate-200 text-[12px] text-black cursor-pointer"
+                >
+                  {previewImageActualSize ? (
+                    <>
+                      <ZoomOut className="w-3.5 h-3.5" />
+                      <span>适应</span>
+                    </>
+                  ) : (
+                    <>
+                      <ZoomIn className="w-3.5 h-3.5" />
+                      <span>原尺寸</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewImage(null)}
+                  title="关闭预览 (Esc)"
+                  aria-label="关闭预览"
+                  className="p-1 rounded hover:bg-slate-200 text-black cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div
+              className={`overflow-auto p-3 flex ${
+                previewImageActualSize ? 'items-start justify-start' : 'items-center justify-center'
+              }`}
+              style={{
+                backgroundImage:
+                  'linear-gradient(45deg, #f1f5f9 25%, transparent 25%), linear-gradient(-45deg, #f1f5f9 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #f1f5f9 75%), linear-gradient(-45deg, transparent 75%, #f1f5f9 75%)',
+                backgroundSize: '14px 14px',
+                backgroundPosition: '0 0, 0 7px, 7px -7px, -7px 0px',
+              }}
+            >
+              <img
+                src={previewImage.src}
+                alt={previewImage.name}
+                onClick={() => setPreviewImageActualSize((v) => !v)}
+                title={previewImageActualSize ? '点击适应窗口' : '点击查看原尺寸'}
+                className={
+                  previewImageActualSize
+                    ? 'max-w-none max-h-none rounded shadow-sm cursor-zoom-out'
+                    : 'max-w-full max-h-[calc(92vh-64px)] object-contain rounded shadow-sm cursor-zoom-in'
+                }
+              />
             </div>
           </div>
         </div>
