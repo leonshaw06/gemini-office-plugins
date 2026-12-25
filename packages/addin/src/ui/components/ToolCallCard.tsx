@@ -15,9 +15,14 @@ import { ToolDiffPreview } from './ToolDiffPreview';
 interface ToolCallCardProps {
   record: UIMessageToolRecord;
   onDecide?: (decision: ApprovalDecision) => void;
+  onPreviewImage?: (src: string, name: string) => void;
 }
 
-export const ToolCallCard: React.FC<ToolCallCardProps> = ({ record, onDecide }) => {
+export const ToolCallCard: React.FC<ToolCallCardProps> = ({
+  record,
+  onDecide,
+  onPreviewImage,
+}) => {
   const [expanded, setExpanded] = useState(record.status === 'pending_approval');
   const [showRawArgs, setShowRawArgs] = useState(false);
 
@@ -104,23 +109,33 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ record, onDecide }) 
 
       {record.result?.images && record.result.images.length > 0 && (
         <div className="px-2.5 pb-2 pt-0.5 flex flex-wrap gap-2">
-          {record.result.images.map((img, idx) => (
-            <figure
-              key={`${record.request.id}-img-${idx}`}
-              className="m-0 rounded border border-slate-200 bg-white overflow-hidden max-w-full"
-            >
-              <img
-                src={`data:${img.mimeType};base64,${img.dataBase64}`}
-                alt={img.label || `工具预览图 ${idx + 1}`}
-                className="block max-h-44 w-auto max-w-full object-contain bg-slate-50"
-              />
-              {img.label && (
-                <figcaption className="px-1.5 py-0.5 text-[11px] text-slate-600 bg-slate-50 border-t border-slate-100 truncate">
-                  {img.label}
-                </figcaption>
-              )}
-            </figure>
-          ))}
+          {record.result.images.map((img, idx) => {
+            const imgSrc = `data:${img.mimeType};base64,${img.dataBase64}`;
+            const imgLabel = img.label || `工具预览图 ${idx + 1}`;
+            return (
+              <figure
+                key={`${record.request.id}-img-${idx}`}
+                className="m-0 rounded border border-slate-200 bg-white overflow-hidden max-w-full"
+              >
+                <img
+                  src={imgSrc}
+                  alt={imgLabel}
+                  onDoubleClick={
+                    onPreviewImage ? () => onPreviewImage(imgSrc, imgLabel) : undefined
+                  }
+                  title={onPreviewImage ? '双击放大预览' : undefined}
+                  className={`block max-h-44 w-auto max-w-full object-contain bg-slate-50 ${
+                    onPreviewImage ? 'cursor-zoom-in select-none' : ''
+                  }`}
+                />
+                {img.label && (
+                  <figcaption className="px-1.5 py-0.5 text-[11px] text-slate-600 bg-slate-50 border-t border-slate-100 truncate">
+                    {img.label}
+                  </figcaption>
+                )}
+              </figure>
+            );
+          })}
         </div>
       )}
 

@@ -309,7 +309,23 @@ export const RichComposerInput = forwardRef<RichComposerHandle, RichComposerInpu
       ref,
       () => ({
         focus: () => {
-          editorRef.current?.focus();
+          const editor = editorRef.current;
+          if (!editor) return;
+          editor.focus();
+          const sel = window.getSelection();
+          if (sel && (!sel.rangeCount || !editor.contains(sel.anchorNode))) {
+            const range =
+              savedRangeRef.current && editor.contains(savedRangeRef.current.commonAncestorContainer)
+                ? savedRangeRef.current.cloneRange()
+                : (() => {
+                    const r = document.createRange();
+                    r.selectNodeContents(editor);
+                    r.collapse(false);
+                    return r;
+                  })();
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
         },
         clear: () => {
           const editor = editorRef.current;

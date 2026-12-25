@@ -95,6 +95,9 @@ namespace GeminiOfficeBubble
         public const int WM_RBUTTONUP = 0x0205;
         public const int WM_MOUSEWHEEL = 0x020A;
         public const int WM_MOUSEHWHEEL = 0x020E;
+        public const uint WM_CANCELMODE = 0x001F;
+        public const uint WM_KEYDOWN = 0x0100;
+        public const uint WM_KEYUP = 0x0101;
 
         public const int GWL_EXSTYLE = -20;
         public const int GWL_STYLE = -16;
@@ -157,6 +160,23 @@ namespace GeminiOfficeBubble
                 r.Top = Top - px;
                 r.Right = Right + px;
                 r.Bottom = Bottom + px;
+                return r;
+            }
+
+            public bool Contains(POINT pt)
+            {
+                return pt.X >= Left && pt.X <= Right && pt.Y >= Top && pt.Y <= Bottom;
+            }
+
+            public static RECT Intersect(RECT a, RECT b)
+            {
+                RECT r;
+                r.Left = Math.Max(a.Left, b.Left);
+                r.Top = Math.Max(a.Top, b.Top);
+                r.Right = Math.Min(a.Right, b.Right);
+                r.Bottom = Math.Min(a.Bottom, b.Bottom);
+                if (r.Right < r.Left) r.Right = r.Left;
+                if (r.Bottom < r.Top) r.Bottom = r.Top;
                 return r;
             }
         }
@@ -231,6 +251,10 @@ namespace GeminiOfficeBubble
         public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
 
         [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
         public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
 
         [DllImport("user32.dll")]
@@ -239,6 +263,10 @@ namespace GeminiOfficeBubble
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
         [DllImport("user32.dll")]
         public static extern uint GetDoubleClickTime();
@@ -2068,7 +2096,7 @@ namespace GeminiOfficeBubble
                     Show();
                 }
                 UpdateLayout();
-                PositionSmart(false);
+                PositionSmart(false, _shownShapeRectValid || trigger == GestureTrigger.RightClick);
                 Opacity = 1;
             }
             finally
@@ -2266,7 +2294,9 @@ namespace GeminiOfficeBubble
         private void HandleQuoteClick()
         {
             string host = _shownHost;
+            uint officePid = _shownOfficePid;
             IntPtr officeHwnd = _shownOfficeHwnd;
+            GestureTrigger trigger = _shownTrigger;
             SelectionState snap;
             lock (_selLock)
             {
@@ -2276,6 +2306,11 @@ namespace GeminiOfficeBubble
 
             ThreadPool.QueueUserWorkItem(delegate
             {
+                if (trigger == GestureTrigger.RightClick)
+                {
+                    DismissOfficeContextMenus(officePid, officeHwnd);
+                    Thread.Sleep(25);
+                }
                 PostBubbleAction("quote", host, null, snap);
                 Thread.Sleep(70);
                 TryFocusTaskpaneWebView(officeHwnd);
@@ -2418,6 +2453,11 @@ namespace GeminiOfficeBubble
 
         private void PositionSmart(bool forceActivate)
         {
+            PositionSmart(forceActivate, false);
+        }
+
+        private void PositionSmart(bool forceActivate, bool logPlacement)
+        {
             if (_hwnd == IntPtr.Zero) return;
 
             double scale = NativeMethods.GetScaleAtPoint(_shownAnchorPx, _shownOfficeHwnd);
@@ -2453,6 +2493,18 @@ namespace GeminiOfficeBubble
             int aboveOffset = (int)Math.Round(20 * scale);
             int edgePad = (int)Math.Round(8 * scale);
 
+            // Clamp within the active Office document viewport (excluding Title Bar, Ribbon,
+            // Rulers, Navigation Pane, Taskpane, Scrollbars, and Status Bar) when resolvable.
+            NativeMethods.RECT bounds = GetOfficeDocumentViewportRect(
+                _shownHost,
+                _shownOfficeHwnd,
+                _shownAnchorPx,
+                work,
+                visW,
+                visH,
+                edgePad
+            );
+
             int baseX = _shownAnchorPx.X - Math.Min(visW / 3, (int)Math.Round(56 * scale));
             int baselineBottom = Math.Max(_shownAnchorPx.Y, _shownMaxY);
             int baselineTop = Math.Min(_shownAnchorPx.Y, _shownMinY);
@@ -2462,168 +2514,154 @@ namespace GeminiOfficeBubble
             List<NativeMethods.RECT> candidates = new List<NativeMethods.RECT>();
             NativeMethods.RECT shapeAvoidRect = default(NativeMethods.RECT);
             bool avoidShape = false;
+            bool isRightClickCompact = (_shownTrigger == GestureTrigger.RightClick && !forceActivate);
+            string placementMode = "anchor";
 
             if (_shownShapeRectValid)
             {
-                // For PowerPoint visual objects (both left double-click and right-click),
-                // always place the bubble outside the image bounding box — defaulting to
-                // cleanly BELOW its bottom-left edge so it never obscures the image.
                 int belowShapeGap = (int)Math.Round(12 * scale);
                 int sideShapeGap = (int)Math.Round(12 * scale);
                 int topShapeGap = (int)Math.Round(28 * scale); // clears rotation handle
                 shapeAvoidRect = _shownShapeRect.Inflate((int)Math.Round(6 * scale));
                 avoidShape = true;
 
-                // 1. Default: outside bottom-left of image
-                candidates.Add(MakeClampedRect(_shownShapeRect.Left, _shownShapeRect.Bottom + belowShapeGap, visW, visH, work, edgePad));
-                // 2. Outside bottom-right of image (if context menu occupies bottom-left)
-                candidates.Add(MakeClampedRect(_shownShapeRect.Right - visW, _shownShapeRect.Bottom + belowShapeGap, visW, visH, work, edgePad));
-                // 3. Outside left side, lower half
-                candidates.Add(MakeClampedRect(_shownShapeRect.Left - visW - sideShapeGap, _shownShapeRect.Bottom - visH, visW, visH, work, edgePad));
-                // 4. Outside left side, vertically centered
-                candidates.Add(MakeClampedRect(_shownShapeRect.Left - visW - sideShapeGap, _shownShapeRect.Top + Math.Max(0, (_shownShapeRect.Height - visH) / 2), visW, visH, work, edgePad));
-                // 5. Outside top-left of image (above rotation handle)
-                candidates.Add(MakeClampedRect(_shownShapeRect.Left, _shownShapeRect.Top - visH - topShapeGap, visW, visH, work, edgePad));
-                // 6. Outside right side, lower half
-                candidates.Add(MakeClampedRect(_shownShapeRect.Right + sideShapeGap, _shownShapeRect.Bottom - visH, visW, visH, work, edgePad));
-                // 7. Outside top-right of image
-                candidates.Add(MakeClampedRect(_shownShapeRect.Right - visW, _shownShapeRect.Top - visH - topShapeGap, visW, visH, work, edgePad));
-            }
-            else if (_shownTrigger == GestureTrigger.RightClick && !forceActivate)
-            {
-                // Right-click on a PPT visual object: avoid PowerPoint's native context menu + Mini Toolbar.
-                // Prefer cleanly ABOVE the menu/toolbar centered near the click; if top space is tight,
-                // drop cleanly to the MIDDLE-LOWER-LEFT beside the menu.
-                int nearPad = (int)Math.Round(120 * scale);
-                NativeMethods.RECT unionPopup = default(NativeMethods.RECT);
-                bool anyNear = false;
-                foreach (NativeMethods.RECT p in popups)
-                {
-                    NativeMethods.RECT expanded = p.Inflate(nearPad);
-                    if (_shownAnchorPx.X >= expanded.Left && _shownAnchorPx.X <= expanded.Right &&
-                        _shownAnchorPx.Y >= expanded.Top && _shownAnchorPx.Y <= expanded.Bottom)
-                    {
-                        if (!anyNear)
-                        {
-                            unionPopup = p;
-                            anyNear = true;
-                        }
-                        else
-                        {
-                            unionPopup.Left = Math.Min(unionPopup.Left, p.Left);
-                            unionPopup.Top = Math.Min(unionPopup.Top, p.Top);
-                            unionPopup.Right = Math.Max(unionPopup.Right, p.Right);
-                            unionPopup.Bottom = Math.Max(unionPopup.Bottom, p.Bottom);
-                        }
-                    }
-                }
+                NativeMethods.RECT visShape = NativeMethods.RECT.Intersect(_shownShapeRect, bounds);
+                bool hasVisShape = visShape.Width > 0 && visShape.Height > 0;
+                bool shapeClippedTop = _shownShapeRect.Top < bounds.Top;
+                bool shapeClippedBottom = _shownShapeRect.Bottom > bounds.Bottom;
+                bool shapeClippedVert = shapeClippedTop || shapeClippedBottom;
+                bool shapeFillsHeight = hasVisShape && visShape.Height >= (int)Math.Round(bounds.Height * 0.72);
 
-                if (anyNear)
+                int sideCursorY = _shownAnchorPx.Y - visH / 2;
+                int sideCenterY = hasVisShape
+                    ? visShape.Top + Math.Max(0, (visShape.Height - visH) / 2)
+                    : sideCursorY;
+
+                if (shapeClippedVert || (isRightClickCompact && shapeFillsHeight))
                 {
-                    int centerTopX = _shownAnchorPx.X - visW / 2;
-                    int midLowerLeftY = Math.Min(
-                        unionPopup.Bottom - visH,
-                        Math.Max(unionPopup.Top, _shownAnchorPx.Y + (int)Math.Round(24 * scale))
-                    );
-                    // 1. Cleanly above the native menu & Mini Toolbar
-                    candidates.Add(MakeClampedRect(centerTopX, unionPopup.Top - visH - 4, visW, visH, work, edgePad));
-                    // 2. Middle-lower-left beside the menu
-                    candidates.Add(MakeClampedRect(unionPopup.Left - visW - 4, midLowerLeftY, visW, visH, work, edgePad));
-                    // 3. Top-left aligned above the menu
-                    candidates.Add(MakeClampedRect(unionPopup.Left, unionPopup.Top - visH - 4, visW, visH, work, edgePad));
-                    // 4. Right side beside the menu
-                    candidates.Add(MakeClampedRect(
-                        unionPopup.Right + 4,
-                        Math.Min(unionPopup.Bottom - visH, Math.Max(unionPopup.Top, _shownAnchorPx.Y - visH / 2)),
-                        visW,
-                        visH,
-                        work,
-                        edgePad
-                    ));
-                    // 5. Lower-left aligned near bottom of the menu
-                    candidates.Add(MakeClampedRect(unionPopup.Left - visW - 4, unionPopup.Bottom - visH, visW, visH, work, edgePad));
-                    // 6. Cleanly below the menu
-                    candidates.Add(MakeClampedRect(centerTopX, unionPopup.Bottom + 4, visW, visH, work, edgePad));
+                    placementMode = "shape-oversized";
+                    // For tall or viewport-clipped visual objects, prefer blank margin beside the
+                    // object aligned with the cursor (only if reasonably close to the click), and
+                    // unclipped top/bottom edges only if close to the click. Otherwise fall back to
+                    // near-cursor positioning inside the document viewport.
+                    int maxSideDistPx = (int)Math.Round(300 * scale);
+                    int maxVertDistPx = (int)Math.Round(260 * scale);
+                    if ((_shownAnchorPx.X - _shownShapeRect.Left) <= maxSideDistPx)
+                    {
+                        candidates.Add(MakeClampedRect(_shownShapeRect.Left - visW - sideShapeGap, sideCursorY, visW, visH, bounds, edgePad));
+                    }
+                    if ((_shownShapeRect.Right - _shownAnchorPx.X) <= maxSideDistPx)
+                    {
+                        candidates.Add(MakeClampedRect(_shownShapeRect.Right + sideShapeGap, sideCursorY, visW, visH, bounds, edgePad));
+                    }
+                    if (!shapeClippedBottom && (_shownShapeRect.Bottom - _shownAnchorPx.Y) <= maxVertDistPx)
+                    {
+                        candidates.Add(MakeClampedRect(_shownShapeRect.Left, _shownShapeRect.Bottom + belowShapeGap, visW, visH, bounds, edgePad));
+                        candidates.Add(MakeClampedRect(_shownShapeRect.Right - visW, _shownShapeRect.Bottom + belowShapeGap, visW, visH, bounds, edgePad));
+                    }
+                    if (!shapeClippedTop && (_shownAnchorPx.Y - _shownShapeRect.Top) <= maxVertDistPx)
+                    {
+                        candidates.Add(MakeClampedRect(_shownShapeRect.Left, _shownShapeRect.Top - visH - topShapeGap, visW, visH, bounds, edgePad));
+                        candidates.Add(MakeClampedRect(_shownShapeRect.Right - visW, _shownShapeRect.Top - visH - topShapeGap, visW, visH, bounds, edgePad));
+                    }
                 }
                 else
                 {
-                    // Before the context menu finishes opening, stay cleanly above the Mini Toolbar zone
-                    // (avoiding the below-right quadrant where PowerPoint opens its right-click menu).
-                    int centerTopX = _shownAnchorPx.X - visW / 2;
-                    candidates.Add(MakeClampedRect(centerTopX, _shownAnchorPx.Y - visH - (int)Math.Round(56 * scale), visW, visH, work, edgePad));
-                    candidates.Add(MakeClampedRect(_shownAnchorPx.X - visW - (int)Math.Round(16 * scale), _shownAnchorPx.Y + (int)Math.Round(16 * scale), visW, visH, work, edgePad));
-                    candidates.Add(MakeClampedRect(_shownAnchorPx.X + (int)Math.Round(16 * scale), _shownAnchorPx.Y - visH - (int)Math.Round(16 * scale), visW, visH, work, edgePad));
+                    placementMode = "shape-outside";
+                    // For visual objects that fit inside the document viewport, keep the bubble
+                    // outside the image bounding box — defaulting to below its bottom-left edge.
+                    int sideY = isRightClickCompact ? sideCursorY : (_shownShapeRect.Bottom - visH);
+                    // 1. Default: outside bottom-left of image
+                    candidates.Add(MakeClampedRect(_shownShapeRect.Left, _shownShapeRect.Bottom + belowShapeGap, visW, visH, bounds, edgePad));
+                    // 2. Outside bottom-right of image (if context menu occupies bottom-left)
+                    candidates.Add(MakeClampedRect(_shownShapeRect.Right - visW, _shownShapeRect.Bottom + belowShapeGap, visW, visH, bounds, edgePad));
+                    // 3. Outside left side
+                    candidates.Add(MakeClampedRect(_shownShapeRect.Left - visW - sideShapeGap, sideY, visW, visH, bounds, edgePad));
+                    // 4. Outside left side, vertically centered in visible portion
+                    candidates.Add(MakeClampedRect(_shownShapeRect.Left - visW - sideShapeGap, sideCenterY, visW, visH, bounds, edgePad));
+                    // 5. Outside top-left of image (above rotation handle, strictly inside viewport)
+                    candidates.Add(MakeClampedRect(_shownShapeRect.Left, _shownShapeRect.Top - visH - topShapeGap, visW, visH, bounds, edgePad));
+                    // 6. Outside right side
+                    candidates.Add(MakeClampedRect(_shownShapeRect.Right + sideShapeGap, sideY, visW, visH, bounds, edgePad));
+                    // 7. Outside top-right of image
+                    candidates.Add(MakeClampedRect(_shownShapeRect.Right - visW, _shownShapeRect.Top - visH - topShapeGap, visW, visH, bounds, edgePad));
                 }
+            }
+            else if (isRightClickCompact)
+            {
+                placementMode = "right-click";
+                AppendRightClickCandidates(candidates, _shownAnchorPx, popups, bounds, visW, visH, edgePad, scale);
             }
             else
             {
-                // 1. Default: cleanly below selection (avoids Office Mini Toolbar which normally appears ABOVE)
-                candidates.Add(MakeClampedRect(baseX, baselineBottom + belowOffset, visW, visH, work, edgePad));
-
-                // 2. If colliding with any Office popup, push strictly past it
-                NativeMethods.RECT primary = candidates[0];
-                NativeMethods.RECT unionPopup = default(NativeMethods.RECT);
-                bool anyHit = false;
-                foreach (NativeMethods.RECT p in popups)
-                {
-                    if (primary.IntersectsWith(p))
-                    {
-                        if (!anyHit)
-                        {
-                            unionPopup = p;
-                            anyHit = true;
-                        }
-                        else
-                        {
-                            unionPopup.Left = Math.Min(unionPopup.Left, p.Left);
-                            unionPopup.Top = Math.Min(unionPopup.Top, p.Top);
-                            unionPopup.Right = Math.Max(unionPopup.Right, p.Right);
-                            unionPopup.Bottom = Math.Max(unionPopup.Bottom, p.Bottom);
-                        }
-                    }
-                }
-
-                if (anyHit)
-                {
-                    // Push further below the toolbar/popup
-                    candidates.Add(MakeClampedRect(baseX, unionPopup.Bottom + 4, visW, visH, work, edgePad));
-                    // Try cleanly above the popup
-                    candidates.Add(MakeClampedRect(baseX, unionPopup.Top - visH - 4, visW, visH, work, edgePad));
-                    // Try cleanly to the right of the popup
-                    candidates.Add(MakeClampedRect(unionPopup.Right + 4, baselineBottom + (int)Math.Round(8 * scale), visW, visH, work, edgePad));
-                    // Try cleanly to the left of the popup
-                    candidates.Add(MakeClampedRect(unionPopup.Left - visW - 4, baselineBottom + (int)Math.Round(8 * scale), visW, visH, work, edgePad));
-                }
-
-                // Additional fallback positions around the selection anchor
-                candidates.Add(MakeClampedRect(baseX, baselineTop - visH - aboveOffset, visW, visH, work, edgePad));
-                candidates.Add(MakeClampedRect(_shownAnchorPx.X + (int)Math.Round(18 * scale), baselineBottom + belowOffset, visW, visH, work, edgePad));
-                candidates.Add(MakeClampedRect(_shownAnchorPx.X - visW - (int)Math.Round(18 * scale), baselineBottom + belowOffset, visW, visH, work, edgePad));
+                placementMode = "anchor";
+                AppendAnchorCandidates(candidates, _shownAnchorPx, baseX, baselineTop, baselineBottom, popups, bounds, visW, visH, edgePad, belowOffset, aboveOffset, scale);
             }
 
-            NativeMethods.RECT chosen = candidates[0];
+            NativeMethods.RECT chosen;
             long bestScore = long.MaxValue;
-            foreach (NativeMethods.RECT cand in candidates)
+            long chosenPopupOverlap = long.MaxValue;
+            if (candidates.Count > 0)
             {
-                long popupOverlap = 0;
-                foreach (NativeMethods.RECT p in popups)
+                TryScoreCandidates(candidates, popups, avoidShape, shapeAvoidRect, out chosen, out bestScore, out chosenPopupOverlap);
+            }
+            else
+            {
+                chosen = MakeClampedRect(baseX, baselineBottom + belowOffset, visW, visH, bounds, edgePad);
+            }
+
+            // If no outside-image candidate fits cleanly inside the document viewport without
+            // overlapping the image or native popups, fall back to near-cursor positioning inside
+            // the viewport rather than jamming the bubble into a distant corner or the Ribbon.
+            if (_shownShapeRectValid && bestScore > 0)
+            {
+                List<NativeMethods.RECT> fallbackCandidates = new List<NativeMethods.RECT>();
+                if (isRightClickCompact)
                 {
-                    popupOverlap += cand.OverlapArea(p);
+                    AppendRightClickCandidates(fallbackCandidates, _shownAnchorPx, popups, bounds, visW, visH, edgePad, scale);
                 }
-                long shapeOverlap = avoidShape ? cand.OverlapArea(shapeAvoidRect) : 0;
-                // Strongly prioritize zero overlap with native context menus / Mini Toolbars,
-                // and secondarily avoid overlapping the selected PowerPoint visual object itself.
-                long score = popupOverlap * 100L + shapeOverlap;
-                if (score == 0)
+                else
                 {
-                    chosen = cand;
-                    break;
+                    AppendAnchorCandidates(fallbackCandidates, _shownAnchorPx, baseX, baselineTop, baselineBottom, popups, bounds, visW, visH, edgePad, belowOffset, aboveOffset, scale);
                 }
-                if (score < bestScore)
+                if (fallbackCandidates.Count > 0)
                 {
-                    bestScore = score;
-                    chosen = cand;
+                    NativeMethods.RECT fbChosen;
+                    long fbBestScore;
+                    long fbPopupOverlap;
+                    TryScoreCandidates(fallbackCandidates, popups, false, default(NativeMethods.RECT), out fbChosen, out fbBestScore, out fbPopupOverlap);
+                    if (fbPopupOverlap <= chosenPopupOverlap)
+                    {
+                        chosen = fbChosen;
+                        placementMode = isRightClickCompact ? "shape-fallback-right-click" : "shape-fallback-anchor";
+                    }
                 }
+            }
+
+            if (logPlacement)
+            {
+                Logger.Info(string.Format(
+                    "PositionSmart host={0} trigger={1} mode={2} anchor=({3},{4}) viewport=({5},{6})-({7},{8}) shapeValid={9} shape=({10},{11})-({12},{13}) chosen=({14},{15})-({16},{17}) popups={18}",
+                    _shownHost,
+                    _shownTrigger,
+                    placementMode,
+                    _shownAnchorPx.X,
+                    _shownAnchorPx.Y,
+                    bounds.Left,
+                    bounds.Top,
+                    bounds.Right,
+                    bounds.Bottom,
+                    _shownShapeRectValid,
+                    _shownShapeRect.Left,
+                    _shownShapeRect.Top,
+                    _shownShapeRect.Right,
+                    _shownShapeRect.Bottom,
+                    chosen.Left,
+                    chosen.Top,
+                    chosen.Right,
+                    chosen.Bottom,
+                    popups.Count
+                ));
             }
 
             int winX = chosen.Left - marginPx;
@@ -2634,6 +2672,308 @@ namespace GeminiOfficeBubble
                 flags |= NativeMethods.SWP_NOACTIVATE;
             }
             NativeMethods.SetWindowPos(_hwnd, NativeMethods.HWND_TOPMOST, winX, winY, 0, 0, flags);
+        }
+
+        private static bool TryGetNearPopupUnion(
+            List<NativeMethods.RECT> popups,
+            NativeMethods.POINT anchorPx,
+            int nearPad,
+            out NativeMethods.RECT unionPopup)
+        {
+            unionPopup = default(NativeMethods.RECT);
+            bool anyNear = false;
+            foreach (NativeMethods.RECT p in popups)
+            {
+                NativeMethods.RECT expanded = p.Inflate(nearPad);
+                if (expanded.Contains(anchorPx))
+                {
+                    if (!anyNear)
+                    {
+                        unionPopup = p;
+                        anyNear = true;
+                    }
+                    else
+                    {
+                        unionPopup.Left = Math.Min(unionPopup.Left, p.Left);
+                        unionPopup.Top = Math.Min(unionPopup.Top, p.Top);
+                        unionPopup.Right = Math.Max(unionPopup.Right, p.Right);
+                        unionPopup.Bottom = Math.Max(unionPopup.Bottom, p.Bottom);
+                    }
+                }
+            }
+            return anyNear;
+        }
+
+        private static void AppendRightClickCandidates(
+            List<NativeMethods.RECT> candidates,
+            NativeMethods.POINT anchorPx,
+            List<NativeMethods.RECT> popups,
+            NativeMethods.RECT bounds,
+            int visW,
+            int visH,
+            int edgePad,
+            double scale)
+        {
+            // Right-click on a visual object: avoid native context menu + Mini Toolbar.
+            // Prefer cleanly ABOVE the menu/toolbar centered near the click; if top space is tight,
+            // drop cleanly beside the menu, always clamped inside the document viewport.
+            int nearPad = (int)Math.Round(120 * scale);
+            NativeMethods.RECT unionPopup;
+            if (TryGetNearPopupUnion(popups, anchorPx, nearPad, out unionPopup))
+            {
+                int centerTopX = anchorPx.X - visW / 2;
+                int midLowerLeftY = unionPopup.Height >= visH
+                    ? Math.Min(unionPopup.Bottom - visH, Math.Max(unionPopup.Top, anchorPx.Y + (int)Math.Round(24 * scale)))
+                    : unionPopup.Top;
+                int rightSideY = unionPopup.Height >= visH
+                    ? Math.Min(unionPopup.Bottom - visH, Math.Max(unionPopup.Top, anchorPx.Y - visH / 2))
+                    : unionPopup.Top;
+                // 1. Cleanly above the native menu & Mini Toolbar
+                candidates.Add(MakeClampedRect(centerTopX, unionPopup.Top - visH - 4, visW, visH, bounds, edgePad));
+                // 2. Middle-lower-left beside the menu
+                candidates.Add(MakeClampedRect(unionPopup.Left - visW - 4, midLowerLeftY, visW, visH, bounds, edgePad));
+                // 3. Top-left aligned above the menu
+                candidates.Add(MakeClampedRect(unionPopup.Left, unionPopup.Top - visH - 4, visW, visH, bounds, edgePad));
+                // 4. Right side beside the menu
+                candidates.Add(MakeClampedRect(unionPopup.Right + 4, rightSideY, visW, visH, bounds, edgePad));
+                // 5. Lower-left aligned near bottom of the menu
+                candidates.Add(MakeClampedRect(unionPopup.Left - visW - 4, unionPopup.Bottom - visH, visW, visH, bounds, edgePad));
+                // 6. Cleanly below the menu
+                candidates.Add(MakeClampedRect(centerTopX, unionPopup.Bottom + 4, visW, visH, bounds, edgePad));
+            }
+            else
+            {
+                // Before the context menu finishes opening, stay cleanly above the Mini Toolbar zone
+                // (avoiding the below-right quadrant where Office opens its right-click menu).
+                int centerTopX = anchorPx.X - visW / 2;
+                int aboveY = anchorPx.Y - visH - (int)Math.Round(56 * scale);
+                int sidePad = (int)Math.Round(16 * scale);
+                if (aboveY >= bounds.Top + edgePad)
+                {
+                    candidates.Add(MakeClampedRect(centerTopX, aboveY, visW, visH, bounds, edgePad));
+                    candidates.Add(MakeClampedRect(anchorPx.X - visW - sidePad, anchorPx.Y + sidePad, visW, visH, bounds, edgePad));
+                    candidates.Add(MakeClampedRect(anchorPx.X + sidePad, anchorPx.Y - visH - sidePad, visW, visH, bounds, edgePad));
+                }
+                else
+                {
+                    candidates.Add(MakeClampedRect(anchorPx.X - visW - sidePad, anchorPx.Y + sidePad, visW, visH, bounds, edgePad));
+                    candidates.Add(MakeClampedRect(anchorPx.X - visW - sidePad, anchorPx.Y - visH / 2, visW, visH, bounds, edgePad));
+                    candidates.Add(MakeClampedRect(anchorPx.X + sidePad, anchorPx.Y - visH - sidePad, visW, visH, bounds, edgePad));
+                    candidates.Add(MakeClampedRect(centerTopX, aboveY, visW, visH, bounds, edgePad));
+                }
+            }
+        }
+
+        private static void AppendAnchorCandidates(
+            List<NativeMethods.RECT> candidates,
+            NativeMethods.POINT anchorPx,
+            int baseX,
+            int baselineTop,
+            int baselineBottom,
+            List<NativeMethods.RECT> popups,
+            NativeMethods.RECT bounds,
+            int visW,
+            int visH,
+            int edgePad,
+            int belowOffset,
+            int aboveOffset,
+            double scale)
+        {
+            // 1. Default: cleanly below selection (avoids Office Mini Toolbar which normally appears ABOVE)
+            NativeMethods.RECT primary = MakeClampedRect(baseX, baselineBottom + belowOffset, visW, visH, bounds, edgePad);
+            candidates.Add(primary);
+
+            // 2. If colliding with any Office popup, push strictly past it
+            NativeMethods.RECT unionPopup = default(NativeMethods.RECT);
+            bool anyHit = false;
+            foreach (NativeMethods.RECT p in popups)
+            {
+                if (primary.IntersectsWith(p))
+                {
+                    if (!anyHit)
+                    {
+                        unionPopup = p;
+                        anyHit = true;
+                    }
+                    else
+                    {
+                        unionPopup.Left = Math.Min(unionPopup.Left, p.Left);
+                        unionPopup.Top = Math.Min(unionPopup.Top, p.Top);
+                        unionPopup.Right = Math.Max(unionPopup.Right, p.Right);
+                        unionPopup.Bottom = Math.Max(unionPopup.Bottom, p.Bottom);
+                    }
+                }
+            }
+
+            if (anyHit)
+            {
+                // Push further below the toolbar/popup
+                candidates.Add(MakeClampedRect(baseX, unionPopup.Bottom + 4, visW, visH, bounds, edgePad));
+                // Try cleanly above the popup
+                candidates.Add(MakeClampedRect(baseX, unionPopup.Top - visH - 4, visW, visH, bounds, edgePad));
+                // Try cleanly to the right of the popup
+                candidates.Add(MakeClampedRect(unionPopup.Right + 4, baselineBottom + (int)Math.Round(8 * scale), visW, visH, bounds, edgePad));
+                // Try cleanly to the left of the popup
+                candidates.Add(MakeClampedRect(unionPopup.Left - visW - 4, baselineBottom + (int)Math.Round(8 * scale), visW, visH, bounds, edgePad));
+            }
+
+            // Additional fallback positions around the selection anchor
+            candidates.Add(MakeClampedRect(baseX, baselineTop - visH - aboveOffset, visW, visH, bounds, edgePad));
+            candidates.Add(MakeClampedRect(anchorPx.X + (int)Math.Round(18 * scale), baselineBottom + belowOffset, visW, visH, bounds, edgePad));
+            candidates.Add(MakeClampedRect(anchorPx.X - visW - (int)Math.Round(18 * scale), baselineBottom + belowOffset, visW, visH, bounds, edgePad));
+        }
+
+        private static long ComputePopupOverlap(NativeMethods.RECT cand, List<NativeMethods.RECT> popups)
+        {
+            long overlap = 0;
+            foreach (NativeMethods.RECT p in popups)
+            {
+                overlap += cand.OverlapArea(p);
+            }
+            return overlap;
+        }
+
+        private static bool TryScoreCandidates(
+            List<NativeMethods.RECT> candidates,
+            List<NativeMethods.RECT> popups,
+            bool avoidShape,
+            NativeMethods.RECT shapeAvoidRect,
+            out NativeMethods.RECT chosen,
+            out long bestScore,
+            out long chosenPopupOverlap)
+        {
+            chosen = candidates[0];
+            bestScore = long.MaxValue;
+            chosenPopupOverlap = long.MaxValue;
+            foreach (NativeMethods.RECT cand in candidates)
+            {
+                long popupOverlap = ComputePopupOverlap(cand, popups);
+                long shapeOverlap = avoidShape ? cand.OverlapArea(shapeAvoidRect) : 0;
+                // Strongly prioritize zero overlap with native context menus / Mini Toolbars,
+                // and secondarily avoid overlapping the selected visual object itself.
+                long score = popupOverlap * 100L + shapeOverlap;
+                if (score == 0)
+                {
+                    chosen = cand;
+                    bestScore = 0;
+                    chosenPopupOverlap = 0;
+                    return true;
+                }
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    chosen = cand;
+                    chosenPopupOverlap = popupOverlap;
+                }
+            }
+            return false;
+        }
+
+        private static NativeMethods.RECT GetOfficeDocumentViewportRect(
+            string host,
+            IntPtr mainOfficeHwnd,
+            NativeMethods.POINT anchorPx,
+            NativeMethods.RECT fallbackWork,
+            int visW,
+            int visH,
+            int edgePad)
+        {
+            if (mainOfficeHwnd == IntPtr.Zero || string.IsNullOrEmpty(host))
+            {
+                return fallbackWork;
+            }
+
+            string[] classPriority;
+            if (string.Equals(host, "word", StringComparison.OrdinalIgnoreCase))
+            {
+                classPriority = new string[] { "_WwG" };
+            }
+            else if (string.Equals(host, "excel", StringComparison.OrdinalIgnoreCase))
+            {
+                classPriority = new string[] { "EXCEL7" };
+            }
+            else if (string.Equals(host, "powerpoint", StringComparison.OrdinalIgnoreCase))
+            {
+                classPriority = new string[] { "paneClassDC", "mdiClass", "MDIClient" };
+            }
+            else
+            {
+                return fallbackWork;
+            }
+
+            int minW = visW + edgePad * 2;
+            int minH = visH + edgePad * 2;
+
+            List<KeyValuePair<string, NativeMethods.RECT>> matches = new List<KeyValuePair<string, NativeMethods.RECT>>();
+            try
+            {
+                NativeMethods.EnumChildWindows(mainOfficeHwnd, delegate(IntPtr h, IntPtr lp)
+                {
+                    if (!NativeMethods.IsWindowVisible(h)) return true;
+                    string cls = NativeMethods.GetClassNameStr(h);
+                    if (string.IsNullOrEmpty(cls)) return true;
+                    bool wanted = false;
+                    for (int i = 0; i < classPriority.Length; i++)
+                    {
+                        if (string.Equals(cls, classPriority[i], StringComparison.OrdinalIgnoreCase))
+                        {
+                            wanted = true;
+                            break;
+                        }
+                    }
+                    if (!wanted) return true;
+
+                    NativeMethods.RECT r;
+                    if (!NativeMethods.GetWindowRect(h, out r)) return true;
+                    NativeMethods.RECT clipped = NativeMethods.RECT.Intersect(r, fallbackWork);
+                    if (clipped.Width >= minW && clipped.Height >= minH)
+                    {
+                        matches.Add(new KeyValuePair<string, NativeMethods.RECT>(cls, clipped));
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch
+            {
+                return fallbackWork;
+            }
+
+            if (matches.Count == 0)
+            {
+                return fallbackWork;
+            }
+
+            for (int p = 0; p < classPriority.Length; p++)
+            {
+                string targetCls = classPriority[p];
+                bool found = false;
+                NativeMethods.RECT best = default(NativeMethods.RECT);
+                bool bestContainsAnchor = false;
+                long bestArea = -1;
+
+                foreach (KeyValuePair<string, NativeMethods.RECT> m in matches)
+                {
+                    if (!string.Equals(m.Key, targetCls, StringComparison.OrdinalIgnoreCase)) continue;
+                    bool containsAnchor = m.Value.Contains(anchorPx);
+                    long area = (long)m.Value.Width * m.Value.Height;
+                    if (!found ||
+                        (containsAnchor && !bestContainsAnchor) ||
+                        (containsAnchor == bestContainsAnchor && area > bestArea))
+                    {
+                        found = true;
+                        best = m.Value;
+                        bestContainsAnchor = containsAnchor;
+                        bestArea = area;
+                    }
+                }
+
+                if (found)
+                {
+                    return best;
+                }
+            }
+
+            return fallbackWork;
         }
 
         private static NativeMethods.RECT MakeClampedRect(int x, int y, int w, int h, NativeMethods.RECT work, int pad)
@@ -2744,6 +3084,10 @@ namespace GeminiOfficeBubble
                                 if (currentEvent == "selection" && dataBuf.Length > 0)
                                 {
                                     HandleSelectionJson(dataBuf.ToString());
+                                }
+                                else if (currentEvent == "focus_taskpane" && dataBuf.Length > 0)
+                                {
+                                    HandleFocusTaskpaneJson(dataBuf.ToString());
                                 }
                                 currentEvent = "";
                                 dataBuf.Length = 0;
@@ -3021,11 +3365,101 @@ namespace GeminiOfficeBubble
             }
         }
 
+        private void HandleFocusTaskpaneJson(string jsonText)
+        {
+            try
+            {
+                Dictionary<string, object> dict = _json.Deserialize<Dictionary<string, object>>(jsonText);
+                if (dict == null) return;
+                object v;
+                string host = (dict.TryGetValue("host", out v) && v != null) ? Convert.ToString(v) : "";
+                if (string.IsNullOrEmpty(host)) return;
+
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (IsExpanded) return;
+                    IntPtr fgHwnd;
+                    uint fgPid;
+                    string fgHost;
+                    if (!TryGetForegroundOffice(out fgHwnd, out fgPid, out fgHost)) return;
+                    if (!string.Equals(fgHost, host, StringComparison.OrdinalIgnoreCase)) return;
+
+                    IntPtr targetHwnd = fgHwnd;
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        TryFocusTaskpaneWebView(targetHwnd);
+                    });
+                }));
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("Parse focus_taskpane JSON failed: " + ex.Message);
+            }
+        }
+
+        private void DismissOfficeContextMenus(uint officePid, IntPtr mainOfficeHwnd)
+        {
+            if (officePid == 0 && mainOfficeHwnd == IntPtr.Zero) return;
+            try
+            {
+                List<IntPtr> popups = new List<IntPtr>();
+                if (officePid != 0)
+                {
+                    NativeMethods.EnumWindows(delegate(IntPtr h, IntPtr lp)
+                    {
+                        if (h == _hwnd || h == mainOfficeHwnd) return true;
+                        if (!NativeMethods.IsWindowVisible(h)) return true;
+                        uint pid;
+                        NativeMethods.GetWindowThreadProcessId(h, out pid);
+                        if (pid != officePid) return true;
+                        if (NativeMethods.IsWindowCloaked(h)) return true;
+
+                        string cls = NativeMethods.GetClassNameStr(h);
+                        if (cls == "#32768" ||
+                            cls.IndexOf("Net UI Tool Window", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            cls.IndexOf("MsoCommandBarPopup", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            popups.Add(h);
+                        }
+                        return true;
+                    }, IntPtr.Zero);
+                }
+
+                foreach (IntPtr p in popups)
+                {
+                    NativeMethods.PostMessage(p, NativeMethods.WM_CANCELMODE, IntPtr.Zero, IntPtr.Zero);
+                    NativeMethods.PostMessage(p, NativeMethods.WM_KEYDOWN, new IntPtr(NativeMethods.VK_ESCAPE), IntPtr.Zero);
+                    NativeMethods.PostMessage(p, NativeMethods.WM_KEYUP, new IntPtr(NativeMethods.VK_ESCAPE), IntPtr.Zero);
+                }
+                if (mainOfficeHwnd != IntPtr.Zero)
+                {
+                    NativeMethods.PostMessage(mainOfficeHwnd, NativeMethods.WM_CANCELMODE, IntPtr.Zero, IntPtr.Zero);
+                }
+            }
+            catch
+            {
+                // Non-fatal
+            }
+        }
+
         private static void TryFocusTaskpaneWebView(IntPtr officeHwnd)
         {
             if (officeHwnd == IntPtr.Zero) return;
             try
             {
+                IntPtr fg = NativeMethods.GetForegroundWindow();
+                if (fg != IntPtr.Zero && fg != officeHwnd)
+                {
+                    IntPtr fgRoot = NativeMethods.GetAncestor(fg, NativeMethods.GA_ROOT);
+                    uint fgPid, officePid;
+                    NativeMethods.GetWindowThreadProcessId(fg, out fgPid);
+                    NativeMethods.GetWindowThreadProcessId(officeHwnd, out officePid);
+                    if (fgRoot != officeHwnd && fgPid != officePid)
+                    {
+                        return;
+                    }
+                }
+
                 AutomationElement root = AutomationElement.FromHandle(officeHwnd);
                 if (root == null) return;
 
@@ -3057,6 +3491,30 @@ namespace GeminiOfficeBubble
                 }
                 if (target != null)
                 {
+                    AutomationElement inner = null;
+                    try
+                    {
+                        inner = target.FindFirst(
+                            TreeScope.Descendants,
+                            new PropertyCondition(AutomationElement.ClassNameProperty, "Chrome_RenderWidgetHostHWND")
+                        );
+                    }
+                    catch
+                    {
+                        inner = null;
+                    }
+                    if (inner != null)
+                    {
+                        try
+                        {
+                            inner.SetFocus();
+                            return;
+                        }
+                        catch
+                        {
+                            // Fall through to container SetFocus
+                        }
+                    }
                     target.SetFocus();
                 }
             }

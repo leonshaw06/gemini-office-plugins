@@ -125,7 +125,11 @@ function formatQuoteLocationForWire(q: PendingQuoteItem): string {
   const source = (q.source || '').trim();
   const hasStructuredSource =
     source &&
-    (source.startsWith('word:p:') || source.startsWith('ppt:slide:')) &&
+    (source.startsWith('word:p:') ||
+      source.startsWith('word:inline:') ||
+      source.startsWith('word:shape:') ||
+      source.startsWith('excel:visual:') ||
+      source.startsWith('ppt:slide:')) &&
     !label.includes(source);
   if (label && hasStructuredSource) {
     return `${label} | 定位: ${source}`;

@@ -5,6 +5,11 @@ import { createApp } from './app.js';
 import { resolveConversationsDir } from './config/store.js';
 import { buildNativeSlidesBase64, parsePptxTheme } from './ooxml/pptEngine.js';
 import { computeNextCropState } from './system/pptCropCom.js';
+import {
+  computeMergedCellWidth,
+  distributeSlackAcrossColumns,
+  resolveTargetColumnWidthsPt,
+} from './system/wordTableCom.js';
 
 test('GET /api/health returns ok status', async () => {
   const app = createApp();
@@ -655,6 +660,60 @@ test('POST /api/selection and POST /api/bubble/action preserve visual selection 
   ).json()) as { event: { selection?: { kind?: string; source?: string } } };
   assert.equal(actExplicit.event.selection?.kind, 'visual');
   assert.equal(actExplicit.event.selection?.source, 'ppt:slide:5:shape_chart_2');
+});
+
+test('POST /api/bubble/focus-taskpane validates host and broadcasts focus_taskpane SSE event', async () => {
+  const app = createApp();
+  const badRes = await app.request('/api/bubble/focus-taskpane', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host: 'browser' }),
+  });
+  assert.equal(badRes.status, 400);
+
+  const ac = new AbortController();
+  const sseRes = await app.request('/api/selection/events', { signal: ac.signal });
+  assert.equal(sseRes.status, 200);
+  const reader = sseRes.body!.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  const readEvent = async (wantEvent: string) => {
+    for (let i = 0; i < 10; i++) {
+      const idx = buf.indexOf('\n\n');
+      if (idx >= 0) {
+        const block = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        const evLine = block.split('\n').find((l) => l.startsWith('event:'));
+        const dataLine = block.split('\n').find((l) => l.startsWith('data:'));
+        if (evLine?.slice(6).trim() === wantEvent && dataLine) {
+          return JSON.parse(dataLine.slice(5).trim()) as { host: string; ts: number };
+        }
+        continue;
+      }
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buf += decoder.decode(chunk.value, { stream: true });
+    }
+    throw new Error(`Did not receive SSE event ${wantEvent}`);
+  };
+
+  // Drain initial selection snapshot
+  await readEvent('selection');
+
+  const okRes = await app.request('/api/bubble/focus-taskpane', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host: 'word' }),
+  });
+  assert.equal(okRes.status, 200);
+  const okJson = (await okRes.json()) as { ok: boolean; listenerCount: number };
+  assert.equal(okJson.ok, true);
+  assert.equal(okJson.listenerCount, 1);
+
+  const payload = await readEvent('focus_taskpane');
+  assert.equal(payload.host, 'word');
+  assert.ok(typeof payload.ts === 'number' && payload.ts > 0);
+  ac.abort();
 });
 
 test('POST /api/ppt/extract-shape-image extracts embedded image by shapeId and name across groups and reordered slides', async () => {
@@ -1445,4 +1504,100 @@ test('P2 McpClientManager supports Streamable HTTP JSON and SSE responses', asyn
     mcpManager.resetAll();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test('wordTableCom helpers resolve column widths, distribute single-line slack, and map merged cells', () => {
+  // Percentage resolution scaled to pageUsableWidthPt
+  const fromPct = resolveTargetColumnWidthsPt({
+    currentWidthsPt: [70, 70, 70, 70, 70, 70],
+    pageUsableWidthPt: 400,
+    columnWidthPercents: [30, 14, 14, 14, 14, 14],
+  });
+  assert.deepEqual(fromPct, [120, 56, 56, 56, 56, 56]);
+
+  // Partial column update preserves untouched columns
+  const partial = resolveTargetColumnWidthsPt({
+    currentWidthsPt: [80, 60, 60, 60],
+    pageUsableWidthPt: 400,
+    columns: [{ index: 0, widthPt: 130 }, { index: 3, widthPercent: 20 }],
+  });
+  assert.deepEqual(partial, [130, 60, 60, 80]);
+
+  // Slack distribution keeps every column strictly >= content width and fills target width
+  const content = [110, 45, 45, 45, 45, 50]; // sum = 340
+  const expanded = distributeSlackAcrossColumns(content, 415);
+  assert.equal(expanded.length, 6);
+  for (let i = 0; i < content.length; i++) {
+    assert.ok(expanded[i]! > content[i]!, `col ${i} should expand strictly above single-line width`);
+  }
+  const expandedSum = expanded.reduce((a, b) => a + b, 0);
+  assert.ok(Math.abs(expandedSum - 415) <= 0.6, `expected sum ~415, got ${expandedSum}`);
+
+  // Merged header spanning grid cols 1..5 aggregates target widths accurately
+  const origGrid = [100, 60, 60, 60, 60, 60];
+  const targetGrid = [130, 54, 54, 54, 54, 54];
+  assert.equal(computeMergedCellWidth(0, 100, origGrid, targetGrid), 130);
+  assert.equal(computeMergedCellWidth(100, 300, origGrid, targetGrid), 270);
+});
+
+test('POST /api/word table COM routes enforce same-origin and validate parameters', async () => {
+  const app = createApp();
+  for (const ep of ['/api/word/inspect-tables-com', '/api/word/format-table-com']) {
+    const crossOrigin = await app.request(ep, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+      body: JSON.stringify({ tableIndex: 0 }),
+    });
+    assert.equal(crossOrigin.status, 403);
+    assert.equal(crossOrigin.headers.get('access-control-allow-origin'), null);
+
+    const crossSite = await app.request(ep, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' },
+      body: JSON.stringify({ tableIndex: 0 }),
+    });
+    assert.equal(crossSite.status, 403);
+  }
+
+  const badInspectIdx = await app.request('/api/word/inspect-tables-com', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://localhost:3443' },
+    body: JSON.stringify({ tableIndex: -1 }),
+  });
+  assert.equal(badInspectIdx.status, 400);
+
+  const emptyMutation = await app.request('/api/word/format-table-com', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://localhost:3443' },
+    body: JSON.stringify({ tableIndex: 0 }),
+  });
+  assert.equal(emptyMutation.status, 400);
+
+  const badAutoFit = await app.request('/api/word/format-table-com', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://localhost:3443' },
+    body: JSON.stringify({ tableIndex: 0, autoFit: 'magic' }),
+  });
+  assert.equal(badAutoFit.status, 400);
+
+  const badColWidth = await app.request('/api/word/format-table-com', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://localhost:3443' },
+    body: JSON.stringify({ tableIndex: 0, columnWidthsPt: [5, 80] }),
+  });
+  assert.equal(badColWidth.status, 400);
+
+  const badPadding = await app.request('/api/word/format-table-com', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://localhost:3443' },
+    body: JSON.stringify({ tableIndex: 0, cellPadding: { left: -2 } }),
+  });
+  assert.equal(badPadding.status, 400);
+
+  const badRestore = await app.request('/api/word/format-table-com', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://localhost:3443' },
+    body: JSON.stringify({ restoreLayout: { tableIndex: -1 } }),
+  });
+  assert.equal(badRestore.status, 400);
 });

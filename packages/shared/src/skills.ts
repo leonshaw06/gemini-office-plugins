@@ -18,7 +18,7 @@ export const BUILTIN_SKILLS: PromptSkill[] = [
     description: '保留原意与排版，用 Word 原生红线修订提升专业表达',
     recommendedMode: 'review',
     prompt:
-      '请读取当前选区（如未选中则读取全文前部段落），在不改变核心事实与原有标题样式的前提下，提升逻辑清晰度与书面专业度。务必通过 word_propose_edit 以原生修订（Tracked Changes）形式提交逐段修改，方便我逐条接受或拒绝。',
+      '请读取当前选区（如未选中则读取全文前部段落），在不改变核心事实与原有标题样式的前提下，提升逻辑清晰度与书面专业度。务必通过 word_propose_edit 以原生修订（Tracked Changes）形式提交修改：局部改词优先用 replace_text 仅提供需修改的最小精确词组（避免整句或整段重写），方便我逐条接受或拒绝。',
   },
   {
     id: 'word-exec-summary',

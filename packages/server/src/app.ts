@@ -62,6 +62,18 @@ import {
   type ComVisualHost,
 } from './system/officeVisualCom.js';
 import {
+  formatWordTableViaCom,
+  inspectWordTablesViaCom,
+  type WordCellHorizontalAlignment,
+  type WordCellVerticalAlignment,
+  type WordRowHeightRule,
+  type WordTableAlignment,
+  type WordTableAutoFitMode,
+  type WordTableColumnSpec,
+  type WordTableLayoutSnapshot,
+  type WordTablePaddingPt,
+} from './system/wordTableCom.js';
+import {
   buildNativeSlidesBase64,
   extractShapeImageFromPptx,
   parsePptxTheme,
@@ -92,6 +104,7 @@ export function createApp(): Hono {
   let currentSelection: SelectionStateSnapshot | null = null;
   let lastSelectionTimestamp = 0;
   const selectionListeners = new Set<(snap: SelectionStateSnapshot) => void>();
+  const focusTaskpaneListeners = new Set<(payload: { host: OfficeHostType; ts: number }) => void>();
 
   interface BubbleClient {
     host?: OfficeHostType;
@@ -132,6 +145,16 @@ export function createApp(): Hono {
     }
   };
 
+  const broadcastFocusTaskpane = (payload: { host: OfficeHostType; ts: number }) => {
+    for (const listener of focusTaskpaneListeners) {
+      try {
+        listener(payload);
+      } catch {
+        // ignore broken subscriber
+      }
+    }
+  };
+
   const broadcastBubbleAction = (ev: BubbleActionEvent) => {
     for (const client of bubbleClients) {
       try {
@@ -165,6 +188,8 @@ export function createApp(): Hono {
     '/api/office/visual-selection',
     '/api/office/crop-image-com',
     '/api/office/export-visual-com',
+    '/api/word/inspect-tables-com',
+    '/api/word/format-table-com',
   ]);
 
   const validateLocalSameOrigin = (headers: {
@@ -826,11 +851,25 @@ export function createApp(): Hono {
       const listener = (snap: SelectionStateSnapshot) => {
         void sendSnap(snap);
       };
+      const focusListener = (payload: { host: OfficeHostType; ts: number }) => {
+        if (closed) return;
+        void stream
+          .writeSSE({
+            event: 'focus_taskpane',
+            data: JSON.stringify(payload),
+          })
+          .catch(() => {
+            closed = true;
+            cancelSleep?.();
+          });
+      };
       selectionListeners.add(listener);
+      focusTaskpaneListeners.add(focusListener);
 
       stream.onAbort(() => {
         closed = true;
         selectionListeners.delete(listener);
+        focusTaskpaneListeners.delete(focusListener);
         cancelSleep?.();
       });
 
@@ -857,7 +896,22 @@ export function createApp(): Hono {
         }
       }
       selectionListeners.delete(listener);
+      focusTaskpaneListeners.delete(focusListener);
     });
+  });
+
+  app.post('/api/bubble/focus-taskpane', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { host?: string };
+    const host: OfficeHostType | null =
+      body.host === 'word' || body.host === 'excel' || body.host === 'powerpoint'
+        ? body.host
+        : null;
+    if (!host) {
+      return c.json({ ok: false, error: 'host 必须是 word、excel 或 powerpoint' }, 400);
+    }
+    const payload = { host, ts: Date.now() };
+    broadcastFocusTaskpane(payload);
+    return c.json({ ok: true, listenerCount: focusTaskpaneListeners.size });
   });
 
   app.post('/api/bubble/action', async (c) => {
@@ -1577,6 +1631,337 @@ export function createApp(): Hono {
       crop: validatedCrop,
       restoreCrop: validatedRestore,
       dryRun: Boolean(body.dryRun),
+    });
+    if (!res.ok) return c.json(res, res.unsupported ? 501 : 500);
+    return c.json(res);
+  });
+
+  app.post('/api/word/inspect-tables-com', async (c) => {
+    const denied = validateLocalSameOrigin({
+      fetchSite: c.req.header('sec-fetch-site'),
+      origin: c.req.header('origin'),
+    });
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      fileName?: unknown;
+      tableIndex?: unknown;
+      maxTables?: unknown;
+    };
+
+    let tableIndex: number | undefined;
+    if (body.tableIndex !== undefined && body.tableIndex !== null) {
+      const n = Number(body.tableIndex);
+      if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0) {
+        return c.json({ ok: false, error: 'tableIndex 必须是 >= 0 的整数' }, 400);
+      }
+      tableIndex = n;
+    }
+
+    let maxTables: number | undefined;
+    if (body.maxTables !== undefined && body.maxTables !== null) {
+      const n = Number(body.maxTables);
+      if (!Number.isFinite(n) || n < 1) {
+        return c.json({ ok: false, error: 'maxTables 必须是 >= 1 的整数' }, 400);
+      }
+      maxTables = Math.min(10, Math.floor(n));
+    }
+
+    const res = await inspectWordTablesViaCom({
+      fileName:
+        typeof body.fileName === 'string' && body.fileName.trim()
+          ? body.fileName.trim().slice(0, 260)
+          : undefined,
+      tableIndex,
+      maxTables,
+    });
+    if (!res.ok) return c.json(res, res.unsupported ? 501 : 500);
+    return c.json(res);
+  });
+
+  app.post('/api/word/format-table-com', async (c) => {
+    const denied = validateLocalSameOrigin({
+      fetchSite: c.req.header('sec-fetch-site'),
+      origin: c.req.header('origin'),
+    });
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+
+    const fileName =
+      typeof body.fileName === 'string' && body.fileName.trim()
+        ? body.fileName.trim().slice(0, 260)
+        : undefined;
+
+    let tableIndex: number | undefined;
+    if (body.tableIndex !== undefined && body.tableIndex !== null) {
+      const n = Number(body.tableIndex);
+      if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0) {
+        return c.json({ ok: false, error: 'tableIndex 必须是 >= 0 的整数' }, 400);
+      }
+      tableIndex = n;
+    }
+
+    if (body.restoreLayout && typeof body.restoreLayout === 'object') {
+      const snap = body.restoreLayout as Partial<WordTableLayoutSnapshot>;
+      if (
+        typeof snap.tableIndex !== 'number' ||
+        !Number.isInteger(snap.tableIndex) ||
+        snap.tableIndex < 0 ||
+        !Array.isArray(snap.cells)
+      ) {
+        return c.json({ ok: false, error: 'restoreLayout 快照结构无效' }, 400);
+      }
+      const res = await formatWordTableViaCom({
+        fileName,
+        tableIndex: snap.tableIndex,
+        restoreLayout: snap as WordTableLayoutSnapshot,
+      });
+      if (!res.ok) return c.json(res, res.unsupported ? 501 : 500);
+      return c.json(res);
+    }
+
+    const allowedAutoFit = new Set<WordTableAutoFitMode>([
+      'fit_single_line',
+      'content',
+      'window',
+      'fixed',
+      'distribute',
+    ]);
+    let autoFit: WordTableAutoFitMode | undefined;
+    if (body.autoFit !== undefined && body.autoFit !== null) {
+      if (typeof body.autoFit !== 'string' || !allowedAutoFit.has(body.autoFit as WordTableAutoFitMode)) {
+        return c.json({ ok: false, error: 'autoFit 仅支持 fit_single_line / content / window / fixed / distribute' }, 400);
+      }
+      autoFit = body.autoFit as WordTableAutoFitMode;
+    }
+
+    let columnWidthsPt: number[] | undefined;
+    if (body.columnWidthsPt !== undefined && body.columnWidthsPt !== null) {
+      if (!Array.isArray(body.columnWidthsPt) || body.columnWidthsPt.length === 0) {
+        return c.json({ ok: false, error: 'columnWidthsPt 必须是非空正数数组' }, 400);
+      }
+      const parsed = body.columnWidthsPt.map((v) => Number(v));
+      if (parsed.some((n) => !Number.isFinite(n) || n < 12 || n > 2000)) {
+        return c.json({ ok: false, error: 'columnWidthsPt 每列宽度必须在 12–2000 pt 之间' }, 400);
+      }
+      columnWidthsPt = parsed;
+    }
+
+    let columnWidthPercents: number[] | undefined;
+    if (body.columnWidthPercents !== undefined && body.columnWidthPercents !== null) {
+      if (!Array.isArray(body.columnWidthPercents) || body.columnWidthPercents.length === 0) {
+        return c.json({ ok: false, error: 'columnWidthPercents 必须是非空正数数组' }, 400);
+      }
+      const parsed = body.columnWidthPercents.map((v) => Number(v));
+      if (parsed.some((n) => !Number.isFinite(n) || n <= 0 || n > 100)) {
+        return c.json({ ok: false, error: 'columnWidthPercents 每列比例必须在 (0, 100] 之间' }, 400);
+      }
+      columnWidthPercents = parsed;
+    }
+
+    const allowedHAlign = new Set<WordCellHorizontalAlignment>(['Left', 'Centered', 'Right', 'Justified']);
+    const allowedTAlign = new Set<WordTableAlignment>(['Left', 'Centered', 'Right']);
+    const allowedVAlign = new Set<WordCellVerticalAlignment>(['Top', 'Center', 'Bottom']);
+    const allowedRowRule = new Set<WordRowHeightRule>(['Auto', 'AtLeast', 'Exactly']);
+
+    let columns: WordTableColumnSpec[] | undefined;
+    if (body.columns !== undefined && body.columns !== null) {
+      if (!Array.isArray(body.columns) || body.columns.length === 0) {
+        return c.json({ ok: false, error: 'columns 必须是非空数组' }, 400);
+      }
+      const parsed: WordTableColumnSpec[] = [];
+      for (const item of body.columns) {
+        if (!item || typeof item !== 'object') {
+          return c.json({ ok: false, error: 'columns 元素必须是对象' }, 400);
+        }
+        const rec = item as Record<string, unknown>;
+        const idx = Number(rec.index);
+        if (!Number.isInteger(idx) || idx < 0) {
+          return c.json({ ok: false, error: 'columns[].index 必须是 >= 0 的整数' }, 400);
+        }
+        const spec: WordTableColumnSpec = { index: idx };
+        if (rec.widthPt !== undefined && rec.widthPt !== null) {
+          const w = Number(rec.widthPt);
+          if (!Number.isFinite(w) || w < 12 || w > 2000) {
+            return c.json({ ok: false, error: 'columns[].widthPt 必须在 12–2000 pt 之间' }, 400);
+          }
+          spec.widthPt = w;
+        }
+        if (rec.widthPercent !== undefined && rec.widthPercent !== null) {
+          const p = Number(rec.widthPercent);
+          if (!Number.isFinite(p) || p <= 0 || p > 100) {
+            return c.json({ ok: false, error: 'columns[].widthPercent 必须在 (0, 100] 之间' }, 400);
+          }
+          spec.widthPercent = p;
+        }
+        if (rec.horizontalAlignment !== undefined && rec.horizontalAlignment !== null) {
+          if (
+            typeof rec.horizontalAlignment !== 'string' ||
+            !allowedHAlign.has(rec.horizontalAlignment as WordCellHorizontalAlignment)
+          ) {
+            return c.json({ ok: false, error: 'columns[].horizontalAlignment 无效' }, 400);
+          }
+          spec.horizontalAlignment = rec.horizontalAlignment as WordCellHorizontalAlignment;
+        }
+        parsed.push(spec);
+      }
+      columns = parsed;
+    }
+
+    let tableWidthPt: number | undefined;
+    if (body.tableWidthPt !== undefined && body.tableWidthPt !== null) {
+      const w = Number(body.tableWidthPt);
+      if (!Number.isFinite(w) || w < 20 || w > 3000) {
+        return c.json({ ok: false, error: 'tableWidthPt 必须在 20–3000 pt 之间' }, 400);
+      }
+      tableWidthPt = w;
+    }
+
+    let tableWidthPercent: number | undefined;
+    if (body.tableWidthPercent !== undefined && body.tableWidthPercent !== null) {
+      const p = Number(body.tableWidthPercent);
+      if (!Number.isFinite(p) || p < 5 || p > 150) {
+        return c.json({ ok: false, error: 'tableWidthPercent 必须在 5–150 之间' }, 400);
+      }
+      tableWidthPercent = p;
+    }
+
+    let cellPadding: WordTablePaddingPt | undefined;
+    if (body.cellPadding !== undefined && body.cellPadding !== null) {
+      if (typeof body.cellPadding !== 'object') {
+        return c.json({ ok: false, error: 'cellPadding 必须是对象' }, 400);
+      }
+      const p = body.cellPadding as Record<string, unknown>;
+      const outPad: WordTablePaddingPt = {};
+      for (const side of ['top', 'bottom', 'left', 'right'] as const) {
+        if (p[side] !== undefined && p[side] !== null) {
+          const val = Number(p[side]);
+          if (!Number.isFinite(val) || val < 0 || val > 144) {
+            return c.json({ ok: false, error: `cellPadding.${side} 必须在 0–144 pt 之间` }, 400);
+          }
+          outPad[side] = val;
+        }
+      }
+      if (Object.keys(outPad).length > 0) {
+        cellPadding = outPad;
+      }
+    }
+
+    let cellSpacingPt: number | undefined;
+    if (body.cellSpacingPt !== undefined && body.cellSpacingPt !== null) {
+      const s = Number(body.cellSpacingPt);
+      if (!Number.isFinite(s) || s < 0 || s > 72) {
+        return c.json({ ok: false, error: 'cellSpacingPt 必须在 0–72 pt 之间' }, 400);
+      }
+      cellSpacingPt = s;
+    }
+
+    let alignment: WordTableAlignment | undefined;
+    if (body.alignment !== undefined && body.alignment !== null) {
+      if (typeof body.alignment !== 'string' || !allowedTAlign.has(body.alignment as WordTableAlignment)) {
+        return c.json({ ok: false, error: 'alignment 仅支持 Left / Centered / Right' }, 400);
+      }
+      alignment = body.alignment as WordTableAlignment;
+    }
+
+    let horizontalAlignment: WordCellHorizontalAlignment | undefined;
+    if (body.horizontalAlignment !== undefined && body.horizontalAlignment !== null) {
+      if (
+        typeof body.horizontalAlignment !== 'string' ||
+        !allowedHAlign.has(body.horizontalAlignment as WordCellHorizontalAlignment)
+      ) {
+        return c.json({ ok: false, error: 'horizontalAlignment 仅支持 Left / Centered / Right / Justified' }, 400);
+      }
+      horizontalAlignment = body.horizontalAlignment as WordCellHorizontalAlignment;
+    }
+
+    let verticalAlignment: WordCellVerticalAlignment | undefined;
+    if (body.verticalAlignment !== undefined && body.verticalAlignment !== null) {
+      if (
+        typeof body.verticalAlignment !== 'string' ||
+        !allowedVAlign.has(body.verticalAlignment as WordCellVerticalAlignment)
+      ) {
+        return c.json({ ok: false, error: 'verticalAlignment 仅支持 Top / Center / Bottom' }, 400);
+      }
+      verticalAlignment = body.verticalAlignment as WordCellVerticalAlignment;
+    }
+
+    let rowHeightPt: number | undefined;
+    if (body.rowHeightPt !== undefined && body.rowHeightPt !== null) {
+      const h = Number(body.rowHeightPt);
+      if (!Number.isFinite(h) || h <= 0 || h > 1000) {
+        return c.json({ ok: false, error: 'rowHeightPt 必须在 (0, 1000] pt 之间' }, 400);
+      }
+      rowHeightPt = h;
+    }
+
+    let rowHeightRule: WordRowHeightRule | undefined;
+    if (body.rowHeightRule !== undefined && body.rowHeightRule !== null) {
+      if (typeof body.rowHeightRule !== 'string' || !allowedRowRule.has(body.rowHeightRule as WordRowHeightRule)) {
+        return c.json({ ok: false, error: 'rowHeightRule 仅支持 Auto / AtLeast / Exactly' }, 400);
+      }
+      rowHeightRule = body.rowHeightRule as WordRowHeightRule;
+    }
+
+    let fontSizePt: number | undefined;
+    if (body.fontSizePt !== undefined && body.fontSizePt !== null) {
+      const fs = Number(body.fontSizePt);
+      if (!Number.isFinite(fs) || fs < 4 || fs > 72) {
+        return c.json({ ok: false, error: 'fontSizePt 必须在 4–72 pt 之间' }, 400);
+      }
+      fontSizePt = fs;
+    }
+
+    const clearCellIndents = typeof body.clearCellIndents === 'boolean' ? body.clearCellIndents : undefined;
+    const fillPageWidth = typeof body.fillPageWidth === 'boolean' ? body.fillPageWidth : undefined;
+    const headerRowRepeat = typeof body.headerRowRepeat === 'boolean' ? body.headerRowRepeat : undefined;
+    const allowBreakAcrossPages =
+      typeof body.allowBreakAcrossPages === 'boolean' ? body.allowBreakAcrossPages : undefined;
+
+    const hasAnyMutation = Boolean(
+      autoFit ||
+        columnWidthsPt ||
+        columnWidthPercents ||
+        columns ||
+        tableWidthPt !== undefined ||
+        tableWidthPercent !== undefined ||
+        cellPadding ||
+        cellSpacingPt !== undefined ||
+        alignment ||
+        horizontalAlignment ||
+        verticalAlignment ||
+        rowHeightPt !== undefined ||
+        fontSizePt !== undefined ||
+        clearCellIndents ||
+        headerRowRepeat !== undefined ||
+        allowBreakAcrossPages !== undefined,
+    );
+    if (!hasAnyMutation) {
+      return c.json({ ok: false, error: '请至少指定一项表格排版调整参数（如 autoFit、columnWidthsPt、cellPadding 等）' }, 400);
+    }
+
+    const res = await formatWordTableViaCom({
+      fileName,
+      tableIndex,
+      autoFit,
+      fillPageWidth,
+      columnWidthsPt,
+      columnWidthPercents,
+      columns,
+      tableWidthPt,
+      tableWidthPercent,
+      cellPadding,
+      cellSpacingPt,
+      alignment,
+      horizontalAlignment,
+      verticalAlignment,
+      rowHeightPt,
+      rowHeightRule,
+      fontSizePt,
+      clearCellIndents,
+      headerRowRepeat,
+      allowBreakAcrossPages,
     });
     if (!res.ok) return c.json(res, res.unsupported ? 501 : 500);
     return c.json(res);

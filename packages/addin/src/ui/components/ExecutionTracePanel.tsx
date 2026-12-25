@@ -17,6 +17,7 @@ interface ExecutionTracePanelProps {
   isStreaming: boolean;
   hasFinalAnswerText: boolean;
   onDecide: (callId: string, decision: ApprovalDecision) => void;
+  onPreviewImage?: (src: string, name: string) => void;
 }
 
 /**
@@ -33,6 +34,7 @@ export const ExecutionTracePanel: React.FC<ExecutionTracePanelProps> = ({
   isStreaming,
   hasFinalAnswerText,
   onDecide,
+  onPreviewImage,
 }) => {
   const hasThinking = Boolean(thinking && thinking.trim().length > 0);
   const pendingApprovalTools = toolCalls.filter((tc) => tc.status === 'pending_approval');
@@ -102,6 +104,7 @@ export const ExecutionTracePanel: React.FC<ExecutionTracePanelProps> = ({
               key={tc.request.id}
               record={tc}
               onDecide={(d) => onDecide(tc.request.id, d)}
+              onPreviewImage={onPreviewImage}
             />
           ))}
         </div>
@@ -181,6 +184,7 @@ export const ExecutionTracePanel: React.FC<ExecutionTracePanelProps> = ({
                         ? (d) => onDecide(tc.request.id, d)
                         : undefined
                     }
+                    onPreviewImage={onPreviewImage}
                   />
                 ))}
               </div>

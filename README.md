@@ -10,8 +10,8 @@
 
 - **Word 代理（对标 Claude for Word）**：
   - 全文档大纲、段落分页、表格、批注与修订读取
-  - **原生修订模式（Tracked Changes 红线修改）**：默认自动开启 Word 修订，精准局部改词或改写段落，用户可逐条接受/拒绝
-  - 原生审阅批注（Comments）、原生表格插入与编辑（`word_edit_table`：支持带修订改写单元格及增删行列）、格式化 HTML 章节起草、修订批量审批
+  - **原生修订模式（Tracked Changes 红线修改）**：默认自动开启 Word 修订，内置细粒度词级 Diff 引擎（`textDiff`）将局部改写自动拆分为最小原子增删/替换 hunk 精准落地（避免整段红线覆盖），用户可逐条接受/拒绝
+  - 原生审阅批注（Comments）、原生表格插入与编辑（`word_edit_table`：支持带修订改写单元格及增删行列）、**原生表格原位排版（`word_format_table` + 增强版 `word_read_tables`）**：支持直接调整现有 Word 表格的列宽（pt/百分比/局部列）、单元格边距与列间距、智能单行自适应（`autoFit: "fit_single_line"`，调用 Word 原生排版引擎结合含公式的实际宽度分配列宽、收紧左右边距并铺满版心）、内容/窗口自适应、对齐方式、行高、清除单元格段落缩进与可选字号；全程仅改布局属性，**100% 保留 Word 原生数学公式（OMML）与合并单元格**，支持一键撤销；格式化 HTML 章节起草、修订批量审批
   - **图片与流程图插入（`word_insert_image` / `word_insert_diagram`）**：支持复用本轮已生成/上传图或按需 AI 绘图插入（含段落锚点与居中图注）；内置 Mermaid 13 与安全清洗 SVG 渲染管线，自动转为高清 PNG 插入文档
   - **视觉对象选中与原生图片无损裁剪 (`word_crop_image`)**：支持选中嵌入式/浮动图片、图表与形状并自动提取图像作为多模态附件；Windows 桌面版通过 Word COM `PictureFormat.Crop` 原生无损裁剪（保留画质、布局与「取消裁剪」能力），支持自动去除四周透明/纯白/纯色空白边框（可调 `paddingPt` 与 `tolerance`）及手动指定四边比例
   - **可点击段落引用**：回复中的 `段落芯片` 点击直达并选中原文
@@ -31,11 +31,11 @@
   - **母版主题解析 + 原生幻灯片/图表合成引擎**：通过 `getFileAsync` 解析当前 PPT 的 `theme1.xml` 配色方案、字体与页面比例，使用 `PptxGenJS` 生成 100% 原生可编辑的柱状/折线/饼图、KPI 卡片、表格、图片页（保持原图比例）与演讲备注，经 `insertSlidesFromBase64` 无缝插入当前演示文稿
 - **原生 Windows 悬浮气泡伴侣（引用 / 评论 / 提问）**：
   - 在 **Word / Excel / PowerPoint** 中选中文本、单元格、图片、图表或形状后自动弹出轻量悬浮条（`native/windows-bubble/`，基于 Windows 内置 `.NET Framework` + WPF 编译，零额外运行时依赖）
-  - **视觉对象双击 / 右键触发与智能避让**：针对图片、图表与图形支持左键双击或右键弹出悬浮条（右键仅对视觉对象触发，避免干扰普通文本原生菜单），基于 Office.js `boundsPt` 与 COM 坐标解析图形屏幕包围盒（含 Excel DPI/缩放修正与 PowerPoint 组合形状回退），默认停靠于图形外部左下角并避让原生右键菜单与迷你工具栏（Mini Toolbar）；对 Word 模态右键菜单阻塞提供短超时缓存兜底
-  - **引用（多处累积）**：将多处选区连同位置锚点（Word 段落 / Excel 单元格地址 / PPT 页码与形状）暂存到侧边栏待引用托盘，支持点击直达原文（对 Word 内联/形状图形与 Excel 视觉对象自动隐藏不适用的文本定位按钮）、单独移除或清空，随对话一次性发送（单条直接展示，多条默认折叠）
+  - **视觉对象双击 / 右键触发与智能避让**：针对图片、图表与图形支持左键双击或右键弹出悬浮条（右键仅对视觉对象触发，避免干扰普通文本原生菜单），基于 Office.js `boundsPt` 与 COM 坐标解析图形屏幕包围盒（含 Excel DPI/缩放修正与 PowerPoint 组合形状回退），严格约束在 Office 文档可视区内停靠（自动排除功能区 Ribbon、标尺、侧边栏与状态栏，对超高/裁切图形优先就近停靠）并避让原生右键菜单与迷你工具栏（Mini Toolbar）；对 Word 模态右键菜单阻塞提供短超时缓存兜底
+  - **引用（多处累积）**：将多处选区连同位置锚点（Word 段落 / 内联与浮动图形索引 / Excel 单元格与视觉对象 / PPT 页码与形状）暂存到侧边栏待引用托盘，支持点击直达原文（对 Word 内联/形状图形与 Excel 视觉对象自动隐藏不适用的文本定位按钮）、单独移除或清空，随对话一次性发送（单条直接展示，多条默认折叠）；右键点击「引用」自动关闭 Office 原生右键菜单，图片截图完成后通过 `/api/bubble/focus-taskpane` 与 WebView2 内层 `Chrome_RenderWidgetHostHWND` 精准聚焦输入框，避免图片保持选中时焦点回跳文档导致无法输入
   - **评论（批注式汇总）**：悬浮框内录入评论或修改意见（`Enter` 添加、`Shift+Enter` 换行），暂存至侧边栏待发送评论托盘；支持展开编辑、点击定位、逐条删除或清空，可搭配补充总指令汇总提交 AI 逐条处理
   - **提问（快捷追问）**：打开内联提问框（与评论框统一简洁提示头，去除冗余选区预览条），内置 **解释 / 润色 / 总结 / 翻译** 一键指令芯片，携带当前选区（含自动提取的视觉对象图片附件）直接发起对话
-  - 侧边栏与本地 Hub 通过实时选区桥接（`/api/selection`、`/api/bubble/events` SSE + `selection_probe`）协同，支持同一宿主多文档窗口活动探测；未发送的引用与评论草稿按宿主保存于 `sessionStorage`
+  - 侧边栏与本地 Hub 通过实时选区桥接（`/api/selection`、`/api/bubble/events` SSE + `selection_probe` + `/api/bubble/focus-taskpane`）协同，支持同一宿主多文档窗口活动探测；任务窗格 `focus` 不再被动调用 Office.js/COM 避免宿主回抢焦点；未发送的引用与评论草稿按宿主保存于 `sessionStorage`
 - **跨应用共享工作区（Cross-App Shared Workspace）**：
   - 在 Excel 中分析汇总后推送到共享工作区，切到 PowerPoint 或 Word 中直接 `@引用` 自动生成原生图表汇报页或配套报告
 - **可插拔联网检索与网页抓取（`web_search` / `web_fetch`）**：
@@ -61,10 +61,10 @@
   - **输入联想、内联引用、变更预览与整轮回滚**：
     - 输入框支持 **`/` 技能命令** 与 **`@` 共享工作区素材** 实时补全联想
     - 在聊天消息区划选文字并松开鼠标后弹出「引用」按钮，点击即可把原子引用芯片插入输入框当前光标处（支持在每个引用前、中、后自由输入文字，兼容中文输入法 `composition`）；点击芯片可展开/收起全文预览，支持 `Backspace` 或 `×` 移除，发送后在用户气泡和模型上下文中保留原有混排顺序
-    - 工具调用卡片内置执行参数/变更差异预览（`ToolDiffPreview`），提供一键复制与 **整轮回滚（回滚本轮）** 检查点按钮
+    - 工具调用卡片内置执行参数/细粒度词级红绿高亮变更差异预览（`ToolDiffPreview`），提供一键复制与 **整轮回滚（回滚本轮）** 检查点按钮
   - **分级设置面板**：分为「模型接口 / 网络 / 回答风格 / 品牌与文档规范 / 自定义技能（/ 快捷命令） / 扩展能力（Python 沙盒 & MCP 服务） / 会话存储」七组，冗长说明收敛到图标悬停提示；支持绿色对勾标识已配置接口、API Key 眼睛显隐切换（`GET /api/config/key`，仅限本机同源访问）、已配置 Key 后自动加载模型列表并支持模糊搜索（与顶栏共享缓存）、原生选文件夹按钮（`POST /api/system/pick-folder`，仅限本机同源访问）、无未保存更改时自动禁用保存按钮与自动增高输入框
-  - **本地 Hub 连接稳定性与安全边界**：延长 HTTP/1.1 keep-alive 超时至 65s 并在 Windows 下自动镜像监听 `::1` 与 `127.0.0.1` 双回环地址；`saveConfig` 遇到瞬断时自动重试一次，任务窗格避免重复 `createRoot` 挂载；敏感配置、扩展能力与本机 COM 操作接口（`/api/config/key`、`/api/system/pick-folder`、`/api/conversations/compact-media`、`/api/mcp/*`、`/api/tools/python/*`、`/api/ppt/crop-image-com`、`/api/ppt/render-slide-com`、`/api/ppt/read-notes-com`、`/api/ppt/set-notes-com`、`/api/ppt/zorder-com`、`/api/office/visual-selection`、`/api/office/crop-image-com`、`/api/office/export-visual-com`）均严格限定本机同源访问
-  - 拖入或 `Ctrl+V` 粘贴图片 / 截图 / PDF / CSV / TXT 多模态附件提问（兼容剪贴板文件项、`data:image/*` 内联图与 Word `\uFFFC` 占位符，自动过滤 Office 复制文本/单元格时附带的合成位图预览图；输入框附件栏与已发送用户消息气泡均支持图片缩略图及双击放大预览，弹窗支持适应窗口 / 原尺寸切换与 `Esc` 关闭）、深度思考折叠展示、联网检索开关；所有配置与 API Key 仅保存于本机 `~/.gemini-office/config.json`，支持 HTTP/HTTPS 网络代理
+  - **本地 Hub 连接稳定性与安全边界**：延长 HTTP/1.1 keep-alive 超时至 65s 并在 Windows 下自动镜像监听 `::1` 与 `127.0.0.1` 双回环地址；`saveConfig` 遇到瞬断时自动重试一次，任务窗格避免重复 `createRoot` 挂载；敏感配置、扩展能力与本机 COM 操作接口（`/api/config/key`、`/api/system/pick-folder`、`/api/conversations/compact-media`、`/api/mcp/*`、`/api/tools/python/*`、`/api/ppt/crop-image-com`、`/api/ppt/render-slide-com`、`/api/ppt/read-notes-com`、`/api/ppt/set-notes-com`、`/api/ppt/zorder-com`、`/api/office/visual-selection`、`/api/office/crop-image-com`、`/api/office/export-visual-com`、`/api/word/inspect-tables-com`、`/api/word/format-table-com`）均严格限定本机同源访问
+  - 拖入或 `Ctrl+V` 粘贴图片 / 截图 / PDF / CSV / TXT 多模态附件提问（兼容剪贴板文件项、`data:image/*` 内联图与 Word `\uFFFC` 占位符，自动过滤 Office 复制文本/单元格时附带的合成位图预览图；输入框附件栏、已发送用户消息气泡、AI 生成图与工具返回预览图均支持缩略图及双击放大预览，`ImagePreviewModal` 支持滚轮定点缩放、拖拽平移、适应窗口 / 原尺寸切换与 `Esc` 关闭）、深度思考折叠展示、联网检索开关；所有配置与 API Key 仅保存于本机 `~/.gemini-office/config.json`，支持 HTTP/HTTPS 网络代理
 
 ---
 
@@ -73,9 +73,9 @@
 ```text
 gemini-office-plugins/
 ├── packages/
-│   ├── shared/              # 共享类型定义、分宿主品牌规范（brandRules）、Citation 协议、选区类型（text/visual）、模型模糊搜索与工具契约
-│   ├── server/              # 本地 HTTPS Hub、多模型网关、联网检索/抓取（webTools）、Python 沙盒、MCP 客户端、`.media` 附件外置会话存储、原生目录选择、SSE 选区桥接、Office 媒体提取/COM 幻灯片与无损裁剪及 PPT 合成引擎
-│   └── addin/               # Office.js 任务窗格（React + Vite，Word/Excel/PPT 适配器、剪贴板图片粘贴与放大预览、Mermaid/SVG 图表渲染、图像白边检测与裁剪、`/` & `@` 自动补全、内联引用输入框、工具差异预览、历史抽屉与托盘组件）
+│   ├── shared/              # 共享类型定义、细粒度文本 Diff（textDiff）、分宿主品牌规范（brandRules）、Citation 协议、选区类型（text/visual）、模型模糊搜索与工具契约
+│   ├── server/              # 本地 HTTPS Hub、多模型网关、联网检索/抓取（webTools）、Python 沙盒、MCP 客户端、`.media` 附件外置会话存储、原生目录选择、SSE 选区与聚焦桥接、Word 表格原位排版 COM（wordTableCom）、Office 媒体提取/COM 幻灯片与无损裁剪及 PPT 合成引擎
+│   └── addin/               # Office.js 任务窗格（React + Vite，Word/Excel/PPT 适配器、剪贴板图片粘贴与交互式缩放预览、Mermaid/SVG 图表渲染、图像白边检测与裁剪、`/` & `@` 自动补全、内联引用输入框、工具差异预览、历史抽屉与托盘组件）
 ├── native/
 │   └── windows-bubble/      # 原生 Windows 悬浮气泡伴侣源码（C# / WPF）与构建脚本
 ├── manifests/               # 生成的三端 Manifest 与 catalog/ 受信任目录副本

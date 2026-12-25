@@ -772,6 +772,183 @@ export async function cropOfficeImageComApi(payload: {
   return data;
 }
 
+export type WordTableAutoFitMode =
+  | 'fit_single_line'
+  | 'content'
+  | 'window'
+  | 'fixed'
+  | 'distribute';
+
+export interface WordWrappedCellInfo {
+  row: number;
+  col: number;
+  lines: number;
+  cellWidthPt: number;
+  textPreview: string;
+}
+
+export interface WordTableLayoutInfo {
+  index: number;
+  rowCount: number;
+  columnCount: number;
+  isUniform: boolean;
+  mergedRows: number[];
+  tableWidthPt: number;
+  pageUsableWidthPt: number;
+  columnWidthsPt: number[];
+  paddingPt: {
+    top: number;
+    bottom: number;
+    left: number;
+    right: number;
+  };
+  cellSpacingPt: number;
+  alignment: 'Left' | 'Centered' | 'Right';
+  allowAutoFit: boolean;
+  ommlCount: number;
+  hasCellParagraphIndents: boolean;
+  wrappedCellCount: number;
+  wrappedCells: WordWrappedCellInfo[];
+}
+
+export interface WordTableLayoutSnapshot {
+  tableIndex: number;
+  isUniform: boolean;
+  allowAutoFit: boolean;
+  preferredWidth: number;
+  preferredWidthType: number;
+  alignment: number;
+  topPadding: number;
+  bottomPadding: number;
+  leftPadding: number;
+  rightPadding: number;
+  cellSpacingPt: number;
+  columnWidthsPt: number[];
+  cells: Array<{
+    rowIndex: number;
+    columnIndex: number;
+    widthPt: number;
+    preferredWidth: number;
+    preferredWidthType: number;
+    leftPadding?: number;
+    rightPadding?: number;
+    topPadding?: number;
+    bottomPadding?: number;
+    verticalAlignment?: number;
+    horizontalAlignment?: number;
+    fontSizePt?: number;
+    firstLineIndent?: number;
+    leftIndent?: number;
+    rightIndent?: number;
+  }>;
+  capturedIndents?: boolean;
+  capturedFontSize?: boolean;
+  capturedHorizontalAlignment?: boolean;
+  capturedVerticalAlignment?: boolean;
+  headerRowRepeat?: boolean | null;
+  allowBreakAcrossPages?: boolean | null;
+  rowHeights?: Array<{ rowIndex: number; height: number; heightRule: number }>;
+}
+
+export interface WordTableInspectComApiResponse {
+  ok: boolean;
+  unsupported?: boolean;
+  totalTables?: number;
+  selectedTableIndex?: number | null;
+  tables?: WordTableLayoutInfo[];
+  error?: string;
+}
+
+export interface WordTableFormatComApiRequest {
+  fileName?: string;
+  tableIndex?: number;
+  autoFit?: WordTableAutoFitMode;
+  fillPageWidth?: boolean;
+  columnWidthsPt?: number[];
+  columnWidthPercents?: number[];
+  columns?: Array<{
+    index: number;
+    widthPt?: number;
+    widthPercent?: number;
+    horizontalAlignment?: 'Left' | 'Centered' | 'Right' | 'Justified';
+  }>;
+  tableWidthPt?: number;
+  tableWidthPercent?: number;
+  cellPadding?: { top?: number; bottom?: number; left?: number; right?: number };
+  cellSpacingPt?: number;
+  alignment?: 'Left' | 'Centered' | 'Right';
+  horizontalAlignment?: 'Left' | 'Centered' | 'Right' | 'Justified';
+  verticalAlignment?: 'Top' | 'Center' | 'Bottom';
+  rowHeightPt?: number;
+  rowHeightRule?: 'Auto' | 'AtLeast' | 'Exactly';
+  fontSizePt?: number;
+  clearCellIndents?: boolean;
+  headerRowRepeat?: boolean;
+  allowBreakAcrossPages?: boolean;
+  restoreLayout?: WordTableLayoutSnapshot;
+}
+
+export interface WordTableFormatComApiResponse {
+  ok: boolean;
+  unsupported?: boolean;
+  method?: 'com';
+  tableIndex?: number;
+  restored?: boolean;
+  before?: WordTableLayoutInfo;
+  after?: WordTableLayoutInfo;
+  previousLayout?: WordTableLayoutSnapshot;
+  appliedActions?: string[];
+  error?: string;
+}
+
+export async function inspectWordTablesComApi(payload: {
+  fileName?: string;
+  tableIndex?: number;
+  maxTables?: number;
+}): Promise<WordTableInspectComApiResponse> {
+  try {
+    const res = await fetch('/api/word/inspect-tables-com', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json().catch(() => ({}))) as WordTableInspectComApiResponse;
+    if (!data || typeof data.ok !== 'boolean') {
+      return {
+        ok: false,
+        unsupported: res.status === 501,
+        error: `读取表格布局接口异常 (HTTP ${res.status})`,
+      };
+    }
+    return data;
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function formatWordTableComApi(
+  payload: WordTableFormatComApiRequest,
+): Promise<WordTableFormatComApiResponse> {
+  try {
+    const res = await fetch('/api/word/format-table-com', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json().catch(() => ({}))) as WordTableFormatComApiResponse;
+    if (!data || typeof data.ok !== 'boolean') {
+      return {
+        ok: false,
+        unsupported: res.status === 501,
+        error: `调整表格布局接口异常 (HTTP ${res.status})`,
+      };
+    }
+    return data;
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 export async function reportSelectionState(payload: {
   host: OfficeHostType;
   hasSelection: boolean;
@@ -793,6 +970,20 @@ export async function reportSelectionState(payload: {
     return res.ok;
   } catch {
     // Hub may be restarting or unreachable during shutdown; ignore silently
+    return false;
+  }
+}
+
+export async function requestTaskpaneFocus(host: OfficeHostType): Promise<boolean> {
+  if (host === 'browser') return false;
+  try {
+    const res = await fetch('/api/bubble/focus-taskpane', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host }),
+    });
+    return res.ok;
+  } catch {
     return false;
   }
 }

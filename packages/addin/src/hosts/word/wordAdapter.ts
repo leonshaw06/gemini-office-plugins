@@ -1,19 +1,29 @@
-import type {
-  AttachmentItem,
-  CitationTarget,
-  GeneratedImageItem,
-  SelectionSyncReason,
-  ToolCallRequest,
-  ToolCallResult,
-  ToolDefinition,
+import {
+  buildUniqueSearchAnchor,
+  computeFineGrainedDiff,
+  containsUnsafeWordFindChar,
+  escapeWordFindLiteral,
+  type AttachmentItem,
+  type CitationTarget,
+  type GeneratedImageItem,
+  type SelectionSyncReason,
+  type TextDiffHunk,
+  type ToolCallRequest,
+  type ToolCallResult,
+  type ToolDefinition,
 } from '@gemini-office/shared';
 import {
   cropOfficeImageComApi,
   exportWordVisualComApi,
   extractOfficeVisualImageApi,
+  formatWordTableComApi,
   generateImageApi,
   inspectOfficeVisualSelectionApi,
+  inspectWordTablesComApi,
   type PptComCropState,
+  type WordTableAutoFitMode,
+  type WordTableFormatComApiRequest,
+  type WordTableLayoutSnapshot,
 } from '../../core/api';
 import {
   cropImageRegionToPng,
@@ -39,6 +49,14 @@ import { renderDiagramToPng } from '../../core/diagramRender';
 function supportsWordApi(version: string): boolean {
   try {
     return Boolean(Office?.context?.requirements?.isSetSupported('WordApi', version));
+  } catch {
+    return false;
+  }
+}
+
+function supportsWordApiDesktop(version: string): boolean {
+  try {
+    return Boolean(Office?.context?.requirements?.isSetSupported('WordApiDesktop', version));
   } catch {
     return false;
   }
@@ -108,7 +126,8 @@ const WORD_TOOLS: ToolDefinition[] = [
   },
   {
     name: 'word_read_tables',
-    description: '读取文档中的原生 Word 表格内容（返回每个表格的行列数与二维文本数组）。',
+    description:
+      '读取文档中的原生 Word 表格内容与排版几何信息（返回每个表格的行列数、二维文本数组，以及列宽、表宽、页面可用宽度、单元格边距、是否含合并单元格、原生数学公式 OMML 数量、单元格缩进与当前换行单元格诊断）。',
     category: 'read',
     host: 'word',
     parameters: {
@@ -117,6 +136,10 @@ const WORD_TOOLS: ToolDefinition[] = [
         tableIndex: {
           type: 'integer',
           description: '可选，只读取指定 0-based 索引的表格；省略则返回全部表格（最多前 10 张）',
+        },
+        includeLayout: {
+          type: 'boolean',
+          description: '可选：是否附带列宽、边距、页面可用宽度与换行单元格等排版诊断（默认 true）',
         },
       },
     },
@@ -134,7 +157,7 @@ const WORD_TOOLS: ToolDefinition[] = [
   {
     name: 'word_propose_edit',
     description:
-      '以 Word 原生「修订模式（Tracked Changes 红线修改）」精准修改文档（默认开启修订，用户可逐条接受或拒绝）。支持四种操作：replace_text（精准替换子串，推荐用于条款微调）、replace_paragraph（替换整段并保留样式）、insert_after_paragraph（在指定段落后插入新段落）、replace_selection（替换当前选区）。',
+      '以 Word 原生「修订模式（Tracked Changes 红线修改）」精准修改文档（默认开启修订，用户可逐条接受或拒绝）。仅修改句中个别字词时，强烈优先使用 replace_text 并仅传入需要修改的最小精确词组（如有歧义只附带前后 2–4 字上下文），不要为改几个字重写整段或传整句。即使传入较长句子、段落或选区，工具也会自动计算字/词级最小 Diff，仅对差异字词生成红线修订并完整保留其余文字与格式。',
     category: 'write',
     host: 'word',
     parameters: {
@@ -157,7 +180,8 @@ const WORD_TOOLS: ToolDefinition[] = [
         },
         searchText: {
           type: 'string',
-          description: '当 operation 为 replace_text 时必填：要被替换的原文精确子串',
+          description:
+            '当 operation 为 replace_text 时必填：要被替换的原文精确子串。请尽量只截取需要修改的最小字词（或带 2–4 字消歧上下文），避免传入整句。',
         },
         occurrenceIndex: {
           type: 'integer',
@@ -165,7 +189,7 @@ const WORD_TOOLS: ToolDefinition[] = [
         },
         newText: {
           type: 'string',
-          description: '替换后的新文本或插入的文本内容（多段可用换行符分隔）',
+          description: '替换后的新文本或插入的文本内容（与 searchText 范围严格对应；多段可用换行符分隔）',
         },
         style: {
           type: 'string',
@@ -393,6 +417,122 @@ const WORD_TOOLS: ToolDefinition[] = [
     },
   },
   {
+    name: 'word_format_table',
+    description:
+      '原位调整文档中现有原生 Word 表格的排版与几何布局：支持调整列宽（pt 或百分比/部分列）、单元格边距（上下左右 padding，调紧可缩小列间距释放横向空间）、单元格间距、智能单行自适应（autoFit="fit_single_line"，按 Word 原生排版引擎自动按含公式的真实内容宽度分配列宽并尽量让每行内容在一行内显示）、内容/窗口自适应、固定列宽、平均分布列宽、表格总宽、对齐方式、行高、清除单元格段落缩进以及可选统一字号。全程只修改排版属性，绝不覆盖单元格正文，100% 保留 Word 原生数学公式（OMML）、合并单元格、上下标、加粗斜体与批注，并支持一键撤销。',
+    category: 'write',
+    host: 'word',
+    parameters: {
+      type: 'object',
+      properties: {
+        tableIndex: {
+          type: 'integer',
+          description: '目标表格的 0-based 索引（与 word_read_tables 返回一致；省略则自动定位当前光标所在表格或唯一表格）',
+        },
+        autoFit: {
+          type: 'string',
+          enum: ['fit_single_line', 'content', 'window', 'fixed', 'distribute'],
+          description:
+            '自动调整策略：fit_single_line（推荐用于「调列间距/尽量每行都在一行上」，自动按含公式的实际内容自适应并适当收紧左右边距、铺满版心）；content（根据内容调整）；window（根据窗口调整）；fixed（锁定固定列宽）；distribute（平均分布各列）',
+        },
+        fillPageWidth: {
+          type: 'boolean',
+          description: '可选：autoFit="fit_single_line" 且所有行已不换行时，是否把剩余版心宽度优雅分配给各列（默认 true）',
+        },
+        columnWidthsPt: {
+          type: 'array',
+          items: { type: 'number' },
+          description: '可选：按列显式指定精确列宽数组（单位 pt，从第 0 列起；会锁定固定列宽并兼容合并单元格）',
+        },
+        columnWidthPercents: {
+          type: 'array',
+          items: { type: 'number' },
+          description: '可选：按比例/百分比指定各列宽度（如 [28, 14, 14, 14, 15, 15]，自动按目标表宽或页面可用宽度换算）',
+        },
+        columns: {
+          type: 'array',
+          description: '可选：仅微调指定列的宽度或水平对齐（0-based index）',
+          items: {
+            type: 'object',
+            properties: {
+              index: { type: 'integer', description: '0-based 列索引' },
+              widthPt: { type: 'number', description: '该列目标宽度 (pt)' },
+              widthPercent: { type: 'number', description: '该列目标宽度占比 (%)' },
+              horizontalAlignment: {
+                type: 'string',
+                enum: ['Left', 'Centered', 'Right', 'Justified'],
+                description: '可选：该列单元格文字水平对齐',
+              },
+            },
+            required: ['index'],
+          },
+        },
+        tableWidthPt: {
+          type: 'number',
+          description: '可选：表格目标总宽 (pt)',
+        },
+        tableWidthPercent: {
+          type: 'number',
+          description: '可选：表格目标总宽占页面可用宽度的百分比（如 100）',
+        },
+        cellPadding: {
+          type: 'object',
+          description: '可选：单元格内边距 (pt，Word 默认左右为 5.4pt，设为 1.5–2.5pt 可显著缩小列间距并减少换行)',
+          properties: {
+            top: { type: 'number', description: '上边距 (pt)' },
+            bottom: { type: 'number', description: '下边距 (pt)' },
+            left: { type: 'number', description: '左边距 (pt)' },
+            right: { type: 'number', description: '右边距 (pt)' },
+          },
+        },
+        cellSpacingPt: {
+          type: 'number',
+          description: '可选：单元格之间的额外间隙 (pt，通常为 0)',
+        },
+        alignment: {
+          type: 'string',
+          enum: ['Left', 'Centered', 'Right'],
+          description: '可选：整张表格在页面中的水平对齐方式',
+        },
+        horizontalAlignment: {
+          type: 'string',
+          enum: ['Left', 'Centered', 'Right', 'Justified'],
+          description: '可选：表格所有单元格内容的水平对齐方式',
+        },
+        verticalAlignment: {
+          type: 'string',
+          enum: ['Top', 'Center', 'Bottom'],
+          description: '可选：表格所有单元格内容的垂直对齐方式',
+        },
+        rowHeightPt: {
+          type: 'number',
+          description: '可选：统一设置行高 (pt)',
+        },
+        rowHeightRule: {
+          type: 'string',
+          enum: ['Auto', 'AtLeast', 'Exactly'],
+          description: '可选：行高规则（配合 rowHeightPt，默认 AtLeast）',
+        },
+        fontSizePt: {
+          type: 'number',
+          description: '可选：仅在确实需要压缩字号以装入单行或用户明确要求时指定统一字号 (pt，兼容 Word 原生公式缩放)',
+        },
+        clearCellIndents: {
+          type: 'boolean',
+          description: '可选：清除单元格内段落继承的首行缩进/左右缩进（中文文档常因正文首行缩进 2 字符导致表格莫名换行）',
+        },
+        headerRowRepeat: {
+          type: 'boolean',
+          description: '可选：跨页时是否在每页顶端重复标题行',
+        },
+        allowBreakAcrossPages: {
+          type: 'boolean',
+          description: '可选：是否允许单行跨页断行',
+        },
+      },
+    },
+  },
+  {
     name: 'word_insert_image',
     description:
       '向 Word 文档插入图片（支持本轮/本对话刚生成的图片、用户上传的图片，或直接按 prompt 调用 AI 绘图后插入）。自动保持原图比例、WebP 自动转 PNG，支持插入到文档末尾、当前选区或指定段落后，并可选附带图注。',
@@ -489,6 +629,350 @@ const WORD_TOOLS: ToolDefinition[] = [
   },
 ];
 
+const MAX_INLINE_DIFF_HUNKS = 24;
+const MAX_SAFE_WORD_SEARCH_LEN = 220;
+
+interface AppliedDiffResult {
+  applied: boolean;
+  unchanged: boolean;
+  fineGrained: boolean;
+  method: 'noop' | 'diff-offsets' | 'diff-search' | 'trimmed-span' | 'whole-replace';
+  editCount: number;
+  edits: Array<{ kind: 'insert' | 'delete' | 'replace'; old?: string; new?: string }>;
+}
+
+function summarizeHunks(
+  hunks: TextDiffHunk[],
+): Array<{ kind: 'insert' | 'delete' | 'replace'; old?: string; new?: string }> {
+  return hunks.slice(0, 20).map((h) => ({
+    kind: h.kind,
+    ...(h.oldText ? { old: h.oldText } : {}),
+    ...(h.newText ? { new: h.newText } : {}),
+  }));
+}
+
+function stepLeftUtf16(text: string, index: number): number {
+  if (index <= 0) return 0;
+  const prev = index - 1;
+  const c = text.charCodeAt(prev);
+  if (prev > 0 && c >= 0xdc00 && c <= 0xdfff) {
+    const lead = text.charCodeAt(prev - 1);
+    if (lead >= 0xd800 && lead <= 0xdbff) return prev - 1;
+  }
+  return prev;
+}
+
+function stepRightUtf16(text: string, index: number): number {
+  if (index >= text.length) return text.length;
+  const c = text.charCodeAt(index);
+  if (c >= 0xd800 && c <= 0xdbff && index + 1 < text.length) {
+    const trail = text.charCodeAt(index + 1);
+    if (trail >= 0xdc00 && trail <= 0xdfff) return index + 2;
+  }
+  return index + 1;
+}
+
+function findNonOverlappingIndexInText(
+  haystack: string,
+  needle: string,
+  occurrenceIndex: number,
+  matchCase: boolean,
+): number {
+  const hay = matchCase ? haystack : haystack.toLowerCase();
+  const sub = matchCase ? needle : needle.toLowerCase();
+  if (!sub) return -1;
+  let pos = 0;
+  let foundCount = 0;
+  while (pos <= hay.length - sub.length) {
+    const idx = hay.indexOf(sub, pos);
+    if (idx < 0) return -1;
+    if (foundCount === occurrenceIndex) return idx;
+    pos = idx + sub.length;
+    foundCount += 1;
+  }
+  return -1;
+}
+
+async function applyFineGrainedTextEdit(
+  context: Word.RequestContext,
+  targetRange: Word.Range,
+  newTextRaw: string,
+): Promise<AppliedDiffResult> {
+  const hasDesktop14 = supportsWordApiDesktop('1.4');
+  targetRange.load(hasDesktop14 ? 'text,start,end' : 'text');
+  await context.sync();
+
+  const rawOldText = targetRange.text;
+  const normalizedNew = newTextRaw.replace(/\r\n/g, '\n');
+  const trimmedTrailingCr =
+    rawOldText.endsWith('\r') && !normalizedNew.endsWith('\r') && !normalizedNew.endsWith('\n');
+  const oldText = trimmedTrailingCr ? rawOldText.slice(0, -1) : rawOldText;
+
+  const diff = computeFineGrainedDiff(oldText, normalizedNew);
+  if (diff.unchanged) {
+    return {
+      applied: false,
+      unchanged: true,
+      fineGrained: false,
+      method: 'noop',
+      editCount: 0,
+      edits: [],
+    };
+  }
+
+  // If line breaks differ structurally (multi-paragraph edit inside a single range), replace directly.
+  const hasLineBreakChange =
+    /[\r\n]/.test(oldText) || /[\r\n]/.test(normalizedNew);
+
+  const wholeReplaceFallback = async (): Promise<AppliedDiffResult> => {
+    if (trimmedTrailingCr && hasDesktop14) {
+      const inner = targetRange.getRange(Word.RangeLocation.whole);
+      inner.start = targetRange.start;
+      inner.end = targetRange.end - 1;
+      inner.load('text');
+      await context.sync();
+      if (inner.text === oldText) {
+        inner.insertText(normalizedNew, Word.InsertLocation.replace);
+        await context.sync();
+        return {
+          applied: true,
+          unchanged: false,
+          fineGrained: false,
+          method: 'whole-replace',
+          editCount: 1,
+          edits: [{ kind: 'replace', old: oldText, new: normalizedNew }],
+        };
+      }
+    }
+    targetRange.insertText(trimmedTrailingCr ? `${normalizedNew}\r` : normalizedNew, Word.InsertLocation.replace);
+    await context.sync();
+    return {
+      applied: true,
+      unchanged: false,
+      fineGrained: false,
+      method: 'whole-replace',
+      editCount: 1,
+      edits: [{ kind: 'replace', old: oldText, new: normalizedNew }],
+    };
+  };
+
+  if (diff.shouldUseWholeReplace || hasLineBreakChange) {
+    return wholeReplaceFallback();
+  }
+
+  let isTrimmedSpan = false;
+  let hunksToApply = diff.hunks;
+  if (hunksToApply.length > MAX_INLINE_DIFF_HUNKS) {
+    const first = hunksToApply[0]!;
+    const last = hunksToApply[hunksToApply.length - 1]!;
+    const oldSpan = oldText.slice(first.start, last.end);
+    const newSpan = normalizedNew.slice(
+      first.start,
+      normalizedNew.length - (oldText.length - last.end),
+    );
+    hunksToApply = [
+      {
+        kind: oldSpan && newSpan ? 'replace' : oldSpan ? 'delete' : 'insert',
+        start: first.start,
+        end: last.end,
+        oldText: oldSpan,
+        newText: newSpan,
+      },
+    ];
+    isTrimmedSpan = true;
+  }
+
+  const baseStart = hasDesktop14 ? targetRange.start : -1;
+  const spanMatchesPlainText =
+    hasDesktop14 &&
+    typeof targetRange.start === 'number' &&
+    typeof targetRange.end === 'number' &&
+    targetRange.end - targetRange.start === rawOldText.length;
+
+  // Path A: WordApiDesktop 1.4 exact story offsets (O(1), handles repeated chars & overlaps,
+  // verified character-for-character before mutating anything).
+  if (spanMatchesPlainText) {
+    const plans = hunksToApply.map((h) => {
+      if (h.kind === 'insert') {
+        if (h.start > 0) {
+          const anchorStart = stepLeftUtf16(oldText, h.start);
+          const expected = oldText.slice(anchorStart, h.start);
+          return {
+            hunk: h,
+            subStart: baseStart + anchorStart,
+            subEnd: baseStart + h.start,
+            expected,
+            mode: 'after' as const,
+            range: targetRange.getRange(Word.RangeLocation.whole),
+          };
+        }
+        const anchorEnd = stepRightUtf16(oldText, 0);
+        const expected = oldText.slice(0, anchorEnd);
+        return {
+          hunk: h,
+          subStart: baseStart,
+          subEnd: baseStart + anchorEnd,
+          expected,
+          mode: 'before' as const,
+          range: targetRange.getRange(Word.RangeLocation.whole),
+        };
+      }
+      return {
+        hunk: h,
+        subStart: baseStart + h.start,
+        subEnd: baseStart + h.end,
+        expected: h.oldText,
+        mode: h.kind === 'delete' ? ('delete' as const) : ('replace' as const),
+        range: targetRange.getRange(Word.RangeLocation.whole),
+      };
+    });
+
+    const safeForOffsets = plans.every((p) => p.expected.length > 0 && !containsUnsafeWordFindChar(p.expected));
+    if (safeForOffsets) {
+      for (const p of plans) {
+        p.range.start = p.subStart;
+        p.range.end = p.subEnd;
+        p.range.load('text');
+      }
+      await context.sync();
+
+      const allVerified = plans.every((p) => p.range.text === p.expected);
+      if (allVerified) {
+        // Mutate strictly right-to-left so earlier ranges remain completely undisturbed.
+        for (let i = plans.length - 1; i >= 0; i--) {
+          const p = plans[i]!;
+          if (p.mode === 'delete') {
+            p.range.delete();
+          } else if (p.mode === 'replace') {
+            p.range.insertText(p.hunk.newText, Word.InsertLocation.replace);
+          } else if (p.mode === 'after') {
+            p.range.insertText(p.hunk.newText, Word.InsertLocation.after);
+          } else {
+            p.range.insertText(p.hunk.newText, Word.InsertLocation.before);
+          }
+        }
+        await context.sync();
+        return {
+          applied: true,
+          unchanged: false,
+          fineGrained: !isTrimmedSpan,
+          method: isTrimmedSpan ? 'trimmed-span' : 'diff-offsets',
+          editCount: hunksToApply.length,
+          edits: summarizeHunks(hunksToApply),
+        };
+      }
+    }
+  }
+
+  // Path B: Cross-platform unique-context anchored search (Mac/Web/older Desktop, or when
+  // pre-existing tracked deletions/fields shift story character offsets).
+  const anchors = hunksToApply.map((h) => buildUniqueSearchAnchor(oldText, h.start, h.end));
+  if (anchors.every((a) => a !== null)) {
+    const validAnchors = anchors as Array<NonNullable<(typeof anchors)[number]>>;
+    const anchorCollections = validAnchors.map((a) => {
+      const col = targetRange.search(escapeWordFindLiteral(a.anchorText), {
+        matchCase: true,
+        matchWildcards: false,
+      });
+      col.load('items/text');
+      return col;
+    });
+    await context.sync();
+
+    const anchorRanges: Word.Range[] = [];
+    let anchorsOk = true;
+    for (let i = 0; i < validAnchors.length; i++) {
+      const a = validAnchors[i]!;
+      const hit = anchorCollections[i]!.items[a.anchorOccurrenceIndex];
+      if (!hit || hit.text !== a.anchorText) {
+        anchorsOk = false;
+        break;
+      }
+      anchorRanges.push(hit);
+    }
+
+    if (anchorsOk) {
+      const subSearchCollections = validAnchors.map((a, i) => {
+        if (!a.subSearchText) return null;
+        const col = anchorRanges[i]!.search(escapeWordFindLiteral(a.subSearchText), {
+          matchCase: true,
+          matchWildcards: false,
+        });
+        col.load('items/text');
+        return col;
+      });
+      if (subSearchCollections.some((c) => c !== null)) {
+        await context.sync();
+      }
+
+      const finalPlans: Array<{
+        hunk: TextDiffHunk;
+        range: Word.Range;
+        mode: 'delete' | 'replace' | 'after' | 'before';
+      }> = [];
+      let subOk = true;
+
+      for (let i = 0; i < validAnchors.length; i++) {
+        const h = hunksToApply[i]!;
+        const a = validAnchors[i]!;
+        let editRange = anchorRanges[i]!;
+        if (a.subSearchText) {
+          const subHit = subSearchCollections[i]?.items[a.subOccurrenceIndex ?? 0];
+          if (!subHit || subHit.text !== a.subSearchText) {
+            subOk = false;
+            break;
+          }
+          editRange = subHit;
+        }
+        if (h.kind === 'insert') {
+          finalPlans.push({
+            hunk: h,
+            range: editRange,
+            mode: a.insertSide === 'before' ? 'before' : 'after',
+          });
+        } else {
+          if (editRange.text !== h.oldText) {
+            subOk = false;
+            break;
+          }
+          finalPlans.push({
+            hunk: h,
+            range: editRange,
+            mode: h.kind === 'delete' ? 'delete' : 'replace',
+          });
+        }
+      }
+
+      if (subOk) {
+        // All ranges verified against untouched text; apply right-to-left in one batch.
+        for (let i = finalPlans.length - 1; i >= 0; i--) {
+          const p = finalPlans[i]!;
+          if (p.mode === 'delete') {
+            p.range.delete();
+          } else if (p.mode === 'replace') {
+            p.range.insertText(p.hunk.newText, Word.InsertLocation.replace);
+          } else if (p.mode === 'after') {
+            p.range.insertText(p.hunk.newText, Word.InsertLocation.after);
+          } else {
+            p.range.insertText(p.hunk.newText, Word.InsertLocation.before);
+          }
+        }
+        await context.sync();
+        return {
+          applied: true,
+          unchanged: false,
+          fineGrained: !isTrimmedSpan,
+          method: isTrimmedSpan ? 'trimmed-span' : 'diff-search',
+          editCount: hunksToApply.length,
+          edits: summarizeHunks(hunksToApply),
+        };
+      }
+    }
+  }
+
+  return wholeReplaceFallback();
+}
+
 async function withTrackedChanges<T>(
   context: Word.RequestContext,
   enableTracking: boolean,
@@ -521,15 +1005,37 @@ async function withTrackedChanges<T>(
   }
 }
 
-interface WordUndoSnapshot {
-  kind: 'crop-com';
-  inlineIndex?: number;
-  shapeId?: string;
-  shapeName?: string;
-  fileName?: string;
-  previousCrop: PptComCropState;
-  label: string;
+interface WordTableJsUndoState {
+  tableIndex: number;
+  widthPt: number;
+  alignment: Word.Alignment | 'Mixed' | 'Unknown' | 'Left' | 'Centered' | 'Right' | 'Justified';
+  paddingPt: { top: number; bottom: number; left: number; right: number };
+  columnWidthsPt: number[];
+  isUniform: boolean;
 }
+
+type WordUndoSnapshot =
+  | {
+      kind: 'crop-com';
+      inlineIndex?: number;
+      shapeId?: string;
+      shapeName?: string;
+      fileName?: string;
+      previousCrop: PptComCropState;
+      label: string;
+    }
+  | {
+      kind: 'table-layout-com';
+      fileName?: string;
+      tableIndex: number;
+      previousLayout: WordTableLayoutSnapshot;
+      label: string;
+    }
+  | {
+      kind: 'table-layout-js';
+      previousState: WordTableJsUndoState;
+      label: string;
+    };
 
 export class WordHostAdapter implements HostAdapter {
   readonly host = 'word' as const;
@@ -571,19 +1077,70 @@ export class WordHostAdapter implements HostAdapter {
 
   async undoLastMutation(): Promise<{ ok: boolean; message: string }> {
     const snap = this.undoStack.pop();
-    if (!snap) return { ok: false, message: '暂无可回退的 Word 图片裁剪记录' };
-    const res = await cropOfficeImageComApi({
-      host: 'word',
-      inlineIndex: snap.inlineIndex,
-      shapeId: snap.shapeId,
-      shapeName: snap.shapeName,
-      fileName: snap.fileName,
-      restoreCrop: snap.previousCrop,
-    });
-    if (!res.ok) {
-      return { ok: false, message: `回退裁剪失败：${res.error || 'COM 恢复失败'}` };
+    if (!snap) return { ok: false, message: '暂无可回退的 Word 操作记录' };
+
+    if (snap.kind === 'crop-com') {
+      const res = await cropOfficeImageComApi({
+        host: 'word',
+        inlineIndex: snap.inlineIndex,
+        shapeId: snap.shapeId,
+        shapeName: snap.shapeName,
+        fileName: snap.fileName,
+        restoreCrop: snap.previousCrop,
+      });
+      if (!res.ok) {
+        return { ok: false, message: `回退裁剪失败：${res.error || 'COM 恢复失败'}` };
+      }
+      return { ok: true, message: `已回退 ${snap.label}` };
     }
-    return { ok: true, message: `已回退 ${snap.label}` };
+
+    if (snap.kind === 'table-layout-com') {
+      const res = await formatWordTableComApi({
+        fileName: snap.fileName,
+        tableIndex: snap.tableIndex,
+        restoreLayout: snap.previousLayout,
+      });
+      if (!res.ok) {
+        return { ok: false, message: `回退表格排版失败：${res.error || 'COM 恢复失败'}` };
+      }
+      return { ok: true, message: `已回退 ${snap.label}` };
+    }
+
+    try {
+      const prev = snap.previousState;
+      await Word.run(async (context) => {
+        const tables = context.document.body.tables;
+        tables.load('items');
+        await context.sync();
+        const tbl = tables.items[prev.tableIndex];
+        if (!tbl) throw new Error(`未找到表格 #${prev.tableIndex + 1}`);
+        tbl.setCellPadding('Top', prev.paddingPt.top);
+        tbl.setCellPadding('Bottom', prev.paddingPt.bottom);
+        tbl.setCellPadding('Left', prev.paddingPt.left);
+        tbl.setCellPadding('Right', prev.paddingPt.right);
+        if (prev.alignment === 'Left' || prev.alignment === 'Centered' || prev.alignment === 'Right') {
+          tbl.alignment = prev.alignment;
+        }
+        if (prev.isUniform && prev.columnWidthsPt.length > 0) {
+          for (let i = 0; i < prev.columnWidthsPt.length; i++) {
+            const w = prev.columnWidthsPt[i]!;
+            if (w >= 12) {
+              tbl.getCell(0, i).columnWidth = w;
+            }
+          }
+        }
+        if (prev.widthPt >= 20) {
+          tbl.width = prev.widthPt;
+        }
+        await context.sync();
+      });
+      return { ok: true, message: `已回退 ${snap.label}` };
+    } catch (err) {
+      return {
+        ok: false,
+        message: `回退表格排版失败：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
   }
 
   async detectCapabilities(): Promise<string[]> {
@@ -622,6 +1179,8 @@ export class WordHostAdapter implements HostAdapter {
       if (visual.altText) lines.push(`替代文本：${visual.altText}`);
       if (visual.shapeKind === 'floating' && visual.shapeId) {
         lines.push(`shapeId: ${visual.shapeId}`);
+      } else if (visual.shapeKind === 'inline' && visual.inlineIndex && visual.inlineIndex > 0) {
+        lines.push(`inlineIndex: ${visual.inlineIndex}`);
       }
       return {
         source,
@@ -772,8 +1331,9 @@ export class WordHostAdapter implements HostAdapter {
       // Floating shapes / charts may cause Word.run selection text read to fail; fall through to COM visual probe
     }
 
-    // Check Word COM for inline/floating pictures, charts, SmartArt, groups, and non-text shapes
-    if (!comChecked && inlinePicFallback !== null) {
+    // Check Word COM for inline/floating pictures, charts, SmartArt, groups, and non-text shapes.
+    // Skip COM on passive taskpane focus syncs so Word never pulls focus back to a selected picture.
+    if (!comChecked && inlinePicFallback !== null && options?.reason !== 'focus') {
       const visual = await inspectOfficeVisualSelectionApi({ host: 'word', fileName });
       if (visual) {
         return buildVisualQuote(visual);
@@ -953,10 +1513,10 @@ export class WordHostAdapter implements HostAdapter {
     return [
       '你是 Word 专业文档编辑与合同审阅专家（对标 Claude for Word 体验）：',
       '1. 修改正文时优先调用 `word_propose_edit` 并保持 `trackChanges: true`，以 Word 原生红线修订（Tracked Changes）形式提交建议，让用户可逐条接受或拒绝。',
-      '2. 局部改词优先用 `operation: "replace_text"`（配合 `paragraphIndex` 与精确 `searchText`），避免整段重写导致原有加粗/斜体/编号样式丢失。',
+      '2. 局部改词优先用 `operation: "replace_text"`（配合 `paragraphIndex` 与需要修改的最小精确 `searchText` 词组，避免为改几个字传入整句或使用 `replace_paragraph` 重写整段）。即使传入较长句子或选区，工具也会自动执行字/词级最小 Diff，仅对变化字词生成红线修订，保留其余文字与格式。',
       '3. 审阅风险条款或学术批注时，可同时结合 `word_add_comment` 留评与 `word_propose_edit` 给修改案。',
       '4. **图片插图、图表与裁剪**：插入配图或 AI 生成插画时调用 `word_insert_image`；插入流程图/架构图/时序图调用 `word_insert_diagram`（支持 Mermaid / SVG）；要求裁掉 Word 图片空白边框、去白边/透明边或按比例裁剪现有图片时，直接调用 `word_crop_image`（Windows 桌面版通过 Word COM `PictureFormat.Crop` 执行原生无损裁剪，支持撤销）。',
-      '5. **表格编辑**：修改文档中现有表格的单元格、增删行列时先调 `word_read_tables` 确认索引，再调用 `word_edit_table`（勿重复插入整张新表替代局部编辑）。',
+      '5. **表格编辑与原位排版**：修改表格单元格文本或增删行列时，先调 `word_read_tables` 确认索引，再调用 `word_edit_table`；**调整现有表格的列宽、列间距/单元格边距、尽量让每行不换行、表格对齐或行高时，直接调用 `word_format_table`**（如 `autoFit: "fit_single_line"` 或指定 `columnWidthsPt` / `cellPadding`）。`word_format_table` 仅修改布局属性，**100% 原位保留 Word 原生数学公式（OMML）、合并单元格与富文本格式**；严禁用 `word_insert_formatted_html` 重建并覆盖原有表格。',
       '6. 在总结和答复中请务必附带可点击段落引用，例如 `[[word:p:5|第6段]]` 或 `[[word:search:违约责任|违约条款]]`。',
     ].join('\n');
   }
@@ -1008,6 +1568,38 @@ export class WordHostAdapter implements HostAdapter {
         return a.mode === 'manual' ? '按比例无损裁剪 Word 图片' : '自动裁掉 Word 图片空白边框';
       case 'word_edit_table':
         return `编辑第 ${Number(a.tableIndex ?? 0) + 1} 张 Word 表格 (${String(a.action || '')})`;
+      case 'word_format_table': {
+        const tblLabel =
+          a.tableIndex !== undefined ? `第 ${Number(a.tableIndex) + 1} 张 Word 表格` : '当前 Word 表格';
+        const parts: string[] = [];
+        if (typeof a.autoFit === 'string') {
+          const afLabel: Record<string, string> = {
+            fit_single_line: '智能单行自适应列宽',
+            content: '根据内容自适应列宽',
+            window: '根据窗口自适应',
+            fixed: '锁定固定列宽',
+            distribute: '平均分布列宽',
+          };
+          parts.push(afLabel[a.autoFit] || a.autoFit);
+        }
+        if (Array.isArray(a.columnWidthsPt) && a.columnWidthsPt.length > 0) {
+          parts.push(`调整 ${a.columnWidthsPt.length} 列宽度`);
+        } else if (Array.isArray(a.columnWidthPercents) && a.columnWidthPercents.length > 0) {
+          parts.push(`按比例调整 ${a.columnWidthPercents.length} 列宽度`);
+        } else if (Array.isArray(a.columns) && a.columns.length > 0) {
+          parts.push(`微调 ${a.columns.length} 列`);
+        }
+        if (a.cellPadding && typeof a.cellPadding === 'object') {
+          parts.push('调整单元格边距');
+        }
+        if (a.clearCellIndents) {
+          parts.push('清除单元格缩进');
+        }
+        if (typeof a.fontSizePt === 'number') {
+          parts.push(`字号 ${a.fontSizePt}pt`);
+        }
+        return `原位排版 ${tblLabel}${parts.length > 0 ? `（${parts.join(' · ')}）` : ''}`;
+      }
       case 'word_insert_image': {
         const target =
           a.location === 'selection'
@@ -1057,6 +1649,8 @@ export class WordHostAdapter implements HostAdapter {
           return await this.execCropImage(call);
         case 'word_edit_table':
           return await this.execEditTable(call);
+        case 'word_format_table':
+          return await this.execFormatTable(call);
         case 'word_insert_image':
           return await this.execInsertImage(call, execContext);
         case 'word_insert_diagram':
@@ -1259,10 +1853,12 @@ export class WordHostAdapter implements HostAdapter {
   private async execReadTables(call: ToolCallRequest): Promise<ToolCallResult> {
     const tableIndex =
       call.args.tableIndex !== undefined ? Number(call.args.tableIndex) : undefined;
+    const includeLayout = call.args.includeLayout !== false;
+    const fileName = getOfficeDocumentFileName();
 
     const data = await Word.run(async (context) => {
       const tables = context.document.body.tables;
-      tables.load('items/rowCount,items/values');
+      tables.load('items/rowCount,items/values,items/isUniform,items/width,items/alignment');
       await context.sync();
 
       const total = tables.items.length;
@@ -1273,22 +1869,118 @@ export class WordHostAdapter implements HostAdapter {
             : []
           : tables.items.slice(0, 10).map((table, index) => ({ index, table }));
 
+      const jsLayouts = new Map<
+        number,
+        {
+          isUniform: boolean;
+          tableWidthPt: number;
+          alignment: string;
+          paddingPt: { top: number; bottom: number; left: number; right: number };
+          columnWidthsPt: number[];
+        }
+      >();
+
+      if (includeLayout && selected.length > 0) {
+        try {
+          const metaRefs = selected.map(({ index, table }) => {
+            const top = table.getCellPadding('Top');
+            const bottom = table.getCellPadding('Bottom');
+            const left = table.getCellPadding('Left');
+            const right = table.getCellPadding('Right');
+            const rows = table.rows;
+            rows.load('items');
+            return { index, table, top, bottom, left, right, rows };
+          });
+          await context.sync();
+
+          const firstRowCellsRefs = metaRefs.map((ref) => {
+            const firstRow = ref.rows.items[0];
+            if (firstRow) {
+              firstRow.cells.load('items/width');
+            }
+            return { ref, firstRow };
+          });
+          await context.sync();
+
+          for (const { ref, firstRow } of firstRowCellsRefs) {
+            const colWidths = firstRow
+              ? firstRow.cells.items.map((c) => Math.round(Number(c.width || 0) * 10) / 10)
+              : [];
+            jsLayouts.set(ref.index, {
+              isUniform: Boolean(ref.table.isUniform),
+              tableWidthPt: Math.round(Number(ref.table.width || 0) * 10) / 10,
+              alignment: String(ref.table.alignment || 'Left'),
+              paddingPt: {
+                top: Math.round(Number(ref.top.value || 0) * 100) / 100,
+                bottom: Math.round(Number(ref.bottom.value || 0) * 100) / 100,
+                left: Math.round(Number(ref.left.value || 0) * 100) / 100,
+                right: Math.round(Number(ref.right.value || 0) * 100) / 100,
+              },
+              columnWidthsPt: colWidths,
+            });
+          }
+        } catch {
+          // Layout probing via Word.js is best-effort; never fail text reading
+        }
+      }
+
       return {
         totalTables: total,
         tables: selected.map(({ index, table }) => ({
           index,
           rowCount: table.rowCount,
           values: table.values,
+          layout: jsLayouts.get(index),
         })),
       };
     });
+
+    let selectedTableIndex: number | null | undefined;
+    let comEnriched = false;
+    if (includeLayout && data.tables.length > 0) {
+      const comRes = await inspectWordTablesComApi({
+        fileName,
+        tableIndex,
+        maxTables: 10,
+      });
+      if (comRes.ok && Array.isArray(comRes.tables)) {
+        comEnriched = true;
+        selectedTableIndex = comRes.selectedTableIndex;
+        const byIdx = new Map(comRes.tables.map((t) => [t.index, t]));
+        for (const item of data.tables) {
+          const comLayout = byIdx.get(item.index);
+          if (comLayout) {
+            (item as Record<string, unknown>).layout = {
+              columnCount: comLayout.columnCount,
+              isUniform: comLayout.isUniform,
+              mergedRows: comLayout.mergedRows,
+              tableWidthPt: comLayout.tableWidthPt,
+              pageUsableWidthPt: comLayout.pageUsableWidthPt,
+              columnWidthsPt: comLayout.columnWidthsPt,
+              paddingPt: comLayout.paddingPt,
+              cellSpacingPt: comLayout.cellSpacingPt,
+              alignment: comLayout.alignment,
+              allowAutoFit: comLayout.allowAutoFit,
+              ommlCount: comLayout.ommlCount,
+              hasCellParagraphIndents: comLayout.hasCellParagraphIndents,
+              wrappedCellCount: comLayout.wrappedCellCount,
+              wrappedCells: comLayout.wrappedCells,
+            };
+          }
+        }
+      }
+    }
 
     return {
       callId: call.id,
       name: call.name,
       ok: true,
-      summary: `已读取 ${data.tables.length}/${data.totalTables} 张表格`,
-      output: data,
+      summary: `已读取 ${data.tables.length}/${data.totalTables} 张表格${comEnriched ? '（含列宽、公式与换行诊断）' : includeLayout ? '（含基础布局）' : ''}`,
+      output: {
+        totalTables: data.totalTables,
+        ...(selectedTableIndex !== undefined ? { selectedTableIndex } : {}),
+        tables: data.tables,
+      },
     };
   }
 
@@ -1370,15 +2062,150 @@ export class WordHostAdapter implements HostAdapter {
 
         if (operation === 'replace_selection') {
           const sel = context.document.getSelection();
-          sel.insertText(newText, Word.InsertLocation.replace);
+          sel.load('text');
+          const selParas = sel.paragraphs;
+          selParas.load('items/text');
           await context.sync();
-          return { operation, detail: '已替换当前选区内容' };
+
+          const selTextClean = sel.text.replace(/\r$/, '');
+          const newNorm = newText.replace(/\r\n/g, '\n');
+
+          if (selParas.items.length === 1 && !/[\r\n]/.test(newNorm)) {
+            const paraText = selParas.items[0]!.text;
+            if (selTextClean === paraText) {
+              const applied = await applyFineGrainedTextEdit(
+                context,
+                selParas.items[0]!.getRange(Word.RangeLocation.content),
+                newNorm,
+              );
+              return {
+                operation,
+                detail: applied.unchanged ? '选区文本无变化，未产生修订' : '已精准修订当前选区内容',
+                ...applied,
+              };
+            }
+          }
+
+          if (selParas.items.length > 1) {
+            const oldLines = selTextClean.split('\r');
+            const newLines = newNorm.split('\n');
+            const coversFullParas =
+              oldLines.length === selParas.items.length &&
+              oldLines.length === newLines.length &&
+              selParas.items.every((p, i) => p.text === oldLines[i]);
+            if (coversFullParas) {
+              let totalEdits = 0;
+              let anyFine = false;
+              let anyApplied = false;
+              const combinedEdits: Array<{ kind: 'insert' | 'delete' | 'replace'; old?: string; new?: string }> = [];
+              for (let i = selParas.items.length - 1; i >= 0; i--) {
+                const res = await applyFineGrainedTextEdit(
+                  context,
+                  selParas.items[i]!.getRange(Word.RangeLocation.content),
+                  newLines[i]!,
+                );
+                if (res.applied) {
+                  anyApplied = true;
+                  totalEdits += res.editCount;
+                  if (res.fineGrained) anyFine = true;
+                  if (combinedEdits.length < 20) {
+                    combinedEdits.push(...res.edits.slice(0, 20 - combinedEdits.length));
+                  }
+                }
+              }
+              return {
+                operation,
+                detail: anyApplied ? `已精准修订所选 ${selParas.items.length} 段内容` : '选区文本无变化，未产生修订',
+                applied: anyApplied,
+                unchanged: !anyApplied,
+                fineGrained: anyFine,
+                method: anyFine ? 'diff-search' : anyApplied ? 'whole-replace' : 'noop',
+                editCount: totalEdits,
+                edits: combinedEdits,
+              };
+            }
+          }
+
+          const applied = await applyFineGrainedTextEdit(context, sel, newText);
+          return {
+            operation,
+            detail: applied.unchanged ? '选区文本无变化，未产生修订' : '已替换当前选区内容',
+            ...applied,
+          };
         }
 
         if (operation === 'replace_text') {
           if (!searchText) {
             throw new Error('replace_text 必须提供 searchText 参数');
           }
+          const searchNorm = searchText.replace(/\r\n/g, '\n');
+
+          // Word's Range.search() fails when the search string exceeds 255 characters or contains
+          // certain control chars. Fall back to JS substring matching inside paragraph.text and
+          // apply the fine-grained diff strictly to the matched slice.
+          if (searchNorm.length > MAX_SAFE_WORD_SEARCH_LEN || containsUnsafeWordFindChar(searchNorm)) {
+            const paragraphs = body.paragraphs;
+            paragraphs.load('items/text');
+            await context.sync();
+
+            let targetPara: Word.Paragraph | undefined;
+            let matchOffset = -1;
+
+            if (paragraphIndex !== undefined) {
+              targetPara = paragraphs.items[paragraphIndex];
+              if (!targetPara) {
+                throw new Error(`段落索引 ${paragraphIndex} 越界`);
+              }
+              matchOffset = findNonOverlappingIndexInText(
+                targetPara.text,
+                searchNorm,
+                occurrenceIndex,
+                false,
+              );
+            } else {
+              let remaining = occurrenceIndex;
+              for (const p of paragraphs.items) {
+                const idx = findNonOverlappingIndexInText(p.text, searchNorm, remaining, false);
+                if (idx >= 0) {
+                  targetPara = p;
+                  matchOffset = idx;
+                  break;
+                }
+                const hay = p.text.toLowerCase();
+                const needle = searchNorm.toLowerCase();
+                let pos = 0;
+                while (needle && pos <= hay.length - needle.length) {
+                  const found = hay.indexOf(needle, pos);
+                  if (found < 0) break;
+                  remaining -= 1;
+                  pos = found + needle.length;
+                }
+              }
+            }
+
+            if (!targetPara || matchOffset < 0) {
+              throw new Error(`未找到精确匹配文本「${searchText.slice(0, 60)}」`);
+            }
+
+            const paraText = targetPara.text;
+            const updatedParaText =
+              paraText.slice(0, matchOffset) +
+              newText.replace(/\r\n/g, '\n') +
+              paraText.slice(matchOffset + searchNorm.length);
+            const applied = await applyFineGrainedTextEdit(
+              context,
+              targetPara.getRange(Word.RangeLocation.content),
+              updatedParaText,
+            );
+            return {
+              operation,
+              paragraphIndex,
+              replacedText: searchText,
+              newText,
+              ...applied,
+            };
+          }
+
           let scope: Word.Body | Word.Paragraph = body;
           if (paragraphIndex !== undefined) {
             const paragraphs = body.paragraphs;
@@ -1391,7 +2218,10 @@ export class WordHostAdapter implements HostAdapter {
             scope = targetPara;
           }
 
-          const matches = scope.search(searchText, { matchCase: false });
+          const matches = scope.search(escapeWordFindLiteral(searchNorm), {
+            matchCase: false,
+            matchWildcards: false,
+          });
           matches.load('items');
           await context.sync();
 
@@ -1399,13 +2229,13 @@ export class WordHostAdapter implements HostAdapter {
           if (!hit) {
             throw new Error(`未找到精确匹配文本「${searchText}」`);
           }
-          hit.insertText(newText, Word.InsertLocation.replace);
-          await context.sync();
+          const applied = await applyFineGrainedTextEdit(context, hit, newText);
           return {
             operation,
             paragraphIndex,
             replacedText: searchText,
             newText,
+            ...applied,
           };
         }
 
@@ -1424,12 +2254,19 @@ export class WordHostAdapter implements HostAdapter {
 
           if (operation === 'replace_paragraph') {
             const origStyle = targetPara.style;
-            targetPara.insertText(newText, Word.InsertLocation.replace);
-            if (style || origStyle) {
-              targetPara.style = style || origStyle;
+            const applied = await applyFineGrainedTextEdit(
+              context,
+              targetPara.getRange(Word.RangeLocation.content),
+              newText,
+            );
+            if (style && style !== origStyle) {
+              targetPara.style = style;
+              await context.sync();
+            } else if (!applied.fineGrained && origStyle && applied.applied) {
+              targetPara.style = origStyle;
+              await context.sync();
             }
-            await context.sync();
-            return { operation, paragraphIndex, style: style || origStyle };
+            return { operation, paragraphIndex, style: style || origStyle, ...applied };
           } else {
             const lines = newText.split(/\r?\n/).filter((l) => l.length > 0);
             let anchor: Word.Paragraph = targetPara;
@@ -1440,7 +2277,15 @@ export class WordHostAdapter implements HostAdapter {
               }
             }
             await context.sync();
-            return { operation, afterParagraphIndex: paragraphIndex, insertedParagraphs: lines.length };
+            return {
+              operation,
+              afterParagraphIndex: paragraphIndex,
+              insertedParagraphs: lines.length,
+              applied: lines.length > 0,
+              unchanged: lines.length === 0,
+              fineGrained: false,
+              editCount: lines.length,
+            };
           }
         }
 
@@ -1448,11 +2293,34 @@ export class WordHostAdapter implements HostAdapter {
       });
     });
 
+    const editVal = result.value as {
+      unchanged?: boolean;
+      fineGrained?: boolean;
+      editCount?: number;
+      method?: string;
+    };
+    let summary: string;
+    if (editVal.unchanged) {
+      summary = '文本无变化，未产生修订';
+    } else if (result.tracked) {
+      summary =
+        editVal.fineGrained && (editVal.editCount ?? 0) > 0
+          ? `已以 Word 原生修订（红线）精准修改 ${editVal.editCount} 处字词`
+          : editVal.method === 'trimmed-span'
+            ? '已以 Word 原生修订（红线）仅替换差异片段'
+            : '已以 Word 原生修订（红线）写入';
+    } else {
+      summary =
+        editVal.fineGrained && (editVal.editCount ?? 0) > 0
+          ? `已精准修改 ${editVal.editCount} 处字词`
+          : '已直接写入文档';
+    }
+
     return {
       callId: call.id,
       name: call.name,
       ok: true,
-      summary: result.tracked ? '已以 Word 原生修订（红线）写入' : '已直接写入文档',
+      summary,
       output: { ...result.value, trackedChangesApplied: result.tracked },
     };
   }
@@ -1707,10 +2575,22 @@ export class WordHostAdapter implements HostAdapter {
               throw new Error(`第 ${r} 行列索引 ${col} 越界（共 ${colCount} 列）`);
             }
             const cell = table.getCell(r, col);
-            cell.body.insertText(String(c.text ?? ''), Word.InsertLocation.replace);
+            const nextCellText = String(c.text ?? '');
+            const cellParas = cell.body.paragraphs;
+            cellParas.load('items');
+            await context.sync();
+            if (cellParas.items.length === 1 && !/[\r\n]/.test(nextCellText)) {
+              await applyFineGrainedTextEdit(
+                context,
+                cellParas.items[0]!.getRange(Word.RangeLocation.content),
+                nextCellText,
+              );
+            } else {
+              cell.body.insertText(nextCellText, Word.InsertLocation.replace);
+              await context.sync();
+            }
             updated += 1;
           }
-          await context.sync();
           return updated;
         });
         return {
@@ -1809,6 +2689,530 @@ export class WordHostAdapter implements HostAdapter {
       ok: true,
       summary: result.summary,
       output: result.output,
+    };
+  }
+
+  private async execFormatTable(call: ToolCallRequest): Promise<ToolCallResult> {
+    const fileName = getOfficeDocumentFileName();
+    const rawArgs = call.args || {};
+
+    let tableIndex: number | undefined;
+    if (rawArgs.tableIndex !== undefined && rawArgs.tableIndex !== null) {
+      const n = Math.floor(Number(rawArgs.tableIndex));
+      if (!Number.isFinite(n) || n < 0) {
+        return { callId: call.id, name: call.name, ok: false, error: 'tableIndex 必须是 >= 0 的整数' };
+      }
+      tableIndex = n;
+    }
+
+    const allowedAutoFit = new Set<WordTableAutoFitMode>([
+      'fit_single_line',
+      'content',
+      'window',
+      'fixed',
+      'distribute',
+    ]);
+    const autoFit =
+      typeof rawArgs.autoFit === 'string' && allowedAutoFit.has(rawArgs.autoFit as WordTableAutoFitMode)
+        ? (rawArgs.autoFit as WordTableAutoFitMode)
+        : undefined;
+    if (rawArgs.autoFit !== undefined && !autoFit) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: 'autoFit 仅支持 fit_single_line / content / window / fixed / distribute',
+      };
+    }
+
+    const columnWidthsPt = Array.isArray(rawArgs.columnWidthsPt)
+      ? rawArgs.columnWidthsPt.map((v) => Number(v)).filter((n) => Number.isFinite(n) && n > 0)
+      : undefined;
+    const columnWidthPercents = Array.isArray(rawArgs.columnWidthPercents)
+      ? rawArgs.columnWidthPercents.map((v) => Number(v)).filter((n) => Number.isFinite(n) && n > 0)
+      : undefined;
+
+    const columns = Array.isArray(rawArgs.columns)
+      ? (rawArgs.columns as Array<Record<string, unknown>>)
+          .filter((c) => c && typeof c === 'object' && Number.isInteger(Number(c.index)) && Number(c.index) >= 0)
+          .map((c) => ({
+            index: Number(c.index),
+            widthPt:
+              typeof c.widthPt === 'number' && Number.isFinite(c.widthPt) && c.widthPt > 0
+                ? c.widthPt
+                : undefined,
+            widthPercent:
+              typeof c.widthPercent === 'number' && Number.isFinite(c.widthPercent) && c.widthPercent > 0
+                ? c.widthPercent
+                : undefined,
+            horizontalAlignment: (c.horizontalAlignment === 'Left' ||
+            c.horizontalAlignment === 'Centered' ||
+            c.horizontalAlignment === 'Right' ||
+            c.horizontalAlignment === 'Justified'
+              ? c.horizontalAlignment
+              : undefined) as 'Left' | 'Centered' | 'Right' | 'Justified' | undefined,
+          }))
+      : undefined;
+
+    const tableWidthPt =
+      typeof rawArgs.tableWidthPt === 'number' && Number.isFinite(rawArgs.tableWidthPt) && rawArgs.tableWidthPt > 0
+        ? rawArgs.tableWidthPt
+        : undefined;
+    const tableWidthPercent =
+      typeof rawArgs.tableWidthPercent === 'number' &&
+      Number.isFinite(rawArgs.tableWidthPercent) &&
+      rawArgs.tableWidthPercent > 0
+        ? rawArgs.tableWidthPercent
+        : undefined;
+
+    let cellPadding: { top?: number; bottom?: number; left?: number; right?: number } | undefined;
+    if (rawArgs.cellPadding && typeof rawArgs.cellPadding === 'object') {
+      const p = rawArgs.cellPadding as Record<string, unknown>;
+      const parsed: { top?: number; bottom?: number; left?: number; right?: number } = {};
+      for (const side of ['top', 'bottom', 'left', 'right'] as const) {
+        if (typeof p[side] === 'number' && Number.isFinite(p[side]) && (p[side] as number) >= 0) {
+          parsed[side] = p[side] as number;
+        }
+      }
+      if (Object.keys(parsed).length > 0) cellPadding = parsed;
+    }
+
+    const cellSpacingPt =
+      typeof rawArgs.cellSpacingPt === 'number' &&
+      Number.isFinite(rawArgs.cellSpacingPt) &&
+      rawArgs.cellSpacingPt >= 0
+        ? rawArgs.cellSpacingPt
+        : undefined;
+    const alignment =
+      rawArgs.alignment === 'Left' || rawArgs.alignment === 'Centered' || rawArgs.alignment === 'Right'
+        ? rawArgs.alignment
+        : undefined;
+    const horizontalAlignment =
+      rawArgs.horizontalAlignment === 'Left' ||
+      rawArgs.horizontalAlignment === 'Centered' ||
+      rawArgs.horizontalAlignment === 'Right' ||
+      rawArgs.horizontalAlignment === 'Justified'
+        ? rawArgs.horizontalAlignment
+        : undefined;
+    const verticalAlignment =
+      rawArgs.verticalAlignment === 'Top' ||
+      rawArgs.verticalAlignment === 'Center' ||
+      rawArgs.verticalAlignment === 'Bottom'
+        ? rawArgs.verticalAlignment
+        : undefined;
+    const rowHeightPt =
+      typeof rawArgs.rowHeightPt === 'number' && Number.isFinite(rawArgs.rowHeightPt) && rawArgs.rowHeightPt > 0
+        ? rawArgs.rowHeightPt
+        : undefined;
+    const rowHeightRule =
+      rawArgs.rowHeightRule === 'Auto' ||
+      rawArgs.rowHeightRule === 'AtLeast' ||
+      rawArgs.rowHeightRule === 'Exactly'
+        ? rawArgs.rowHeightRule
+        : undefined;
+    const fontSizePt =
+      typeof rawArgs.fontSizePt === 'number' && Number.isFinite(rawArgs.fontSizePt) && rawArgs.fontSizePt >= 4
+        ? rawArgs.fontSizePt
+        : undefined;
+    const clearCellIndents =
+      typeof rawArgs.clearCellIndents === 'boolean' ? rawArgs.clearCellIndents : undefined;
+    const fillPageWidth = typeof rawArgs.fillPageWidth === 'boolean' ? rawArgs.fillPageWidth : undefined;
+    const headerRowRepeat =
+      typeof rawArgs.headerRowRepeat === 'boolean' ? rawArgs.headerRowRepeat : undefined;
+    const allowBreakAcrossPages =
+      typeof rawArgs.allowBreakAcrossPages === 'boolean' ? rawArgs.allowBreakAcrossPages : undefined;
+
+    const reqPayload: WordTableFormatComApiRequest = {
+      fileName,
+      tableIndex,
+      autoFit,
+      fillPageWidth,
+      columnWidthsPt: columnWidthsPt && columnWidthsPt.length > 0 ? columnWidthsPt : undefined,
+      columnWidthPercents:
+        columnWidthPercents && columnWidthPercents.length > 0 ? columnWidthPercents : undefined,
+      columns: columns && columns.length > 0 ? columns : undefined,
+      tableWidthPt,
+      tableWidthPercent,
+      cellPadding,
+      cellSpacingPt,
+      alignment,
+      horizontalAlignment,
+      verticalAlignment,
+      rowHeightPt,
+      rowHeightRule,
+      fontSizePt,
+      clearCellIndents,
+      headerRowRepeat,
+      allowBreakAcrossPages,
+    };
+
+    const hasAnyMutation = Boolean(
+      reqPayload.autoFit ||
+        reqPayload.columnWidthsPt ||
+        reqPayload.columnWidthPercents ||
+        reqPayload.columns ||
+        reqPayload.tableWidthPt !== undefined ||
+        reqPayload.tableWidthPercent !== undefined ||
+        reqPayload.cellPadding ||
+        reqPayload.cellSpacingPt !== undefined ||
+        reqPayload.alignment ||
+        reqPayload.horizontalAlignment ||
+        reqPayload.verticalAlignment ||
+        reqPayload.rowHeightPt !== undefined ||
+        reqPayload.fontSizePt !== undefined ||
+        reqPayload.clearCellIndents ||
+        reqPayload.headerRowRepeat !== undefined ||
+        reqPayload.allowBreakAcrossPages !== undefined,
+    );
+    if (!hasAnyMutation) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: '请至少指定一项表格排版调整参数（如 autoFit、columnWidthsPt、cellPadding、alignment 等）。',
+      };
+    }
+
+    // Tier 1: Windows Desktop Word COM (native layout engine, supports merged cells, OMML-aware AutoFit, wrapped-cell verification & exact undo)
+    const comRes = await formatWordTableComApi(reqPayload);
+    if (comRes.ok && comRes.after) {
+      const resolvedIdx = comRes.tableIndex ?? tableIndex ?? 0;
+      if (comRes.previousLayout) {
+        this.undoStack.push({
+          kind: 'table-layout-com',
+          fileName,
+          tableIndex: resolvedIdx,
+          previousLayout: comRes.previousLayout,
+          label: `调整表 ${resolvedIdx + 1} 排版`,
+        });
+      }
+      const beforeWrap = comRes.before?.wrappedCellCount ?? 0;
+      const afterWrap = comRes.after.wrappedCellCount;
+      const widthsStr = comRes.after.columnWidthsPt.map((w) => Math.round(w)).join('/');
+      const padLR = `${comRes.after.paddingPt.left}/${comRes.after.paddingPt.right}pt`;
+      const formulaNote =
+        comRes.after.ommlCount > 0 ? `，已完整保留 ${comRes.after.ommlCount} 处原生公式` : '';
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: true,
+        summary: `已原位调整表 ${resolvedIdx + 1} 排版（列宽 [${widthsStr}] pt，左右边距 ${padLR}，换行单元格 ${beforeWrap} → ${afterWrap}${formulaNote}）`,
+        output: {
+          method: 'com',
+          tableIndex: resolvedIdx,
+          ommlPreserved: true,
+          appliedActions: comRes.appliedActions || [],
+          before: comRes.before,
+          after: comRes.after,
+        },
+      };
+    }
+
+    // Surface deterministic domain validation errors from COM directly rather than silently masking them
+    const comErr = comRes.error || '';
+    if (
+      !comRes.unsupported &&
+      (comErr.includes('越界') || comErr.includes('没有表格') || comErr.includes('未指定 tableIndex'))
+    ) {
+      return { callId: call.id, name: call.name, ok: false, error: comErr };
+    }
+
+    // Tier 2: Cross-platform Word.js fallback (WordApi 1.3 + WordApiDesktop 1.3/1.4 when available)
+    if (!supportsWordApi('1.3')) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: `当前环境无法连接 Word COM（${comErr || '不可用'}），且不支持 WordApi 1.3 表格排版接口。`,
+      };
+    }
+
+    const jsResult = await Word.run(async (context) => {
+      const tables = context.document.body.tables;
+      tables.load('items/rowCount,items/isUniform,items/width,items/alignment');
+      await context.sync();
+
+      if (tables.items.length === 0) {
+        throw new Error('当前 Word 文档中没有表格。');
+      }
+
+      let resolvedIdx = tableIndex;
+      if (resolvedIdx === undefined) {
+        try {
+          const selTable = context.document.getSelection().parentTableOrNullObject;
+          selTable.load('isNullObject');
+          await context.sync();
+          if (!selTable.isNullObject) {
+            const selRange = selTable.getRange();
+            const cmpResults = tables.items.map((t) => selRange.compareLocationWith(t.getRange()));
+            await context.sync();
+            const matchIdx = cmpResults.findIndex((r) => r.value === Word.LocationRelation.equal);
+            if (matchIdx >= 0) resolvedIdx = matchIdx;
+          }
+        } catch {
+          // ignore selection probe errors
+        }
+        if (resolvedIdx === undefined && tables.items.length === 1) {
+          resolvedIdx = 0;
+        }
+      }
+
+      if (resolvedIdx === undefined) {
+        throw new Error(
+          `未指定 tableIndex，且当前光标不在表格内（文档共有 ${tables.items.length} 张表格）。请先指定 tableIndex。`,
+        );
+      }
+      const tbl = tables.items[resolvedIdx];
+      if (!tbl) {
+        throw new Error(`表格索引 ${resolvedIdx} 越界（共 ${tables.items.length} 张表格）。`);
+      }
+
+      const prevTop = tbl.getCellPadding('Top');
+      const prevBottom = tbl.getCellPadding('Bottom');
+      const prevLeft = tbl.getCellPadding('Left');
+      const prevRight = tbl.getCellPadding('Right');
+      const rows = tbl.rows;
+      rows.load('items');
+      await context.sync();
+
+      const firstRow = rows.items[0];
+      if (firstRow) firstRow.cells.load('items/width');
+      await context.sync();
+
+      const prevColWidths = firstRow
+        ? firstRow.cells.items.map((c) => Math.round(Number(c.width || 0) * 10) / 10)
+        : [];
+      const prevState: WordTableJsUndoState = {
+        tableIndex: resolvedIdx,
+        widthPt: Math.round(Number(tbl.width || 0) * 10) / 10,
+        alignment: tbl.alignment,
+        paddingPt: {
+          top: Math.round(Number(prevTop.value || 0) * 100) / 100,
+          bottom: Math.round(Number(prevBottom.value || 0) * 100) / 100,
+          left: Math.round(Number(prevLeft.value || 0) * 100) / 100,
+          right: Math.round(Number(prevRight.value || 0) * 100) / 100,
+        },
+        columnWidthsPt: prevColWidths,
+        isUniform: Boolean(tbl.isUniform),
+      };
+
+      const appliedActions: string[] = [];
+      const warnings: string[] = [];
+
+      if (reqPayload.clearCellIndents) {
+        const cellParas = tbl.getRange().paragraphs;
+        cellParas.load('items');
+        await context.sync();
+        for (const p of cellParas.items) {
+          p.firstLineIndent = 0;
+          p.leftIndent = 0;
+          p.rightIndent = 0;
+        }
+        appliedActions.push('clearCellIndents');
+      }
+
+      if (reqPayload.fontSizePt !== undefined) {
+        tbl.font.size = reqPayload.fontSizePt;
+        appliedActions.push(`fontSize=${reqPayload.fontSizePt}pt`);
+      }
+
+      if (reqPayload.cellPadding) {
+        if (reqPayload.cellPadding.top !== undefined) tbl.setCellPadding('Top', reqPayload.cellPadding.top);
+        if (reqPayload.cellPadding.bottom !== undefined) tbl.setCellPadding('Bottom', reqPayload.cellPadding.bottom);
+        if (reqPayload.cellPadding.left !== undefined) tbl.setCellPadding('Left', reqPayload.cellPadding.left);
+        if (reqPayload.cellPadding.right !== undefined) tbl.setCellPadding('Right', reqPayload.cellPadding.right);
+        appliedActions.push('cellPadding');
+      }
+
+      if (reqPayload.alignment) {
+        tbl.alignment = reqPayload.alignment;
+        appliedActions.push(`alignment=${reqPayload.alignment}`);
+      }
+      if (reqPayload.horizontalAlignment) {
+        tbl.horizontalAlignment = reqPayload.horizontalAlignment;
+        appliedActions.push(`horizontalAlignment=${reqPayload.horizontalAlignment}`);
+      }
+      if (reqPayload.verticalAlignment) {
+        tbl.verticalAlignment = reqPayload.verticalAlignment;
+        appliedActions.push(`verticalAlignment=${reqPayload.verticalAlignment}`);
+      }
+      if (reqPayload.headerRowRepeat !== undefined) {
+        tbl.headerRowCount = reqPayload.headerRowRepeat ? 1 : 0;
+        appliedActions.push('headerRowRepeat');
+      }
+      if (reqPayload.rowHeightPt !== undefined) {
+        const hasDesktop14 = supportsWordApiDesktop('1.4');
+        const rule = reqPayload.rowHeightRule || 'AtLeast';
+        for (const r of rows.items) {
+          if (hasDesktop14) {
+            r.setHeight(reqPayload.rowHeightPt, rule);
+          } else {
+            r.preferredHeight = reqPayload.rowHeightPt;
+          }
+        }
+        appliedActions.push(`rowHeight=${reqPayload.rowHeightPt}pt`);
+      }
+
+      const colCount = prevColWidths.length;
+      const curSum = prevColWidths.reduce((acc, w) => acc + (w > 0 ? w : 0), 0);
+      const refTotal =
+        reqPayload.tableWidthPt ??
+        (reqPayload.tableWidthPercent ? (415.3 * reqPayload.tableWidthPercent) / 100 : curSum || 415.3);
+
+      let targetWidths: number[] | null = null;
+      if (reqPayload.columnWidthsPt && colCount > 0) {
+        targetWidths = prevColWidths.map((cur, idx) =>
+          Math.max(12, reqPayload.columnWidthsPt![idx] ?? cur ?? refTotal / colCount),
+        );
+      } else if (reqPayload.columnWidthPercents && colCount > 0) {
+        const pcts = prevColWidths.map((cur, idx) => {
+          const p = reqPayload.columnWidthPercents![idx];
+          if (p !== undefined && p > 0) return p;
+          return curSum > 0 ? (cur / curSum) * 100 : 100 / colCount;
+        });
+        const pctSum = pcts.reduce((a, b) => a + b, 0) || 100;
+        targetWidths = pcts.map((p) => Math.max(12, (refTotal * p) / pctSum));
+      } else if (reqPayload.columns && colCount > 0) {
+        const hasColW = reqPayload.columns.some(
+          (c) => c.widthPt !== undefined || c.widthPercent !== undefined,
+        );
+        if (hasColW) {
+          targetWidths = [...prevColWidths];
+          for (const spec of reqPayload.columns) {
+            if (spec.index < 0 || spec.index >= colCount) continue;
+            if (spec.widthPt !== undefined) targetWidths[spec.index] = Math.max(12, spec.widthPt);
+            else if (spec.widthPercent !== undefined) {
+              targetWidths[spec.index] = Math.max(12, (refTotal * spec.widthPercent) / 100);
+            }
+          }
+        }
+        for (const spec of reqPayload.columns) {
+          if (!spec.horizontalAlignment || spec.index < 0 || spec.index >= colCount) continue;
+          if (tbl.isUniform) {
+            for (let ri = 0; ri < rows.items.length; ri++) {
+              tbl.getCell(ri, spec.index).horizontalAlignment = spec.horizontalAlignment;
+            }
+          }
+        }
+      }
+
+      const hasDesktop14 = supportsWordApiDesktop('1.4');
+      if (targetWidths && targetWidths.length > 0) {
+        const sumW = targetWidths.reduce((a, b) => a + b, 0);
+        if (tbl.isUniform) {
+          if (hasDesktop14) {
+            const cols = tbl.columns;
+            cols.load('items');
+            await context.sync();
+            for (let i = 0; i < Math.min(cols.items.length, targetWidths.length); i++) {
+              cols.items[i]!.preferredWidthType = 'Points';
+              cols.items[i]!.preferredWidth = targetWidths[i]!;
+              cols.items[i]!.setWidth(targetWidths[i]!, 'None');
+            }
+          } else {
+            for (let i = 0; i < targetWidths.length; i++) {
+              tbl.getCell(0, i).columnWidth = targetWidths[i]!;
+            }
+          }
+          tbl.width = sumW;
+          appliedActions.push('columnWidths');
+        } else {
+          tbl.width = sumW;
+          warnings.push('当前表格含合并单元格且未启用 Windows COM，Word.js 仅调整了表格总宽。');
+        }
+      } else if (reqPayload.autoFit) {
+        if (reqPayload.autoFit === 'fit_single_line') {
+          const userLockedLR =
+            reqPayload.cellPadding?.left !== undefined || reqPayload.cellPadding?.right !== undefined;
+          if (!userLockedLR) {
+            if (prevState.paddingPt.left > 2.2) tbl.setCellPadding('Left', 2.2);
+            if (prevState.paddingPt.right > 2.2) tbl.setCellPadding('Right', 2.2);
+          }
+          if (hasDesktop14) {
+            tbl.autoFitBehavior('Content');
+          } else {
+            tbl.autoFitWindow();
+          }
+          appliedActions.push('autoFit=fit_single_line');
+        } else if (reqPayload.autoFit === 'content') {
+          if (hasDesktop14) tbl.autoFitBehavior('Content');
+          else tbl.autoFitWindow();
+          appliedActions.push('autoFit=content');
+        } else if (reqPayload.autoFit === 'window') {
+          tbl.autoFitWindow();
+          appliedActions.push('autoFit=window');
+        } else if (reqPayload.autoFit === 'fixed') {
+          if (hasDesktop14) tbl.autoFitBehavior('FixedSize');
+          appliedActions.push('autoFit=fixed');
+        } else if (reqPayload.autoFit === 'distribute') {
+          if (tbl.isUniform) {
+            tbl.distributeColumns();
+            appliedActions.push('autoFit=distribute');
+          } else {
+            warnings.push('含合并单元格的表格在 Word.js 回退模式下不支持 distributeColumns。');
+          }
+        }
+      } else if (reqPayload.tableWidthPt !== undefined || reqPayload.tableWidthPercent !== undefined) {
+        tbl.width = refTotal;
+        appliedActions.push(`tableWidth=${Math.round(refTotal)}pt`);
+      }
+
+      await context.sync();
+
+      // Re-read post-adjustment metrics
+      tbl.load('width,alignment');
+      const nextTop = tbl.getCellPadding('Top');
+      const nextBottom = tbl.getCellPadding('Bottom');
+      const nextLeft = tbl.getCellPadding('Left');
+      const nextRight = tbl.getCellPadding('Right');
+      if (firstRow) firstRow.cells.load('items/width');
+      await context.sync();
+
+      const nextColWidths = firstRow
+        ? firstRow.cells.items.map((c) => Math.round(Number(c.width || 0) * 10) / 10)
+        : [];
+
+      return {
+        resolvedIdx,
+        prevState,
+        appliedActions,
+        warnings,
+        after: {
+          tableWidthPt: Math.round(Number(tbl.width || 0) * 10) / 10,
+          alignment: String(tbl.alignment || 'Left'),
+          columnWidthsPt: nextColWidths,
+          paddingPt: {
+            top: Math.round(Number(nextTop.value || 0) * 100) / 100,
+            bottom: Math.round(Number(nextBottom.value || 0) * 100) / 100,
+            left: Math.round(Number(nextLeft.value || 0) * 100) / 100,
+            right: Math.round(Number(nextRight.value || 0) * 100) / 100,
+          },
+          isUniform: prevState.isUniform,
+        },
+      };
+    });
+
+    this.undoStack.push({
+      kind: 'table-layout-js',
+      previousState: jsResult.prevState,
+      label: `调整表 ${jsResult.resolvedIdx + 1} 排版`,
+    });
+
+    const widthsStr = jsResult.after.columnWidthsPt.map((w) => Math.round(w)).join('/');
+    return {
+      callId: call.id,
+      name: call.name,
+      ok: true,
+      summary: `已原位调整表 ${jsResult.resolvedIdx + 1} 排版（Word.js：列宽 [${widthsStr}] pt，左右边距 ${jsResult.after.paddingPt.left}/${jsResult.after.paddingPt.right}pt）`,
+      output: {
+        method: 'word-js',
+        tableIndex: jsResult.resolvedIdx,
+        ommlPreserved: true,
+        appliedActions: jsResult.appliedActions,
+        warnings: jsResult.warnings.length > 0 ? jsResult.warnings : undefined,
+        before: jsResult.prevState,
+        after: jsResult.after,
+      },
     };
   }
 

@@ -24,8 +24,6 @@ import {
   Square,
   Wand2,
   X,
-  ZoomIn,
-  ZoomOut,
 } from 'lucide-react';
 import {
   BUILTIN_SKILLS,
@@ -49,6 +47,7 @@ import {
   listConversations,
   listWorkspaceArtifacts,
   reportSelectionState,
+  requestTaskpaneFocus,
   saveConfig,
   saveConversation,
   subscribeBubbleActions,
@@ -63,6 +62,7 @@ import type { HostAdapter, HostContextSnapshot, SelectionQuote } from '../core/h
 import { extractClipboardPaste, inferMimeType } from '../core/clipboardFiles';
 import { MarkdownWithCitations } from './components/MarkdownWithCitations';
 import { ExecutionTracePanel } from './components/ExecutionTracePanel';
+import { ImagePreviewModal } from './components/ImagePreviewModal';
 import { ModelPickerPopover } from './components/ModelPickerPopover';
 import { PendingCommentsTray } from './components/PendingCommentsTray';
 import {
@@ -189,7 +189,6 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     src: string;
     name: string;
   } | null>(null);
-  const [previewImageActualSize, setPreviewImageActualSize] = useState(false);
   const [showSkillsMenu, setShowSkillsMenu] = useState(false);
   const [showPermissionMenu, setShowPermissionMenu] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -582,9 +581,11 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     });
 
     const handleFocusSync = () => {
-      void refreshContext();
+      // Only refresh local Hub workspace over HTTP on window focus.
+      // Calling Office.js (Word.run/Excel.run/PowerPoint.run) or Office COM here
+      // while a picture/shape is selected causes Office to reclaim Win32 focus
+      // back to the selected object right as the user clicks into the composer.
       void refreshWorkspace();
-      syncLiveSelection('focus');
     };
     window.addEventListener('focus', handleFocusSync);
     return () => {
@@ -701,15 +702,6 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
           }
         }
 
-        let capturedImages: AttachmentItem[] = [];
-        if (resolvedQuote?.kind === 'visual' && adapter.captureSelectionImages) {
-          try {
-            capturedImages = await adapter.captureSelectionImages(resolvedQuote);
-          } catch {
-            capturedImages = [];
-          }
-        }
-
         const appendCapturedImages = (items: AttachmentItem[]) => {
           if (items.length === 0) return;
           setAttachments((prev) => {
@@ -718,6 +710,34 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             return added.length > 0 ? [...prev, ...added] : prev;
           });
         };
+
+        if (ev.action === 'quote') {
+          if (resolvedQuote) {
+            appendPendingQuote(resolvedQuote);
+          }
+          focusComposer();
+          if (resolvedQuote?.kind === 'visual' && adapter.captureSelectionImages) {
+            let capturedImages: AttachmentItem[] = [];
+            try {
+              capturedImages = await adapter.captureSelectionImages(resolvedQuote);
+            } catch {
+              capturedImages = [];
+            }
+            appendCapturedImages(capturedImages);
+            focusComposer();
+            void requestTaskpaneFocus(adapter.host);
+          }
+          return;
+        }
+
+        let capturedImages: AttachmentItem[] = [];
+        if (resolvedQuote?.kind === 'visual' && adapter.captureSelectionImages) {
+          try {
+            capturedImages = await adapter.captureSelectionImages(resolvedQuote);
+          } catch {
+            capturedImages = [];
+          }
+        }
 
         if (ev.action === 'comment') {
           const commentText = (ev.prompt || '').trim();
@@ -1284,19 +1304,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     }
   };
 
-  useEffect(() => {
-    if (!previewImage) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setPreviewImage(null);
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [previewImage]);
-
   const openImagePreview = (src: string, name: string) => {
-    setPreviewImageActualSize(false);
     setPreviewImage({ src, name });
   };
 
@@ -1371,7 +1379,11 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
 
           <button
             type="button"
-            onClick={() => setShowWorkspace(true)}
+            onClick={() => {
+              setShowWorkspace(true);
+              void refreshContext();
+              void refreshWorkspace();
+            }}
             title="跨应用共享工作区"
             className="relative p-1 rounded-md text-black hover:bg-slate-100 cursor-pointer"
           >
@@ -1591,6 +1603,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                   isStreaming={isLastAssistant}
                   hasFinalAnswerText={Boolean(msg.text.trim() || msg.generatedImages?.length)}
                   onDecide={handleDecision}
+                  onPreviewImage={openImagePreview}
                 />
 
                 {/* Model-generated images (e.g. Nano Banana 3 inlineData outputs) */}
@@ -1603,6 +1616,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                         : img.mimeType.includes('webp')
                           ? 'webp'
                           : 'png';
+                      const imageLabel = img.prompt || 'AI 生成图片';
                       const status = imageInsertStatus[img.id];
                       const isInserting = insertingImageId === img.id;
                       return (
@@ -1611,7 +1625,9 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                           className="rounded-lg border border-slate-200 overflow-hidden bg-white"
                         >
                           <div
-                            className="flex items-center justify-center p-2"
+                            onDoubleClick={() => openImagePreview(dataUrl, imageLabel)}
+                            title="双击放大预览"
+                            className="flex items-center justify-center p-2 cursor-zoom-in select-none"
                             style={{
                               backgroundImage:
                                 'linear-gradient(45deg, #f1f5f9 25%, transparent 25%), linear-gradient(-45deg, #f1f5f9 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #f1f5f9 75%), linear-gradient(-45deg, transparent 75%, #f1f5f9 75%)',
@@ -1621,7 +1637,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                           >
                             <img
                               src={dataUrl}
-                              alt={img.prompt || 'AI 生成图片'}
+                              alt={imageLabel}
                               className="max-w-full max-h-72 object-contain rounded"
                             />
                           </div>
@@ -1913,7 +1929,6 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
           <RichComposerInput
             ref={composerRef}
             quotes={chatQuotes}
-            onFocus={() => void syncLiveSelection('focus')}
             onSubmit={() => void handleSend()}
             onChange={handleComposerChange}
             onRemoveQuote={handleDeleteQuote}
@@ -2126,74 +2141,11 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       )}
 
       {previewImage && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={`预览图片：${previewImage.name}`}
-          className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-[1px] flex items-center justify-center p-3"
-          onClick={() => setPreviewImage(null)}
-        >
-          <div
-            className="bg-white rounded-xl shadow-2xl border border-slate-300 w-full max-w-[96vw] max-h-[92vh] flex flex-col overflow-hidden text-black"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="px-3 py-2 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2 shrink-0">
-              <span className="text-[13px] font-medium truncate">{previewImage.name}</span>
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setPreviewImageActualSize((v) => !v)}
-                  title={previewImageActualSize ? '适应窗口' : '查看原尺寸'}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded hover:bg-slate-200 text-[12px] text-black cursor-pointer"
-                >
-                  {previewImageActualSize ? (
-                    <>
-                      <ZoomOut className="w-3.5 h-3.5" />
-                      <span>适应</span>
-                    </>
-                  ) : (
-                    <>
-                      <ZoomIn className="w-3.5 h-3.5" />
-                      <span>原尺寸</span>
-                    </>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPreviewImage(null)}
-                  title="关闭预览 (Esc)"
-                  aria-label="关闭预览"
-                  className="p-1 rounded hover:bg-slate-200 text-black cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-            <div
-              className={`overflow-auto p-3 flex ${
-                previewImageActualSize ? 'items-start justify-start' : 'items-center justify-center'
-              }`}
-              style={{
-                backgroundImage:
-                  'linear-gradient(45deg, #f1f5f9 25%, transparent 25%), linear-gradient(-45deg, #f1f5f9 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #f1f5f9 75%), linear-gradient(-45deg, transparent 75%, #f1f5f9 75%)',
-                backgroundSize: '14px 14px',
-                backgroundPosition: '0 0, 0 7px, 7px -7px, -7px 0px',
-              }}
-            >
-              <img
-                src={previewImage.src}
-                alt={previewImage.name}
-                onClick={() => setPreviewImageActualSize((v) => !v)}
-                title={previewImageActualSize ? '点击适应窗口' : '点击查看原尺寸'}
-                className={
-                  previewImageActualSize
-                    ? 'max-w-none max-h-none rounded shadow-sm cursor-zoom-out'
-                    : 'max-w-full max-h-[calc(92vh-64px)] object-contain rounded shadow-sm cursor-zoom-in'
-                }
-              />
-            </div>
-          </div>
-        </div>
+        <ImagePreviewModal
+          src={previewImage.src}
+          name={previewImage.name}
+          onClose={() => setPreviewImage(null)}
+        />
       )}
 
       {showSettings && config && (

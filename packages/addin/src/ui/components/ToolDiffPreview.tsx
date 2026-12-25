@@ -1,5 +1,5 @@
 import React from 'react';
-import type { ToolCallRequest } from '@gemini-office/shared';
+import { computeFineGrainedDiff, type ToolCallRequest } from '@gemini-office/shared';
 
 interface ToolDiffPreviewProps {
   request: ToolCallRequest;
@@ -34,6 +34,10 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
     const oldText = typeof a.searchText === 'string' ? a.searchText : '';
     const newText = typeof a.newText === 'string' ? a.newText : '';
     const tracked = a.trackChanges !== false;
+    const inlineDiff =
+      oldText && newText ? computeFineGrainedDiff(oldText, newText) : null;
+    const showInlineDiff =
+      inlineDiff !== null && !inlineDiff.unchanged && !inlineDiff.shouldUseWholeReplace;
     return (
       <div className="space-y-1.5 text-[12px]">
         <div className="flex flex-wrap items-center gap-1">
@@ -42,16 +46,49 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
             <Badge tone="slate">第 {Number(a.paragraphIndex) + 1} 段</Badge>
           )}
           <Badge tone="blue">{op}</Badge>
+          {showInlineDiff && (
+            <Badge tone="emerald">精准修改 {inlineDiff.hunks.length} 处</Badge>
+          )}
         </div>
-        {oldText && (
-          <div className="rounded bg-rose-50 border border-rose-200 px-2 py-1 text-rose-900 line-through whitespace-pre-wrap break-words max-h-24 overflow-y-auto">
-            {oldText}
+        {inlineDiff?.unchanged ? (
+          <div className="rounded bg-slate-50 border border-slate-200 px-2 py-1 text-slate-600 whitespace-pre-wrap break-words max-h-24 overflow-y-auto">
+            内容无变化
           </div>
-        )}
-        {newText && (
-          <div className="rounded bg-emerald-50 border border-emerald-200 px-2 py-1 text-emerald-950 whitespace-pre-wrap break-words max-h-28 overflow-y-auto">
-            {newText}
+        ) : showInlineDiff ? (
+          <div className="rounded bg-slate-50 border border-slate-200 px-2 py-1.5 text-slate-800 whitespace-pre-wrap break-words max-h-36 overflow-y-auto leading-relaxed">
+            {inlineDiff.segments.map((seg, idx) =>
+              seg.kind === 'equal' ? (
+                <React.Fragment key={idx}>{seg.text}</React.Fragment>
+              ) : seg.kind === 'delete' ? (
+                <del
+                  key={idx}
+                  className="bg-rose-100 text-rose-900 line-through decoration-rose-600 rounded-[2px] px-0.5"
+                >
+                  {seg.text}
+                </del>
+              ) : (
+                <ins
+                  key={idx}
+                  className="bg-emerald-100 text-emerald-950 underline decoration-emerald-600 rounded-[2px] px-0.5"
+                >
+                  {seg.text}
+                </ins>
+              ),
+            )}
           </div>
+        ) : (
+          <>
+            {oldText && (
+              <div className="rounded bg-rose-50 border border-rose-200 px-2 py-1 text-rose-900 line-through whitespace-pre-wrap break-words max-h-24 overflow-y-auto">
+                {oldText}
+              </div>
+            )}
+            {newText && (
+              <div className="rounded bg-emerald-50 border border-emerald-200 px-2 py-1 text-emerald-950 whitespace-pre-wrap break-words max-h-28 overflow-y-auto">
+                {newText}
+              </div>
+            )}
+          </>
         )}
       </div>
     );
@@ -103,6 +140,66 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (request.name === 'word_format_table') {
+    const tableLabel = a.tableIndex !== undefined ? `表 ${Number(a.tableIndex) + 1}` : '当前表';
+    const afLabels: Record<string, string> = {
+      fit_single_line: '智能单行自适应',
+      content: '根据内容自适应',
+      window: '根据窗口自适应',
+      fixed: '锁定固定列宽',
+      distribute: '平均分布列宽',
+    };
+    const colWidthsPt = Array.isArray(a.columnWidthsPt) ? (a.columnWidthsPt as number[]) : [];
+    const colWidthPcts = Array.isArray(a.columnWidthPercents)
+      ? (a.columnWidthPercents as number[])
+      : [];
+    const pad =
+      a.cellPadding && typeof a.cellPadding === 'object'
+        ? (a.cellPadding as { top?: number; bottom?: number; left?: number; right?: number })
+        : null;
+    const padParts: string[] = [];
+    if (pad) {
+      if (pad.left !== undefined) padParts.push(`左 ${pad.left}pt`);
+      if (pad.right !== undefined) padParts.push(`右 ${pad.right}pt`);
+      if (pad.top !== undefined) padParts.push(`上 ${pad.top}pt`);
+      if (pad.bottom !== undefined) padParts.push(`下 ${pad.bottom}pt`);
+    }
+    return (
+      <div className="space-y-1.5 text-[12px]">
+        <div className="flex flex-wrap items-center gap-1">
+          <Badge tone="slate">{tableLabel}</Badge>
+          <Badge tone="emerald">原位保公式排版</Badge>
+          {typeof a.autoFit === 'string' && (
+            <Badge tone="blue">{afLabels[a.autoFit] || a.autoFit}</Badge>
+          )}
+          {typeof a.tableWidthPt === 'number' && (
+            <Badge tone="slate">表宽 {a.tableWidthPt}pt</Badge>
+          )}
+          {typeof a.tableWidthPercent === 'number' && (
+            <Badge tone="slate">表宽 {a.tableWidthPercent}%</Badge>
+          )}
+          {padParts.length > 0 && <Badge tone="amber">边距：{padParts.join(' / ')}</Badge>}
+          {typeof a.cellSpacingPt === 'number' && (
+            <Badge tone="amber">单元格间距 {a.cellSpacingPt}pt</Badge>
+          )}
+          {typeof a.alignment === 'string' && <Badge tone="slate">对齐 {a.alignment}</Badge>}
+          {typeof a.fontSizePt === 'number' && <Badge tone="amber">字号 {a.fontSizePt}pt</Badge>}
+          {Boolean(a.clearCellIndents) && <Badge tone="blue">清除单元格缩进</Badge>}
+        </div>
+        {colWidthsPt.length > 0 && (
+          <div className="rounded bg-blue-50/60 border border-blue-200 px-2 py-1 text-[11.5px] font-mono text-slate-800">
+            列宽 (pt)：{colWidthsPt.map((w, i) => `C${i + 1}=${w}`).join(' · ')}
+          </div>
+        )}
+        {colWidthPcts.length > 0 && (
+          <div className="rounded bg-blue-50/60 border border-blue-200 px-2 py-1 text-[11.5px] font-mono text-slate-800">
+            列宽占比 (%)：{colWidthPcts.map((p, i) => `C${i + 1}=${p}%`).join(' · ')}
           </div>
         )}
       </div>
