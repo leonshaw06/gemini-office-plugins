@@ -118,7 +118,42 @@ namespace GeminiOfficeBubble
         public const int DWMWA_CLOAKED = 14;
         public const uint GA_ROOT = 2;
         public const int VK_SHIFT = 0x10;
+        public const int VK_CONTROL = 0x11;
+        public const int VK_MENU = 0x12;
         public const int VK_ESCAPE = 0x1B;
+        public const ushort VK_C = 0x43;
+        public const uint INPUT_KEYBOARD = 1;
+        public const uint KEYEVENTF_KEYUP = 0x0002;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct KEYBDINPUT
+        {
+            public ushort wVk;
+            public ushort wScan;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Explicit)]
+        public struct INPUTUNION
+        {
+            [FieldOffset(0)]
+            public KEYBDINPUT ki;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct INPUT
+        {
+            public uint type;
+            public INPUTUNION U;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetClipboardSequenceNumber();
 
         public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
@@ -1148,6 +1183,7 @@ namespace GeminiOfficeBubble
             if (upper == "WINWORD") return "word";
             if (upper == "EXCEL") return "excel";
             if (upper == "POWERPNT") return "powerpoint";
+            if (upper == "ACROBAT" || upper == "ACRORD32") return "pdf";
             return "";
         }
 
@@ -1165,6 +1201,38 @@ namespace GeminiOfficeBubble
             if (!NativeMethods.GetWindowRect(fgHwnd, out fgRect)) return false;
 
             double scale = NativeMethods.GetScaleAtPoint(pt, fgHwnd);
+            string procHost = GetOfficeHostByPid(officePid);
+            if (string.Equals(procHost, "pdf", StringComparison.OrdinalIgnoreCase))
+            {
+                if (pt.Y < fgRect.Top + (int)(78 * scale)) return false;
+                IntPtr pdfHit = NativeMethods.WindowFromPoint(pt);
+                if (pdfHit == IntPtr.Zero) return false;
+                uint pdfHitPid;
+                NativeMethods.GetWindowThreadProcessId(pdfHit, out pdfHitPid);
+                if (pdfHitPid != officePid) return false;
+
+                int minW = (int)Math.Round(240 * scale);
+                int minH = (int)Math.Round(160 * scale);
+                IntPtr curPdf = pdfHit;
+                int dPdf = 0;
+                while (curPdf != IntPtr.Zero && dPdf < 10)
+                {
+                    string cls = NativeMethods.GetClassNameStr(curPdf);
+                    if (string.Equals(cls, "AVL_AVView", StringComparison.OrdinalIgnoreCase))
+                    {
+                        NativeMethods.RECT r;
+                        if (NativeMethods.GetWindowRect(curPdf, out r) && r.Width >= minW && r.Height >= minH)
+                        {
+                            return true;
+                        }
+                    }
+                    if (curPdf == fgHwnd) break;
+                    curPdf = NativeMethods.GetParent(curPdf);
+                    dPdf++;
+                }
+                return false;
+            }
+
             // Ignore title bar / quick access toolbar area
             if (pt.Y < fgRect.Top + (int)(44 * scale)) return false;
 
@@ -1300,6 +1368,8 @@ namespace GeminiOfficeBubble
         private string _lastWordVisualSource = "";
         private uint _lastWordVisualPid = 0;
 
+        private int _acrobatCaptureBusy = 0;
+
         private void StartPendingSelectionProbe(
             NativeMethods.POINT anchorPx,
             int minY,
@@ -1331,10 +1401,317 @@ namespace GeminiOfficeBubble
 
             IntPtr probeHwnd = officeHwnd;
             string probeHost = host;
+            if (string.Equals(probeHost, "pdf", StringComparison.OrdinalIgnoreCase))
+            {
+                if (Interlocked.CompareExchange(ref _acrobatCaptureBusy, 1, 0) != 0)
+                {
+                    return;
+                }
+                Thread sta = new Thread(new ThreadStart(delegate
+                {
+                    try
+                    {
+                        CaptureAcrobatSelectionAndReport(probeHwnd, gestureId);
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _acrobatCaptureBusy, 0);
+                    }
+                }));
+                sta.SetApartmentState(ApartmentState.STA);
+                sta.IsBackground = true;
+                sta.Start();
+                return;
+            }
             ThreadPool.QueueUserWorkItem(delegate
             {
                 SendSelectionProbe(probeHost, gestureId, probeHwnd);
             });
+        }
+
+        private static bool WaitModifiersReleased(int maxMs)
+        {
+            int waited = 0;
+            while (waited < maxMs)
+            {
+                bool shiftDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
+                bool altDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU) & 0x8000) != 0;
+                if (!shiftDown && !altDown) return true;
+                Thread.Sleep(15);
+                waited += 15;
+            }
+            return false;
+        }
+
+        private static void SendCtrlC()
+        {
+            NativeMethods.INPUT[] inputs = new NativeMethods.INPUT[4];
+            int cb = Marshal.SizeOf(typeof(NativeMethods.INPUT));
+
+            inputs[0].type = NativeMethods.INPUT_KEYBOARD;
+            inputs[0].U.ki.wVk = NativeMethods.VK_CONTROL;
+
+            inputs[1].type = NativeMethods.INPUT_KEYBOARD;
+            inputs[1].U.ki.wVk = NativeMethods.VK_C;
+
+            inputs[2].type = NativeMethods.INPUT_KEYBOARD;
+            inputs[2].U.ki.wVk = NativeMethods.VK_C;
+            inputs[2].U.ki.dwFlags = NativeMethods.KEYEVENTF_KEYUP;
+
+            inputs[3].type = NativeMethods.INPUT_KEYBOARD;
+            inputs[3].U.ki.wVk = NativeMethods.VK_CONTROL;
+            inputs[3].U.ki.dwFlags = NativeMethods.KEYEVENTF_KEYUP;
+
+            NativeMethods.SendInput((uint)inputs.Length, inputs, cb);
+        }
+
+        private static Dictionary<string, object> BackupClipboardFormats()
+        {
+            Dictionary<string, object> backup = new Dictionary<string, object>();
+            try
+            {
+                System.Windows.Forms.IDataObject dataObj = System.Windows.Forms.Clipboard.GetDataObject();
+                if (dataObj == null) return backup;
+                string[] preferred = new string[]
+                {
+                    System.Windows.Forms.DataFormats.UnicodeText,
+                    System.Windows.Forms.DataFormats.Text,
+                    System.Windows.Forms.DataFormats.Html,
+                    System.Windows.Forms.DataFormats.Rtf,
+                    System.Windows.Forms.DataFormats.FileDrop,
+                    System.Windows.Forms.DataFormats.Bitmap
+                };
+                for (int i = 0; i < preferred.Length; i++)
+                {
+                    string fmt = preferred[i];
+                    try
+                    {
+                        if (dataObj.GetDataPresent(fmt, false))
+                        {
+                            object val = dataObj.GetData(fmt, false);
+                            if (val != null) backup[fmt] = val;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return backup;
+        }
+
+        private static void RestoreClipboardFormats(Dictionary<string, object> backup)
+        {
+            try
+            {
+                if (backup == null || backup.Count == 0)
+                {
+                    return;
+                }
+                System.Windows.Forms.DataObject restore = new System.Windows.Forms.DataObject();
+                foreach (KeyValuePair<string, object> kv in backup)
+                {
+                    try { restore.SetData(kv.Key, false, kv.Value); } catch { }
+                }
+                System.Windows.Forms.Clipboard.SetDataObject(restore, true, 5, 15);
+            }
+            catch { }
+        }
+
+        private static string TryReadAcrobatSelectionViaUia(IntPtr acroHwnd)
+        {
+            try
+            {
+                if (acroHwnd == IntPtr.Zero) return "";
+                AutomationElement root = AutomationElement.FromHandle(acroHwnd);
+                if (root == null) return "";
+                System.Windows.Automation.Condition cond = new PropertyCondition(AutomationElement.IsTextPatternAvailableProperty, true);
+                AutomationElement el = root.FindFirst(TreeScope.Descendants, cond);
+                if (el == null) return "";
+                object pat;
+                if (el.TryGetCurrentPattern(TextPattern.Pattern, out pat) && pat is TextPattern)
+                {
+                    System.Windows.Automation.Text.TextPatternRange[] ranges = ((TextPattern)pat).GetSelection();
+                    if (ranges != null && ranges.Length > 0)
+                    {
+                        StringBuilder sb = new StringBuilder();
+                        for (int i = 0; i < ranges.Length; i++)
+                        {
+                            string t = ranges[i].GetText(12000);
+                            if (!string.IsNullOrWhiteSpace(t))
+                            {
+                                if (sb.Length > 0) sb.AppendLine();
+                                sb.Append(t.Trim());
+                            }
+                        }
+                        return sb.ToString();
+                    }
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        private string FetchAcrobatActivePage(IntPtr acroHwnd, out string fileName)
+        {
+            fileName = "";
+            try
+            {
+                string url = _hubBaseUrl + "/api/pdf/active";
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "GET";
+                req.Timeout = 600;
+                req.ReadWriteTimeout = 600;
+                if (IsLoopbackUrl(url)) req.Proxy = null;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream s = resp.GetResponseStream())
+                using (StreamReader sr = new StreamReader(s, Encoding.UTF8))
+                {
+                    string txt = sr.ReadToEnd();
+                    Dictionary<string, object> dict = _json.Deserialize<Dictionary<string, object>>(txt);
+                    if (dict != null)
+                    {
+                        object v;
+                        if (dict.TryGetValue("fileName", out v) && v != null) fileName = Convert.ToString(v);
+                        if (dict.TryGetValue("currentPage", out v) && v != null)
+                        {
+                            int pg = Convert.ToInt32(v);
+                            if (pg >= 1) return pg.ToString();
+                        }
+                    }
+                }
+            }
+            catch { }
+            if (string.IsNullOrEmpty(fileName) && acroHwnd != IntPtr.Zero)
+            {
+                string wt = NativeMethods.GetWindowTextStr(acroHwnd);
+                int idx = wt.IndexOf(" - Adobe Acrobat", StringComparison.OrdinalIgnoreCase);
+                fileName = idx > 0 ? wt.Substring(0, idx).Trim() : wt.Trim();
+            }
+            return "1";
+        }
+
+        private void PostPdfSelectionState(bool hasSelection, string source, string label, string text, long gestureId)
+        {
+            try
+            {
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["host"] = "pdf";
+                payload["hasSelection"] = hasSelection;
+                payload["gestureId"] = gestureId;
+                payload["reason"] = "probe";
+                if (hasSelection)
+                {
+                    payload["kind"] = "text";
+                    payload["source"] = source;
+                    payload["label"] = label;
+                    payload["text"] = text.Length > 12000 ? text.Substring(0, 12000) : text;
+                }
+                byte[] bytes = Encoding.UTF8.GetBytes(_json.Serialize(payload));
+                string url = _hubBaseUrl + "/api/selection";
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "POST";
+                req.ContentType = "application/json; charset=utf-8";
+                req.ContentLength = bytes.Length;
+                req.Timeout = 1500;
+                if (IsLoopbackUrl(url)) req.Proxy = null;
+                using (Stream rs = req.GetRequestStream())
+                {
+                    rs.Write(bytes, 0, bytes.Length);
+                }
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse()) { }
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("PostPdfSelectionState failed: " + ex.Message);
+            }
+        }
+
+        private void CaptureAcrobatSelectionAndReport(IntPtr acroHwnd, long gestureId)
+        {
+            if (_shuttingDown) return;
+            Thread.Sleep(60);
+
+            string captured = TryReadAcrobatSelectionViaUia(acroHwnd);
+            if (string.IsNullOrWhiteSpace(captured))
+            {
+                IntPtr fg = NativeMethods.GetForegroundWindow();
+                if (fg != IntPtr.Zero)
+                {
+                    uint fgPid;
+                    NativeMethods.GetWindowThreadProcessId(fg, out fgPid);
+                    if (!string.Equals(GetOfficeHostByPid(fgPid), "pdf", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Dispatcher.BeginInvoke(new Action(delegate
+                        {
+                            if (_pendingGestureId == gestureId) ClearPendingGesture();
+                        }));
+                        return;
+                    }
+                }
+
+                Dictionary<string, object> backup = BackupClipboardFormats();
+                bool hasBackup = backup.Count > 0;
+                uint seqBefore = NativeMethods.GetClipboardSequenceNumber();
+                WaitModifiersReleased(80);
+                SendCtrlC();
+
+                int waited = 0;
+                bool changed = false;
+                while (waited < 220)
+                {
+                    Thread.Sleep(15);
+                    waited += 15;
+                    if (NativeMethods.GetClipboardSequenceNumber() != seqBefore)
+                    {
+                        changed = true;
+                        break;
+                    }
+                }
+
+                if (changed)
+                {
+                    for (int retry = 0; retry < 4; retry++)
+                    {
+                        try
+                        {
+                            if (System.Windows.Forms.Clipboard.ContainsText(System.Windows.Forms.TextDataFormat.UnicodeText))
+                            {
+                                captured = System.Windows.Forms.Clipboard.GetText(System.Windows.Forms.TextDataFormat.UnicodeText);
+                            }
+                            break;
+                        }
+                        catch
+                        {
+                            Thread.Sleep(15);
+                        }
+                    }
+                    if (hasBackup)
+                    {
+                        RestoreClipboardFormats(backup);
+                    }
+                    else
+                    {
+                        try { System.Windows.Forms.Clipboard.Clear(); } catch { }
+                    }
+                }
+            }
+
+            captured = (captured ?? "").Trim();
+            if (string.IsNullOrEmpty(captured))
+            {
+                PostPdfSelectionState(false, "", "", "", gestureId);
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (_pendingGestureId == gestureId) ClearPendingGesture();
+                }));
+                return;
+            }
+
+            string fileName;
+            string pageStr = FetchAcrobatActivePage(acroHwnd, out fileName);
+            string source = "pdf:page:" + pageStr;
+            string label = "第 " + pageStr + " 页";
+            PostPdfSelectionState(true, source, label, captured, gestureId);
         }
 
         private void HandleMouseEvent(int msg, NativeMethods.POINT pt, long tick)
@@ -1371,6 +1748,7 @@ namespace GeminiOfficeBubble
                 uint officePid;
                 string host;
                 if (TryGetOfficeWindowAtPoint(pt, out rootHwnd, out officePid, out host) &&
+                    !string.Equals(host, "pdf", StringComparison.OrdinalIgnoreCase) &&
                     IsPointInsideOfficeDocumentArea(pt, officePid, rootHwnd))
                 {
                     _rightDownInOfficeDoc = true;
@@ -1442,6 +1820,7 @@ namespace GeminiOfficeBubble
                 uint officePid;
                 string host;
                 if (TryGetOfficeWindowAtPoint(pt, out rootHwnd, out officePid, out host) &&
+                    !string.Equals(host, "pdf", StringComparison.OrdinalIgnoreCase) &&
                     IsPointInsideOfficeDocumentArea(pt, officePid, rootHwnd))
                 {
                     _mouseDownInOfficeDoc = true;
@@ -2345,7 +2724,14 @@ namespace GeminiOfficeBubble
                 }
                 PostBubbleAction("quote", host, null, snap);
                 Thread.Sleep(50);
-                TryFocusTaskpaneWebView(officeHwnd, false);
+                if (string.Equals(host, "pdf", StringComparison.OrdinalIgnoreCase))
+                {
+                    TryFocusPdfSidebar();
+                }
+                else
+                {
+                    TryFocusTaskpaneWebView(officeHwnd, false);
+                }
             });
         }
 
@@ -2928,6 +3314,35 @@ namespace GeminiOfficeBubble
             {
                 classPriority = new string[] { "paneClassDC", "mdiClass", "MDIClient" };
             }
+            else if (string.Equals(host, "pdf", StringComparison.OrdinalIgnoreCase))
+            {
+                NativeMethods.RECT bestPdf = default(NativeMethods.RECT);
+                long bestPdfArea = long.MaxValue;
+                bool foundPdf = false;
+                try
+                {
+                    NativeMethods.EnumChildWindows(mainOfficeHwnd, delegate(IntPtr h, IntPtr lp)
+                    {
+                        if (!NativeMethods.IsWindowVisible(h)) return true;
+                        if (!string.Equals(NativeMethods.GetClassNameStr(h), "AVL_AVView", StringComparison.OrdinalIgnoreCase)) return true;
+                        NativeMethods.RECT r;
+                        if (!NativeMethods.GetWindowRect(h, out r)) return true;
+                        NativeMethods.RECT clipped = NativeMethods.RECT.Intersect(r, fallbackWork);
+                        if (clipped.Width < visW + edgePad * 2 || clipped.Height < visH + edgePad * 2) return true;
+                        if (!clipped.Contains(anchorPx)) return true;
+                        long area = (long)clipped.Width * clipped.Height;
+                        if (area < bestPdfArea)
+                        {
+                            bestPdfArea = area;
+                            bestPdf = clipped;
+                            foundPdf = true;
+                        }
+                        return true;
+                    }, IntPtr.Zero);
+                }
+                catch { }
+                return foundPdf ? bestPdf : fallbackWork;
+            }
             else
             {
                 return fallbackWork;
@@ -3410,6 +3825,11 @@ namespace GeminiOfficeBubble
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
                     if (IsExpanded) return;
+                    if (string.Equals(host, "pdf", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ThreadPool.QueueUserWorkItem(delegate { TryFocusPdfSidebar(); });
+                        return;
+                    }
                     IntPtr fgHwnd;
                     uint fgPid;
                     string fgHost;
@@ -3648,6 +4068,48 @@ namespace GeminiOfficeBubble
             {
                 if (attachedTarget) NativeMethods.AttachThreadInput(curTid, targetTid, false);
                 if (attachedOffice) NativeMethods.AttachThreadInput(curTid, officeTid, false);
+            }
+        }
+
+        private static void TryFocusPdfSidebar()
+        {
+            try
+            {
+                IntPtr sidebarHwnd = IntPtr.Zero;
+                NativeMethods.EnumWindows(delegate(IntPtr h, IntPtr lp)
+                {
+                    if (!NativeMethods.IsWindowVisible(h)) return true;
+                    string cls = NativeMethods.GetClassNameStr(h);
+                    if (!string.Equals(cls, "Chrome_WidgetWin_1", StringComparison.OrdinalIgnoreCase)) return true;
+                    string title = NativeMethods.GetWindowTextStr(h);
+                    if (!string.IsNullOrEmpty(title) && title.IndexOf("Gemini Office · PDF", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        sidebarHwnd = h;
+                        return false;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+
+                if (sidebarHwnd == IntPtr.Zero) return;
+                NativeMethods.SetForegroundWindow(sidebarHwnd);
+                Thread.Sleep(30);
+                try
+                {
+                    AutomationElement container = AutomationElement.FromHandle(sidebarHwnd);
+                    if (container != null)
+                    {
+                        AutomationElement composerEdit = FindComposerEditElement(container);
+                        if (composerEdit != null)
+                        {
+                            composerEdit.SetFocus();
+                        }
+                    }
+                }
+                catch { }
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("TryFocusPdfSidebar failed: " + ex.Message);
             }
         }
 

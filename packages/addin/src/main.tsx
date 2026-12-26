@@ -25,8 +25,16 @@ function mountApp(host: OfficeHostType) {
 }
 
 // Wait for Office.onReady when running inside Word / Excel / PowerPoint,
-// with a clean fallback so standalone browser preview also renders immediately.
-if (typeof Office !== 'undefined' && typeof Office.onReady === 'function') {
+// with immediate mount when opened as Adobe Acrobat PDF companion sidebar (?host=pdf).
+const explicitHostParam =
+  typeof window !== 'undefined'
+    ? new URLSearchParams(window.location.search).get('host')?.toLowerCase()
+    : '';
+
+if (explicitHostParam === 'pdf') {
+  document.title = 'Gemini Office · PDF';
+  mountApp('pdf');
+} else if (typeof Office !== 'undefined' && typeof Office.onReady === 'function') {
   const isOfficeTaskpane = /(?:[?&])_host_Info=/i.test(window.location.search);
   const fallbackDelayMs = isOfficeTaskpane ? 6000 : 2500;
   const fallbackTimer = window.setTimeout(() => {

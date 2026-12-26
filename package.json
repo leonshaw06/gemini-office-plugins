@@ -10,6 +10,8 @@
   "scripts": {
     "build": "npm run build --workspace=@gemini-office/shared && npm run build --workspace=@gemini-office/server && npm run build --workspace=@gemini-office/addin",
     "build:bubble": "powershell -ExecutionPolicy Bypass -File native/windows-bubble/build-windows.ps1",
+    "build:pdf-sidebar": "powershell -ExecutionPolicy Bypass -File native/windows-pdf-sidebar/build-windows.ps1",
+    "start:pdf": "powershell -ExecutionPolicy Bypass -File scripts/start-pdf-sidebar.ps1",
     "typecheck": "npm run typecheck --workspace=@gemini-office/shared && npm run typecheck --workspace=@gemini-office/server && npm run typecheck --workspace=@gemini-office/addin",
     "test": "npm run test --workspace=@gemini-office/shared && npm run test --workspace=@gemini-office/server",
     "dev": "node scripts/dev.mjs",

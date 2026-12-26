@@ -5,6 +5,7 @@ export const BRAND_RULE_CATEGORIES: readonly BrandRuleCategory[] = [
   'word',
   'excel',
   'powerpoint',
+  'pdf',
 ] as const;
 
 export const BRAND_RULE_CATEGORY_LABELS: Record<BrandRuleCategory, string> = {
@@ -12,6 +13,7 @@ export const BRAND_RULE_CATEGORY_LABELS: Record<BrandRuleCategory, string> = {
   word: 'Word',
   excel: 'Excel',
   powerpoint: 'PPT',
+  pdf: 'PDF',
 };
 
 export function resolveBrandRules(

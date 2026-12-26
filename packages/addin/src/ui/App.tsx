@@ -1011,6 +1011,20 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
               label: anchor.label,
             });
           }
+        } else if (anchor.host === 'pdf' && anchor.source) {
+          const pageMatch = /^pdf:page:(\d+)/.exec(anchor.source);
+          const pageNum = pageMatch ? Number.parseInt(pageMatch[1]!, 10) : 1;
+          const firstLine = anchor.text
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .find((l) => l.length >= 2);
+          await adapter.navigateToCitation({
+            host: 'pdf',
+            kind: 'page',
+            page: pageNum,
+            search: firstLine ? firstLine.slice(0, 60) : undefined,
+            label: anchor.label,
+          });
         }
       } catch {
         // ignore if anchor text or target was already modified or deleted

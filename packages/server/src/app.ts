@@ -82,6 +82,24 @@ import {
   extractExcelShapeImageFromXlsx,
   extractWordShapeImageFromDocx,
 } from './ooxml/officeMedia.js';
+import { getActiveAcrobatDoc, navigateAcrobatPage } from './system/acrobatCom.js';
+import {
+  addPdfAnnotations,
+  deletePdfAnnotations,
+  editPdfBodyText,
+  extractPdfTables,
+  getPdfOutline,
+  insertPdfImage,
+  managePdfPages,
+  probePdfEngine,
+  readPdfAnnotations,
+  readPdfPages,
+  renderPdfPage,
+  restorePdfSnapshot,
+  searchPdfText,
+  type PdfAnnotationInput,
+  type PdfBodyTextEditInput,
+} from './system/pdfEngine.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ADDIN_DIST_DIR = path.resolve(__dirname, '..', '..', 'addin', 'dist');
@@ -118,6 +136,9 @@ export function createApp(): Hono {
   const lastActiveWindowByHost = new Map<OfficeHostType, string>();
   const pendingWindowByHost = new Map<OfficeHostType, { windowKey: string; at: number }>();
   const probePositiveClientByGesture = new Map<string, string>();
+  const pendingPdfBubbleActions: BubbleActionEvent[] = [];
+  const PDF_ACTION_QUEUE_TTL_MS = 15_000;
+  const PDF_ACTION_QUEUE_MAX = 5;
 
   const nextMonotonicTimestamp = () => {
     const now = Date.now();
@@ -190,6 +211,21 @@ export function createApp(): Hono {
     '/api/office/export-visual-com',
     '/api/word/inspect-tables-com',
     '/api/word/format-table-com',
+    '/api/pdf/status',
+    '/api/pdf/active',
+    '/api/pdf/navigate',
+    '/api/pdf/outline',
+    '/api/pdf/read-pages',
+    '/api/pdf/search',
+    '/api/pdf/annotations/read',
+    '/api/pdf/annotations/add',
+    '/api/pdf/annotations/delete',
+    '/api/pdf/edit-body-text',
+    '/api/pdf/render-page',
+    '/api/pdf/extract-tables',
+    '/api/pdf/insert-image',
+    '/api/pdf/manage-pages',
+    '/api/pdf/restore-snapshot',
   ]);
 
   const validateLocalSameOrigin = (headers: {
@@ -320,7 +356,7 @@ export function createApp(): Hono {
     const hostParam = c.req.query('host') as OfficeHostType | undefined;
     const q = c.req.query('q');
     const validHost =
-      hostParam && ['word', 'excel', 'powerpoint', 'browser'].includes(hostParam)
+      hostParam && ['word', 'excel', 'powerpoint', 'pdf', 'browser'].includes(hostParam)
         ? hostParam
         : undefined;
     const result = listConversations({ host: validHost, query: q });
@@ -655,7 +691,10 @@ export function createApp(): Hono {
   app.post('/api/selection', async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as Partial<SelectionStateSnapshot>;
     const host: OfficeHostType =
-      body.host === 'word' || body.host === 'excel' || body.host === 'powerpoint'
+      body.host === 'word' ||
+      body.host === 'excel' ||
+      body.host === 'powerpoint' ||
+      body.host === 'pdf'
         ? body.host
         : 'browser';
     const hasSelection = Boolean(body.hasSelection && body.text && body.text.trim().length > 0);
@@ -760,11 +799,14 @@ export function createApp(): Hono {
       windowKey?: string;
     };
     const host: OfficeHostType | null =
-      body.host === 'word' || body.host === 'excel' || body.host === 'powerpoint'
+      body.host === 'word' ||
+      body.host === 'excel' ||
+      body.host === 'powerpoint' ||
+      body.host === 'pdf'
         ? body.host
         : null;
     if (!host) {
-      return c.json({ ok: false, error: 'host 必须是 word、excel 或 powerpoint' }, 400);
+      return c.json({ ok: false, error: 'host 必须是 word、excel、powerpoint 或 pdf' }, 400);
     }
 
     const gestureId =
@@ -905,11 +947,14 @@ export function createApp(): Hono {
   app.post('/api/bubble/focus-taskpane', async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as { host?: string };
     const host: OfficeHostType | null =
-      body.host === 'word' || body.host === 'excel' || body.host === 'powerpoint'
+      body.host === 'word' ||
+      body.host === 'excel' ||
+      body.host === 'powerpoint' ||
+      body.host === 'pdf'
         ? body.host
         : null;
     if (!host) {
-      return c.json({ ok: false, error: 'host 必须是 word、excel 或 powerpoint' }, 400);
+      return c.json({ ok: false, error: 'host 必须是 word、excel、powerpoint 或 pdf' }, 400);
     }
     const payload = { host, ts: Date.now() };
     broadcastFocusTaskpane(payload);
@@ -936,7 +981,10 @@ export function createApp(): Hono {
           : 'quote';
     const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 4000) : undefined;
     const targetHost: OfficeHostType | undefined =
-      body.host === 'word' || body.host === 'excel' || body.host === 'powerpoint'
+      body.host === 'word' ||
+      body.host === 'excel' ||
+      body.host === 'powerpoint' ||
+      body.host === 'pdf'
         ? body.host
         : currentSelection?.host;
 
@@ -978,14 +1026,36 @@ export function createApp(): Hono {
       selection: resolvedSelection,
       createdAt: Date.now(),
     };
-    broadcastBubbleAction(ev);
-    return c.json({ ok: true, event: ev, listenerCount: bubbleClients.size });
+    let queued = false;
+    if (targetHost === 'pdf' && getHostClients('pdf').length === 0) {
+      const now = Date.now();
+      while (
+        pendingPdfBubbleActions.length > 0 &&
+        now - pendingPdfBubbleActions[0]!.createdAt > PDF_ACTION_QUEUE_TTL_MS
+      ) {
+        pendingPdfBubbleActions.shift();
+      }
+      pendingPdfBubbleActions.push(ev);
+      if (pendingPdfBubbleActions.length > PDF_ACTION_QUEUE_MAX) {
+        pendingPdfBubbleActions.splice(0, pendingPdfBubbleActions.length - PDF_ACTION_QUEUE_MAX);
+      }
+      queued = true;
+      broadcastFocusTaskpane({ host: 'pdf', ts: now });
+    } else {
+      broadcastBubbleAction(ev);
+    }
+    return c.json({ ok: true, event: ev, listenerCount: bubbleClients.size, queued });
   });
 
   app.get('/api/bubble/events', (c) => {
     const rawHost = c.req.query('host');
     const clientHost: OfficeHostType | undefined =
-      rawHost === 'word' || rawHost === 'excel' || rawHost === 'powerpoint' ? rawHost : undefined;
+      rawHost === 'word' ||
+      rawHost === 'excel' ||
+      rawHost === 'powerpoint' ||
+      rawHost === 'pdf'
+        ? rawHost
+        : undefined;
     const rawClientId = c.req.query('clientId');
     const clientId =
       typeof rawClientId === 'string' && rawClientId.trim()
@@ -1038,6 +1108,16 @@ export function createApp(): Hono {
         event: 'ready',
         data: JSON.stringify({ ok: true, timestamp: Date.now() }),
       });
+
+      if (clientHost === 'pdf' && pendingPdfBubbleActions.length > 0) {
+        const now = Date.now();
+        const toFlush = pendingPdfBubbleActions.splice(0, pendingPdfBubbleActions.length);
+        for (const pending of toFlush) {
+          if (now - pending.createdAt <= PDF_ACTION_QUEUE_TTL_MS) {
+            client.sendAction(pending);
+          }
+        }
+      }
 
       while (!closed) {
         await waitForHeartbeat(20000, (fn) => {
@@ -1969,6 +2049,303 @@ export function createApp(): Hono {
     return c.json(res);
   });
 
+  // =========================================================================
+  // Adobe Acrobat PDF COM & PyMuPDF Endpoints (strictly local same-origin)
+  // =========================================================================
+  const checkPdfLocalOrigin = (c: { req: { header: (name: string) => string | undefined } }) =>
+    validateLocalSameOrigin({
+      fetchSite: c.req.header('sec-fetch-site'),
+      origin: c.req.header('origin'),
+    });
+
+  app.get('/api/pdf/status', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const status = await probePdfEngine();
+    return c.json(status, status.ok ? 200 : 500);
+  });
+
+  app.get('/api/pdf/active', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const active = await getActiveAcrobatDoc();
+    return c.json(active, active.ok ? 200 : 500);
+  });
+
+  app.post('/api/pdf/navigate', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      filePath?: string;
+      page?: number;
+      searchText?: string;
+    };
+    const page = Number(body.page);
+    if (!Number.isFinite(page) || page < 1) {
+      return c.json({ ok: false, error: 'page 必须是 >= 1 的整数' }, 400);
+    }
+    const res = await navigateAcrobatPage({
+      filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
+      page: Math.floor(page),
+      searchText: typeof body.searchText === 'string' ? body.searchText : undefined,
+    });
+    return c.json(res, res.ok ? 200 : res.unsupported ? 501 : 400);
+  });
+
+  app.post('/api/pdf/outline', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as { filePath?: string };
+    const res = await getPdfOutline(typeof body.filePath === 'string' ? body.filePath : undefined);
+    return c.json(res, res.ok ? 200 : 400);
+  });
+
+  app.post('/api/pdf/read-pages', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      filePath?: string;
+      startPage?: number;
+      endPage?: number;
+      includeBlocks?: boolean;
+    };
+    const res = await readPdfPages({
+      filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
+      startPage: typeof body.startPage === 'number' ? body.startPage : undefined,
+      endPage: typeof body.endPage === 'number' ? body.endPage : undefined,
+      includeBlocks: Boolean(body.includeBlocks),
+    });
+    return c.json(res, res.ok ? 200 : 400);
+  });
+
+  app.post('/api/pdf/search', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      filePath?: string;
+      query?: string;
+      startPage?: number;
+      endPage?: number;
+      maxMatches?: number;
+    };
+    if (!body.query || !String(body.query).trim()) {
+      return c.json({ ok: false, error: 'query 不能为空' }, 400);
+    }
+    const res = await searchPdfText({
+      filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
+      query: String(body.query),
+      startPage: typeof body.startPage === 'number' ? body.startPage : undefined,
+      endPage: typeof body.endPage === 'number' ? body.endPage : undefined,
+      maxMatches: typeof body.maxMatches === 'number' ? body.maxMatches : undefined,
+    });
+    return c.json(res, res.ok ? 200 : 400);
+  });
+
+  app.post('/api/pdf/annotations/read', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      filePath?: string;
+      startPage?: number;
+      endPage?: number;
+      author?: string;
+    };
+    const res = await readPdfAnnotations({
+      filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
+      startPage: typeof body.startPage === 'number' ? body.startPage : undefined,
+      endPage: typeof body.endPage === 'number' ? body.endPage : undefined,
+      author: typeof body.author === 'string' ? body.author : undefined,
+    });
+    return c.json(res, res.ok ? 200 : 400);
+  });
+
+  app.post('/api/pdf/annotations/add', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      filePath?: string;
+      annotations?: PdfAnnotationInput[];
+      author?: string;
+    };
+    if (!Array.isArray(body.annotations) || body.annotations.length === 0) {
+      return c.json({ ok: false, error: 'annotations 必须是非空数组' }, 400);
+    }
+    try {
+      const res = await addPdfAnnotations({
+        filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
+        annotations: body.annotations,
+        author: typeof body.author === 'string' ? body.author : undefined,
+      });
+      return c.json(res, res.ok ? 200 : 400);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ ok: false, error: message }, 500);
+    }
+  });
+
+  app.post('/api/pdf/annotations/delete', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      filePath?: string;
+      annotIds?: string[];
+      page?: number;
+      author?: string;
+    };
+    try {
+      const res = await deletePdfAnnotations({
+        filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
+        annotIds: Array.isArray(body.annotIds) ? body.annotIds.map(String) : undefined,
+        page: typeof body.page === 'number' ? body.page : undefined,
+        author: typeof body.author === 'string' ? body.author : undefined,
+      });
+      return c.json(res, res.ok ? 200 : 400);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ ok: false, error: message }, 500);
+    }
+  });
+
+  app.post('/api/pdf/edit-body-text', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      filePath?: string;
+      edits?: PdfBodyTextEditInput[];
+    };
+    if (!Array.isArray(body.edits) || body.edits.length === 0) {
+      return c.json({ ok: false, error: 'edits 必须是非空数组' }, 400);
+    }
+    try {
+      const res = await editPdfBodyText({
+        filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
+        edits: body.edits,
+      });
+      return c.json(res, res.ok ? 200 : 400);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ ok: false, error: message }, 500);
+    }
+  });
+
+  app.post('/api/pdf/render-page', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      filePath?: string;
+      page?: number;
+      dpi?: number;
+      rect?: [number, number, number, number];
+      cropNormalized?: { x: number; y: number; w: number; h: number };
+    };
+    const res = await renderPdfPage({
+      filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
+      page: typeof body.page === 'number' ? body.page : 1,
+      dpi: typeof body.dpi === 'number' ? body.dpi : 150,
+      rect: Array.isArray(body.rect) && body.rect.length === 4 ? body.rect : undefined,
+      cropNormalized: body.cropNormalized,
+    });
+    return c.json(res, res.ok ? 200 : 400);
+  });
+
+  app.post('/api/pdf/extract-tables', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      filePath?: string;
+      startPage?: number;
+      endPage?: number;
+    };
+    const res = await extractPdfTables({
+      filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
+      startPage: typeof body.startPage === 'number' ? body.startPage : 1,
+      endPage: typeof body.endPage === 'number' ? body.endPage : undefined,
+    });
+    return c.json(res, res.ok ? 200 : 400);
+  });
+
+  app.post('/api/pdf/insert-image', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      filePath?: string;
+      page?: number;
+      newPage?: boolean;
+      imageBase64?: string;
+      mimeType?: string;
+      rect?: [number, number, number, number];
+    };
+    if (!body.imageBase64 || typeof body.imageBase64 !== 'string') {
+      return c.json({ ok: false, error: '缺少 imageBase64 图片数据' }, 400);
+    }
+    try {
+      const res = await insertPdfImage({
+        filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
+        page: typeof body.page === 'number' ? body.page : 1,
+        newPage: Boolean(body.newPage),
+        imageBase64: body.imageBase64,
+        mimeType: typeof body.mimeType === 'string' ? body.mimeType : undefined,
+        rect: Array.isArray(body.rect) && body.rect.length === 4 ? body.rect : undefined,
+      });
+      return c.json(res, res.ok ? 200 : 400);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ ok: false, error: message }, 500);
+    }
+  });
+
+  app.post('/api/pdf/manage-pages', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      filePath?: string;
+      action?: 'rotate' | 'delete_pages' | 'extract_pages' | 'save_copy';
+      pages?: number[];
+      angle?: number;
+      outputPath?: string;
+    };
+    if (
+      body.action !== 'rotate' &&
+      body.action !== 'delete_pages' &&
+      body.action !== 'extract_pages' &&
+      body.action !== 'save_copy'
+    ) {
+      return c.json(
+        { ok: false, error: 'action 仅支持 rotate / delete_pages / extract_pages / save_copy' },
+        400,
+      );
+    }
+    try {
+      const res = await managePdfPages({
+        filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
+        action: body.action,
+        pages: Array.isArray(body.pages) ? body.pages.map(Number) : undefined,
+        angle: typeof body.angle === 'number' ? body.angle : undefined,
+        outputPath: typeof body.outputPath === 'string' ? body.outputPath : undefined,
+      });
+      return c.json(res, res.ok ? 200 : 400);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ ok: false, error: message }, 500);
+    }
+  });
+
+  app.post('/api/pdf/restore-snapshot', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as { snapshotId?: string };
+    if (!body.snapshotId || typeof body.snapshotId !== 'string') {
+      return c.json({ ok: false, error: '缺少 snapshotId' }, 400);
+    }
+    try {
+      const res = await restorePdfSnapshot(body.snapshotId.trim());
+      return c.json(res, res.ok ? 200 : 400);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ ok: false, error: message }, 500);
+    }
+  });
+
   // Static hosting for built Office Add-in (same-origin HTTPS in daily production mode)
   app.get('*', (c) => {
     const reqPath = c.req.path === '/' ? '/taskpane.html' : c.req.path;
@@ -1987,7 +2364,8 @@ export function createApp(): Hono {
         status: 200,
         headers: {
           'Content-Type': contentType,
-          'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=3600',
+          'Cache-Control':
+            ext === '.html' ? 'no-store, no-cache, must-revalidate' : 'public, max-age=3600',
         },
       });
     }

@@ -8,6 +8,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 const serverEntry = path.join(rootDir, 'packages', 'server', 'dist', 'index.js');
 const bubbleExe = path.join(rootDir, 'native', 'windows-bubble', 'bin', 'GeminiOfficeBubble.exe');
+const pdfSidebarExe = path.join(rootDir, 'native', 'windows-pdf-sidebar', 'bin', 'GeminiPdfSidebar.exe');
 
 const stateDir = path.join(os.homedir(), '.gemini-office');
 const logsDir = path.join(stateDir, 'logs');
@@ -53,9 +54,11 @@ writeLog(`Supervisor started (PID ${process.pid})`);
 
 let child = null;
 let bubbleChild = null;
+let pdfSidebarChild = null;
 let shuttingDown = false;
 let consecutiveFastCrashes = 0;
 let consecutiveBubbleCrashes = 0;
+let consecutivePdfSidebarCrashes = 0;
 
 function startBubble() {
   if (shuttingDown || process.platform !== 'win32') return;
@@ -93,6 +96,45 @@ function startBubble() {
 
     const delay = Math.min(10000, 1500 * Math.pow(2, consecutiveBubbleCrashes));
     setTimeout(startBubble, delay);
+  });
+}
+
+function startPdfSidebar() {
+  if (shuttingDown || process.platform !== 'win32') return;
+  if (!fs.existsSync(pdfSidebarExe)) {
+    writeLog(`PDF sidebar companion not built yet at ${pdfSidebarExe}; skipping.`);
+    return;
+  }
+
+  const startedAt = Date.now();
+  pdfSidebarChild = spawn(pdfSidebarExe, [], {
+    cwd: rootDir,
+    stdio: 'ignore',
+    windowsHide: true,
+    env: process.env,
+  });
+
+  writeLog(`Spawned PDF sidebar companion (PID ${pdfSidebarChild.pid})`);
+
+  pdfSidebarChild.on('exit', (code, signal) => {
+    writeLog(`PDF sidebar companion exited (code=${code}, signal=${signal})`);
+    pdfSidebarChild = null;
+    if (shuttingDown) return;
+
+    const uptimeMs = Date.now() - startedAt;
+    if (uptimeMs < 5000) {
+      consecutivePdfSidebarCrashes += 1;
+    } else {
+      consecutivePdfSidebarCrashes = 0;
+    }
+
+    if (consecutivePdfSidebarCrashes >= 5) {
+      writeLog('Too many PDF sidebar companion failures; leaving server running without PDF sidebar.');
+      return;
+    }
+
+    const delay = Math.min(10000, 1500 * Math.pow(2, consecutivePdfSidebarCrashes));
+    setTimeout(startPdfSidebar, delay);
   });
 }
 
@@ -152,6 +194,13 @@ function cleanupAndExit(code = 0) {
       // ignore
     }
   }
+  if (pdfSidebarChild && !pdfSidebarChild.killed) {
+    try {
+      pdfSidebarChild.kill();
+    } catch {
+      // ignore
+    }
+  }
   if (child && !child.killed) {
     try {
       child.kill();
@@ -174,3 +223,4 @@ process.on('SIGTERM', () => cleanupAndExit(0));
 
 startServer();
 setTimeout(startBubble, 1000);
+setTimeout(startPdfSidebar, 1400);

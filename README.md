@@ -1,6 +1,6 @@
-# Gemini Office Plugins (`Word / Excel / PowerPoint`)
+# Gemini Office Plugins (`Word / Excel / PowerPoint / PDF`)
 
-一套对标 **Claude for Microsoft 365** 体验、基于 **Office.js + 本地同源 HTTPS Hub** 架构的自托管 AI 办公代理插件，一套代码同时覆盖 **Microsoft Word、Excel、PowerPoint** 桌面版。
+一套对标 **Claude for Microsoft 365** 体验、基于 **Office.js + 本地同源 HTTPS Hub** 架构的自托管 AI 办公代理插件，同时覆盖 **Microsoft Word、Excel、PowerPoint** 桌面版与 **Adobe Acrobat PDF** 桌面完整版。
 
 原生支持 **Google Gemini API (`@google/genai`)**，同时全面兼容 **OpenAI 兼容接口（OpenRouter / DeepSeek / OneAPI / NewAPI / Ollama 等）** 与 **Anthropic 兼容接口**。
 
@@ -29,15 +29,21 @@
   - **原生图片无损裁剪 (`ppt_crop_image`)与视觉提取**：Windows 桌面版默认通过 COM `PictureFormat.Crop` 原生无损裁剪现有图片（保留原图画质、动画、层级与「取消裁剪」能力；非 Windows 环境自动兜底像素裁切原位替换），支持自动去白边（`paddingPt` / `tolerance`）与手动四边比例裁剪；旧版 PowerPoint 自动通过 `POST /api/ppt/extract-shape-image` 从 OOXML `.pptx` 包提取 `<a:blip>` 媒体并按裁剪框还原
   - **批量字体样式调整 (`ppt_apply_font`)**：支持对指定页或整套演示文稿批量修改字体名称、字号、加粗、斜体与颜色，覆盖文本框、几何形状、组合形状（`PowerPointApi 1.8+`）与表格单元格（`PowerPointApi 1.9+`），并记录可一键撤销的快照
   - **母版主题解析 + 原生幻灯片/图表合成引擎**：通过 `getFileAsync` 解析当前 PPT 的 `theme1.xml` 配色方案、字体与页面比例，使用 `PptxGenJS` 生成 100% 原生可编辑的柱状/折线/饼图、KPI 卡片、表格、图片页（保持原图比例）与演讲备注，经 `insertSlidesFromBase64` 无缝插入当前演示文稿
+- **Adobe Acrobat PDF 代理（三阶段全能力落地）**：
+  - **独立贴靠侧边栏伴侣（`native/windows-pdf-sidebar/`）**：零额外运行时依赖（Windows 内置 `.NET Framework` + WPF 编译，复用本机 Microsoft Edge / Chrome `--app` 独立窗口承载界面），提供右侧悬浮 **「AI」把手** 与全局快捷键 **`Ctrl+Alt+G`** 展开/收起；展开时自动将 `AcrobatSDIWindow` 取消最大化/变窄并与助手 **DWM 零缝并排停靠**，支持拖拽助手（或 Acrobat 分界边）实时双向联动调整双方宽度并持久化宽度偏好，收起/关闭助手时自动将 PDF 窗口还原至停靠前状态（支持跨屏、最小化联动与非置顶配对 Z-order）；复用全部聊天、模型切换、托盘、历史、共享工作区与 Diff 预览 UI（`?host=pdf` 直连入口）
+  - **划词悬浮气泡支持**：扩展 `GeminiOfficeBubble.exe` 识别 Acrobat 文档画布（`AVL_AVView`），在左键划词拖拽/双击/三击释放后无损捕获选区（UIA `TextPattern` 优先 + 剪贴板备份恢复 `Ctrl+C` 兜底，不干扰右键原生菜单），支持 **引用 / 评论 / 提问**；侧边栏折叠时点击气泡会自动展开并立刻投递缓冲动作
+  - **阶段一（读取与页面跳转）**：通过 `AcroExch.App` COM + `CallByName` 探测当前活动 PDF 文档路径、总页数与当前页（自动回退 MRU 注册表与命令行）；搭配内置 **PyMuPDF Worker**（`packages/server/scripts/pdf_worker.py`）实现 `pdf_get_outline`（目录与标题推断）、`pdf_read_pages`（分页读取与文本块坐标 `bbox`）与 `pdf_search_text`（跨行/全半角归一化检索）；回复中的 **`[[pdf:page:N|第N页]]`** 芯片点击直达对应页码
+  - **阶段二（批注 / 高亮 / 替换建议 + 原子回滚）**：`pdf_read_annotations` 自动提取高亮/删除线下方原文；`pdf_add_annotations` 批量写入高亮、下划线、波浪线、删除线、便签、自由文本与 **替换建议（`replace`：红色删除线 + 配对插入符 Caret 批注）**；`pdf_delete_annotations` 支持级联删除配对 Caret；所有写入操作通过 `withAcrobatReloadLock` 安全保存/关闭/原子替换（含 OneDrive 锁重试）/重新打开并跳回原页码，写入前自动备份二进制快照至 `~/.gemini-office/pdf-backups/`，完整支持单步撤销与整轮回滚
+  - **阶段三（直接修改 PDF 正文 + 视觉自检 + 表格/插图/页面管理）**：`pdf_edit_body_text` 原位擦除并重绘指定文字（`replace` / `delete` / `insert`），严格保留底图与表格矢量线（`PDF_REDACT_IMAGE_NONE` + `PDF_REDACT_LINE_ART_NONE`），自动采集原字号/颜色/粗斜体/基线与采样背景色并匹配本机中英文字体（`msyh.ttc` / `simsun.ttc` / `simhei.ttf` / `arial.ttf` / `times.ttf`），单行原基线对齐、多行 `insert_htmlbox` 自动换行缩放，**修改后自动返回局部高清预览 PNG 供模型与用户立即复核**；另提供 `pdf_render_page`（整页/局部裁剪渲染）、`pdf_extract_tables`（结构化表格提取，可推送至共享工作区）、`pdf_insert_image` 与 `pdf_manage_pages`（旋转/删页/提取/另存副本）
 - **原生 Windows 悬浮气泡伴侣（引用 / 评论 / 提问）**：
-  - 在 **Word / Excel / PowerPoint** 中选中文本、单元格、图片、图表或形状后自动弹出轻量悬浮条（`native/windows-bubble/`，基于 Windows 内置 `.NET Framework` + WPF 编译，零额外运行时依赖）
+  - 在 **Word / Excel / PowerPoint / Adobe Acrobat** 中选中文本、单元格、图片、图表或形状后自动弹出轻量悬浮条（`native/windows-bubble/`，基于 Windows 内置 `.NET Framework` + WPF 编译，零额外运行时依赖）
   - **视觉对象双击 / 右键触发与智能避让**：针对图片、图表与图形支持左键双击或右键弹出悬浮条（右键仅对视觉对象触发，避免干扰普通文本原生菜单），基于 Office.js `boundsPt` 与 COM 坐标解析图形屏幕包围盒（含 Excel DPI/缩放修正与 PowerPoint 组合形状回退），严格约束在 Office 文档可视区内停靠（自动排除功能区 Ribbon、标尺、侧边栏与状态栏，对超高/裁切图形优先就近停靠）并避让原生右键菜单与迷你工具栏（Mini Toolbar）；对 Word 模态右键菜单阻塞提供短超时缓存兜底
   - **引用（多处累积）**：将多处选区连同位置锚点（Word 段落 / 内联与浮动图形索引 / Excel 单元格与视觉对象 / PPT 页码与形状）暂存到侧边栏待引用托盘，支持点击直达原文（对 Word 内联/形状图形与 Excel 视觉对象自动隐藏不适用的文本定位按钮）、单独移除或清空，随对话一次性发送（单条直接展示，多条默认折叠）；点击「引用」后统一通过 `/api/bubble/focus-taskpane` 精准聚焦输入框（右键自动关闭 Office 原生菜单），Windows 端改为通过 UIA 定位可聚焦的输入框 `Edit` 元素（`AutomationId="gemini-office-composer"`，辅以名称/位置兜底）并在必要时回退至 Win32 `AttachThreadInput + SetFocus`，同时借由 `GetGUIThreadInfo` 在焦点已位于窗格内时跳过重复抢焦，避免图片保持选中时焦点回跳文档导致无法输入
   - **评论（批注式汇总）**：悬浮框内录入评论或修改意见（`Enter` 添加、`Shift+Enter` 换行），暂存至侧边栏待发送评论托盘；支持展开编辑、点击定位、逐条删除或清空，可搭配补充总指令汇总提交 AI 逐条处理
   - **提问（快捷追问）**：打开内联提问框（与评论框统一简洁提示头，去除冗余选区预览条），内置 **解释 / 润色 / 总结 / 翻译** 一键指令芯片，携带当前选区（含自动提取的视觉对象图片附件）直接发起对话
   - 侧边栏与本地 Hub 通过实时选区桥接（`/api/selection`、`/api/bubble/events` SSE + `selection_probe` + `/api/bubble/focus-taskpane`）协同，支持同一宿主多文档窗口活动探测；任务窗格 `focus` 不再被动调用 Office.js/COM 避免宿主回抢焦点；未发送的引用与评论草稿按宿主保存于 `sessionStorage`
 - **跨应用共享工作区（Cross-App Shared Workspace）**：
-  - 在 Excel 中分析汇总后推送到共享工作区，切到 PowerPoint 或 Word 中直接 `@引用` 自动生成原生图表汇报页或配套报告
+  - 在 Excel 或 PDF 中分析汇总、提取表格后推送到共享工作区，切到 PowerPoint、Word、Excel 或 PDF 中直接 `@引用` 自动生成原生图表汇报页或配套报告
 - **可插拔联网检索与网页抓取（`web_search` / `web_fetch`）**：
   - 支持 `auto / gemini / tavily / exa / duckduckgo`（免 Key 兜底）多种检索引擎，可在「设置 → 网络」切换并配置对应 API Key
   - 新增 `web_fetch` 将公开 `http/https` 网页正文转为精简 Markdown/文本，内置内网/私网 IP 与云元数据地址拦截（防 SSRF）
@@ -48,8 +54,8 @@
   - 支持在「设置 → 扩展能力」添加、编辑、启停多台外部 MCP 服务（支持 `stdio` 与 `http` 传输、自定义超时、环境变量与请求头密钥脱敏存储）
   - 支持保存前/后测试连接与工具发现，自动注入 `mcp__<server>__<tool>` 工具并在配置变更后自动重置会话；多台服务工具发现并行执行，单台发现超时封顶 8s（不受工具调用 `timeoutSeconds` 放大影响）并贯穿 `initialize` 与 `tools/list` 剩余时间预算，健康结果按配置指纹缓存 5 分钟、失败结果冷却 30 秒并合并并发请求；设置面板支持 `?refresh=1` 强制刷新，对话请求侧附加 10s 超时与中止信号，避免异常 MCP 拖慢首响应
 - **分宿主结构化品牌与文档规范 & 自定义技能**：
-  - 品牌与文档规范升级为按宿主分类的结构化条目（`通用 / Word / Excel / PPT`），支持总开关、单条启停、分类筛选并自动兼容旧版 `brandMemory` 字段
-  - 支持在「设置 → 自定义技能（/ 快捷命令）」新增自定义斜杠指令，按宿主过滤并持久化至本机配置
+  - 品牌与文档规范升级为按宿主分类的结构化条目（`通用 / Word / Excel / PPT / PDF`），支持总开关、单条启停、分类筛选并自动兼容旧版 `brandMemory` 字段
+  - 内置 Word / Excel / PowerPoint / PDF 专属斜杠技能（含 PDF 全文审阅批注、精准改正文、摘要同步与表格提取），并支持在「设置 → 自定义技能（/ 快捷命令）」新增自定义斜杠指令，按宿主过滤并持久化至本机配置
 - **本机历史对话持久化（支持自定义存储目录与 `.media` 附件外置）**：
   - 每轮对话结束（含手动停止或出错）自动按独立 JSON 文件（`<id>.json`，原子写入）保存至本机，默认路径 `~/.gemini-office/conversations`；图片/PDF 等大附件按内容哈希外置存放于 `.media/` 目录，并提供 `POST /api/conversations/compact-media` 压缩迁移旧会话
   - 可在「设置 → 会话存储」手动输入或通过原生文件夹选择按钮自定义目录（支持 `~` 开头，切换目录不会删除原目录中的历史文件）
@@ -64,7 +70,7 @@
     - 工具调用卡片内置执行参数/细粒度词级红绿高亮变更差异预览（`ToolDiffPreview`），提供一键复制与 **整轮回滚（回滚本轮）** 检查点按钮
     - **消息底部复制与重新发送图标按钮**：每条用户消息气泡正下方与助手消息卡片底部（含 `fetch failed` 等无正文报错卡片与已停止的空回复）统一配备常驻「复制 / 重新发送」图标按钮；复制时保留用户消息的内联引用（`「...」`）、独立文档引用及汇总评论（报错卡片复制错误信息，支持 `execCommand('copy')` 回退且仅在成功时提示对勾）；重新发送完整保留原文、引用、评论与附件且不清空草稿，最后一条用户轮次原位替换重试并清理检查点（避免重复消息或连续 `user` 角色请求错误），历史中间轮次追加至对话末尾以防误删后续记录
   - **分级设置面板**：分为「模型接口 / 网络 / 回答风格 / 品牌与文档规范 / 自定义技能（/ 快捷命令） / 扩展能力（Python 沙盒 & MCP 服务） / 会话存储」七组，冗长说明收敛到图标悬停提示；支持绿色对勾标识已配置接口、API Key 眼睛显隐切换（`GET /api/config/key`，仅限本机同源访问）、已配置 Key 后自动加载模型列表并支持模糊搜索（与顶栏共享缓存）、原生选文件夹按钮（`POST /api/system/pick-folder`，仅限本机同源访问）、无未保存更改时自动禁用保存按钮与自动增高输入框
-  - **本地 Hub 连接稳定性与安全边界**：延长 HTTP/1.1 keep-alive 超时至 65s 并在 Windows 下自动镜像监听 `::1` 与 `127.0.0.1` 双回环地址；`saveConfig` 遇到瞬断时自动重试一次，任务窗格避免重复 `createRoot` 挂载；敏感配置、扩展能力与本机 COM 操作接口（`/api/config/key`、`/api/system/pick-folder`、`/api/conversations/compact-media`、`/api/mcp/*`、`/api/tools/python/*`、`/api/ppt/crop-image-com`、`/api/ppt/render-slide-com`、`/api/ppt/read-notes-com`、`/api/ppt/set-notes-com`、`/api/ppt/zorder-com`、`/api/office/visual-selection`、`/api/office/crop-image-com`、`/api/office/export-visual-com`、`/api/word/inspect-tables-com`、`/api/word/format-table-com`）均严格限定本机同源访问
+  - **本地 Hub 连接稳定性与安全边界**：延长 HTTP/1.1 keep-alive 超时至 65s 并在 Windows 下自动镜像监听 `::1` 与 `127.0.0.1` 双回环地址；`saveConfig` 遇到瞬断时自动重试一次，任务窗格避免重复 `createRoot` 挂载；敏感配置、扩展能力、PDF 引擎与本机 COM 操作接口（`/api/config/key`、`/api/system/pick-folder`、`/api/conversations/compact-media`、`/api/mcp/*`、`/api/tools/python/*`、`/api/pdf/*`、`/api/ppt/crop-image-com`、`/api/ppt/render-slide-com`、`/api/ppt/read-notes-com`、`/api/ppt/set-notes-com`、`/api/ppt/zorder-com`、`/api/office/visual-selection`、`/api/office/crop-image-com`、`/api/office/export-visual-com`、`/api/word/inspect-tables-com`、`/api/word/format-table-com`）均严格限定本机同源访问
   - 拖入或 `Ctrl+V` 粘贴图片 / 截图 / PDF / CSV / TXT 多模态附件提问（兼容剪贴板文件项、`data:image/*` 内联图与 Word `\uFFFC` 占位符，自动过滤 Office 复制文本/单元格时附带的合成位图预览图；输入框附件栏、已发送用户消息气泡、AI 生成图与工具返回预览图均支持缩略图及双击放大预览，`ImagePreviewModal` 支持滚轮定点缩放、拖拽平移、适应窗口 / 原尺寸切换与 `Esc` 关闭）、深度思考折叠展示、联网检索开关；所有配置与 API Key 仅保存于本机 `~/.gemini-office/config.json`，支持 HTTP/HTTPS 网络代理
 
 ---
@@ -74,18 +80,19 @@
 ```text
 gemini-office-plugins/
 ├── packages/
-│   ├── shared/              # 共享类型定义、细粒度文本 Diff（textDiff）、分宿主品牌规范（brandRules）、Citation 协议、选区类型（text/visual）、模型模糊搜索与工具契约
-│   ├── server/              # 本地 HTTPS Hub、多模型网关、联网检索/抓取（webTools）、Python 沙盒、MCP 客户端、`.media` 附件外置会话存储、原生目录选择、SSE 选区与聚焦桥接、Word 表格原位排版 COM（wordTableCom）、Office 媒体提取/COM 幻灯片与无损裁剪及 PPT 合成引擎
-│   └── addin/               # Office.js 任务窗格（React + Vite，Word/Excel/PPT 适配器、剪贴板图片粘贴与交互式缩放预览、Mermaid/SVG 图表渲染、图像白边检测与裁剪、`/` & `@` 自动补全、内联引用输入框、工具差异预览、历史抽屉与托盘组件）
+│   ├── shared/              # 共享类型定义、细粒度文本 Diff（textDiff）、分宿主品牌规范（brandRules）、内置技能、Citation 协议、选区类型（text/visual）、模型模糊搜索与工具契约
+│   ├── server/              # 本地 HTTPS Hub、多模型网关、联网检索/抓取（webTools）、Python 沙盒、MCP 客户端、`.media` 附件外置会话存储、原生目录选择、SSE 选区与聚焦桥接、Word 表格原位排版 COM（wordTableCom）、Office 媒体提取/COM 无损裁剪与 PPT 合成引擎、Acrobat COM / PyMuPDF Worker（scripts/pdf_worker.py）与 PDF 快照回滚引擎
+│   └── addin/               # Office.js 与 PDF 任务窗格（React + Vite，Word/Excel/PPT/PDF 适配器、剪贴板图片粘贴与交互式缩放预览、Mermaid/SVG 图表渲染、图像白边检测与裁剪、`/` & `@` 自动补全、内联引用输入框、工具差异预览、历史抽屉与托盘组件）
 ├── native/
-│   └── windows-bubble/      # 原生 Windows 悬浮气泡伴侣源码（C# / WPF）与构建脚本
+│   ├── windows-bubble/      # 原生 Windows 悬浮气泡伴侣源码（C# / WPF，覆盖 Word/Excel/PPT/Acrobat）与构建脚本
+│   └── windows-pdf-sidebar/ # Adobe Acrobat PDF 贴靠侧边栏伴侣源码（C# / WPF，Ctrl+Alt+G 与右侧悬浮把手）与构建脚本
 ├── manifests/               # 生成的三端 Manifest 与 catalog/ 受信任目录副本
 └── scripts/                 # 一键部署、守护自启、受信任目录安装与开发脚本
 ```
 
 ---
 
-## 快速上手（Windows Microsoft 365 桌面版）
+## 快速上手（Windows Microsoft 365 桌面版 & Adobe Acrobat PDF）
 
 ### 1. 首次一键安装与注册（仅需执行一次）
 
@@ -98,7 +105,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup-windows.ps1
 该脚本会自动完成：
 1. 安装本机受信任 HTTPS 开发证书（首次会弹出 Windows 证书信任提示，点「是」即可）
 2. 生成高清 PNG 图标与三端合一 XML Manifest（`manifests/manifest.all.xml`，同步输出至 `manifests/catalog/manifest.all.xml`）
-3. 编译 `shared` / `server` / `addin` 与原生悬浮气泡伴侣（`GeminiOfficeBubble.exe`）
+3. 编译 `shared` / `server` / `addin`、原生悬浮气泡伴侣（`GeminiOfficeBubble.exe`）与 Adobe Acrobat PDF 贴靠侧边栏伴侣（`GeminiPdfSidebar.exe`）
 4. 将插件注册到本机 Microsoft 365 桌面版加载项目录
 
 ### 2. 开启无黑框开机自启动后台服务（推荐，配置一次永久免手动启动）
@@ -107,11 +114,12 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup-windows.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\autostart-windows.ps1 -Action Install
 ```
 
-执行后守护进程会在后台静默拉起本地 Hub 与原生悬浮气泡伴侣（无命令行黑框，自动崩溃重启）：
+执行后守护进程会在后台静默拉起本地 Hub、原生悬浮气泡伴侣与 Adobe PDF 侧边栏伴侣（无命令行黑框，自动崩溃重启）：
 - Hub 日志：`%USERPROFILE%\.gemini-office\logs\hub.log`
 - 悬浮气泡日志：`%USERPROFILE%\.gemini-office\logs\bubble.log`
+- PDF 侧边栏日志：`%USERPROFILE%\.gemini-office\logs\pdf-sidebar.log`
 
-以后每次开机打开 Word / Excel / PowerPoint 即可直接使用！
+以后每次开机打开 Word / Excel / PowerPoint / Adobe Acrobat 即可直接使用！
 
 常用管理命令：
 ```powershell
@@ -139,6 +147,19 @@ powershell -ExecutionPolicy Bypass -File .\scripts\autostart-windows.ps1 -Action
    - 按需在「网络」切换联网搜索引擎（`auto / gemini / tavily / exa / duckduckgo`），在「品牌与文档规范」配置分宿主规则，在「自定义技能」添加 `/` 快捷命令，或在「扩展能力」启用本地 Python 沙盒与接入外部 MCP 服务
    - 如需更改历史对话保存位置，可在「会话存储 → 存储目录」点击右侧文件夹图标选择本机目录
 
+### 4. 在 Adobe Acrobat PDF 中使用
+
+1. **准备依赖**：安装 Windows 桌面完整版 **Adobe Acrobat** 与 **Microsoft Edge**（或 Chrome），并在本机 Python 环境中安装 **PyMuPDF**（可选安装 Pillow 以增强图片检测）：
+   ```powershell
+   pip install pymupdf
+   ```
+   （如使用虚拟环境或自定义 Python 路径，可在「设置 → 扩展能力 → Python 解释器路径」中指定）
+2. **启动伴侣**：若已按上文配置开机自启后台服务，`GeminiPdfSidebar.exe` 会自动常驻后台；如需手动启动，可运行：
+   ```powershell
+   npm run start:pdf
+   ```
+3. **展开侧边栏与划词交互**：在 Adobe Acrobat 中打开任意本地 PDF 文档后，点击窗口右侧悬浮 **「AI」把手** 或按全局快捷键 **`Ctrl+Alt+G`** 展开/收起并排停靠侧边栏；在文档中左键划选文字后弹出悬浮气泡，支持 **引用 / 评论 / 提问**，并与 Word / Excel / PowerPoint 共享历史、模型配置与跨应用工作区。
+
 ---
 
 ## 常用开发与排错命令
@@ -156,8 +177,12 @@ npm run sideload:ppt
 npm run manifests:generate
 npm run manifests:validate
 
-# 单独编译原生 Windows 悬浮气泡伴侣（输出至 native/windows-bubble/bin/，已被 .gitignore 忽略）
+# 单独编译原生 Windows 悬浮气泡伴侣 / Adobe PDF 侧边栏伴侣
 npm run build:bubble
+npm run build:pdf-sidebar
+
+# 一键启动 Adobe Acrobat PDF 贴靠侧边栏（自动确保后台 Hub 运行）
+npm run start:pdf
 
 # 全仓类型检查、构建与单元测试
 npm run typecheck
@@ -170,7 +195,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup-windows.ps1 -Unregister
 
 ### 浏览器独立预览（无需打开 Office）
 
-启动服务后，可直接在 Chrome / Edge 访问 `https://localhost:3443/taskpane.html` 调试设置、模型拉取与聊天界面。
+启动服务后，可直接在 Chrome / Edge 访问 `https://localhost:3443/taskpane.html`（或访问 `https://localhost:3443/taskpane.html?host=pdf` 预览 PDF 宿主模式）调试设置、模型拉取与聊天界面。
 
 ### 若顶部「开始」选项卡未显示按钮（受信任共享文件夹目录）
 
@@ -200,9 +225,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-trusted-catalog.ps1 -
 
 | 路径 | 包名 | 版本 | 说明 |
 | --- | --- | --- | --- |
-| `packages/addin` | `@gemini-office/addin` | `0.1.0` | Office.js 任务窗格（React + Vite，Word/Excel/PPT 适配器、图像白边检测与裁剪、内联引用输入框、历史抽屉与托盘组件） |
-| `packages/server` | `@gemini-office/server` | `0.1.0` | 本地 HTTPS Hub、多模型网关、会话历史存储、原生目录选择、SSE 选区桥接、Office 媒体提取/COM 无损裁剪与 PPT 合成引擎 |
-| `packages/shared` | `@gemini-office/shared` | `0.1.0` | 共享类型定义、Citation 协议、模型模糊搜索与工具契约 |
+| `packages/addin` | `@gemini-office/addin` | `0.1.0` | Office.js 与 PDF 任务窗格（React + Vite，Word/Excel/PPT/PDF 适配器、图像裁剪与缩放预览、Mermaid/SVG 渲染、内联引用输入框、工具差异预览、历史抽屉与托盘组件） |
+| `packages/server` | `@gemini-office/server` | `0.1.0` | 本地 HTTPS Hub、多模型网关、联网检索/抓取、Python 沙盒、MCP 客户端、会话历史存储、原生目录选择、SSE 选区桥接、Office COM/PPT 合成与 Adobe PDF/PyMuPDF 引擎 |
+| `packages/shared` | `@gemini-office/shared` | `0.1.0` | 共享类型定义、细粒度文本 Diff（textDiff）、分宿主品牌规范（brandRules）、Citation 协议、模型模糊搜索与工具契约 |
 
 ### 可用 npm 脚本
 
@@ -210,6 +235,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-trusted-catalog.ps1 -
 | --- | --- |
 | `npm run build` | 按顺序编译 `shared`、`server` 与 `addin` |
 | `npm run build:bubble` | 编译原生 Windows 悬浮气泡伴侣 |
+| `npm run build:pdf-sidebar` | 编译原生 Windows Adobe Acrobat PDF 贴靠侧边栏伴侣 |
+| `npm run start:pdf` | 一键启动 Adobe Acrobat PDF 贴靠侧边栏伴侣（自动确保后台 Hub 运行） |
 | `npm run typecheck` | 全仓 TypeScript 类型检查 |
 | `npm run test` | 运行 `shared` 与 `server` 单元测试 |
 | `npm run dev` | 启动热更新开发模式（Vite HTTPS + Node API） |
@@ -238,5 +265,6 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-trusted-catalog.ps1 -
 | `scripts/launch-hidden.vbs` | Windows 静默无窗口启动辅助脚本 |
 | `scripts/setup-windows.ps1` | Windows 首次一键安装、编译与注册脚本 |
 | `scripts/start-office-hub.ps1` | 前台调试启动本地 Hub 与悬浮气泡 |
+| `scripts/start-pdf-sidebar.ps1` | 一键启动 Adobe Acrobat PDF 贴靠侧边栏伴侣 |
 | `scripts/update-readme.mjs` | 自动同步 README 项目索引区块的脚本 |
 <!-- AUTO:PROJECT_INDEX_END -->

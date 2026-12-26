@@ -52,6 +52,13 @@ function HostBadge({ host }: { host: OfficeHostType }) {
       </span>
     );
   }
+  if (host === 'pdf') {
+    return (
+      <span className="inline-flex items-center gap-0.5 px-1.5 py-px rounded text-[11px] bg-violet-50 text-black border border-violet-200 shrink-0">
+        <FileText className="w-3 h-3 text-violet-600" /> PDF
+      </span>
+    );
+  }
   return (
     <span className="inline-flex items-center px-1.5 py-px rounded text-[11px] bg-slate-100 text-slate-700 shrink-0">
       浏览器

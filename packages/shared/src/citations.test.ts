@@ -2,13 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseCitations } from './citations.js';
 
-test('parseCitations extracts Word, Excel, and PowerPoint clickable references', () => {
+test('parseCitations extracts Word, Excel, PowerPoint, and PDF clickable references', () => {
   const input =
-    '风险位于 [[word:p:4|第5段违约条款]]，相关测算见 [[excel:Summary!B2:D12]]，并将在 [[ppt:slide:3|第3页汇报]] 中展示。';
+    '风险位于 [[word:p:4|第5段违约条款]]，相关测算见 [[excel:Summary!B2:D12]]，并将在 [[ppt:slide:3|第3页汇报]] 与 [[pdf:page:5|第5页]] / [[pdf:page:12:违约金|第12页违约金]] / [[pdf:p:2]] 中展示。';
   const segments = parseCitations(input);
 
   const citations = segments.filter((s) => s.type === 'citation');
-  assert.equal(citations.length, 3);
+  assert.equal(citations.length, 6);
 
   assert.deepEqual(citations[0]?.target, {
     host: 'word',
@@ -30,6 +30,30 @@ test('parseCitations extracts Word, Excel, and PowerPoint clickable references',
     slideIndex: 3,
     shapeId: undefined,
     label: '第3页汇报',
+  });
+
+  assert.deepEqual(citations[3]?.target, {
+    host: 'pdf',
+    kind: 'page',
+    page: 5,
+    search: undefined,
+    label: '第5页',
+  });
+
+  assert.deepEqual(citations[4]?.target, {
+    host: 'pdf',
+    kind: 'page',
+    page: 12,
+    search: '违约金',
+    label: '第12页违约金',
+  });
+
+  assert.deepEqual(citations[5]?.target, {
+    host: 'pdf',
+    kind: 'page',
+    page: 2,
+    search: undefined,
+    label: '第 2 页',
   });
 });
 

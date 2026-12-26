@@ -4,13 +4,14 @@ export type CitationTarget =
   | { host: 'word'; kind: 'paragraph'; index: number; label: string }
   | { host: 'word'; kind: 'search'; query: string; label: string }
   | { host: 'excel'; kind: 'range'; address: string; label: string }
-  | { host: 'powerpoint'; kind: 'slide'; slideIndex: number; shapeId?: string; label: string };
+  | { host: 'powerpoint'; kind: 'slide'; slideIndex: number; shapeId?: string; label: string }
+  | { host: 'pdf'; kind: 'page'; page: number; search?: string; label: string };
 
 export type ParsedSegment =
   | { type: 'text'; text: string }
   | { type: 'citation'; raw: string; target: CitationTarget };
 
-const CITATION_REGEX = /\[\[(word|excel|ppt):([^\]|]+)(?:\|([^\]]+))?\]\]/g;
+const CITATION_REGEX = /\[\[(word|excel|ppt|pdf):([^\]|]+)(?:\|([^\]]+))?\]\]/g;
 
 /**
  * Parses structured clickable citation tokens emitted by the model:
@@ -18,6 +19,7 @@ const CITATION_REGEX = /\[\[(word|excel|ppt):([^\]|]+)(?:\|([^\]]+))?\]\]/g;
  * - [[word:search:违约责任|违约责任条款]]
  * - [[excel:Sheet1!B4:D10|Q4收入]]
  * - [[ppt:slide:3|第3页]] or [[ppt:slide:3:shape-1|第3页标题]]
+ * - [[pdf:page:3|第3页]] or [[pdf:page:3:关键词|第3页·关键词]]
  */
 export function parseCitations(input: string): ParsedSegment[] {
   const segments: ParsedSegment[] = [];
@@ -112,6 +114,31 @@ function parseSingleCitation(
     return null;
   }
 
+  if (hostToken === 'pdf') {
+    let rest = '';
+    if (locator.startsWith('page:')) {
+      rest = locator.slice(5);
+    } else if (locator.startsWith('p:')) {
+      rest = locator.slice(2);
+    } else {
+      return null;
+    }
+    const colonIdx = rest.indexOf(':');
+    const pageToken = colonIdx >= 0 ? rest.slice(0, colonIdx) : rest;
+    const search = colonIdx >= 0 ? rest.slice(colonIdx + 1).trim() || undefined : undefined;
+    const pageNum = Number.parseInt(pageToken, 10);
+    if (Number.isFinite(pageNum) && pageNum >= 1) {
+      return {
+        host: 'pdf',
+        kind: 'page',
+        page: pageNum,
+        search,
+        label: customLabel || (search ? `第 ${pageNum} 页·${search.slice(0, 12)}` : `第 ${pageNum} 页`),
+      };
+    }
+    return null;
+  }
+
   return null;
 }
 
@@ -127,6 +154,12 @@ export function getCitationInstructionForHost(host: OfficeHostType): string {
       return '引用具体单元格或区域时，请使用可点击引用格式：`[[excel:Sheet1!B4:D10]]` 或 `[[excel:Sheet1!B4:D10|标签]]`。';
     case 'powerpoint':
       return '引用具体幻灯片时，请使用可点击引用格式：`[[ppt:slide:3|第3页]]`（页码从 1 开始）。';
+    case 'pdf':
+      return [
+        '引用 PDF 具体页码或原文位置时，请使用可点击引用格式：',
+        '- 按页码定位：`[[pdf:page:3|第3页]]`（页码从 1 开始）',
+        '- 按页码 + 关键词定位：`[[pdf:page:3:原文精确短语|第3页·关键词]]`',
+      ].join('\n');
     default:
       return '';
   }

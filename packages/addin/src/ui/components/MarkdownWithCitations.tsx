@@ -26,6 +26,7 @@ function injectCitationLinks(markdown: string): string {
 function CitationIcon({ host }: { host: CitationTarget['host'] }) {
   if (host === 'word') return <FileText className="w-3 h-3 shrink-0" />;
   if (host === 'excel') return <Table2 className="w-3 h-3 shrink-0" />;
+  if (host === 'pdf') return <FileText className="w-3 h-3 shrink-0 text-violet-600" />;
   return <Presentation className="w-3 h-3 shrink-0" />;
 }
 
@@ -50,7 +51,9 @@ export const MarkdownWithCitations: React.FC<MarkdownWithCitationsProps> = ({
                     ? 'bg-emerald-50 text-black border-emerald-300 hover:bg-emerald-100'
                     : target.host === 'powerpoint'
                       ? 'bg-orange-50 text-black border-orange-300 hover:bg-orange-100'
-                      : 'bg-blue-50 text-black border-blue-300 hover:bg-blue-100';
+                      : target.host === 'pdf'
+                        ? 'bg-violet-50 text-black border-violet-300 hover:bg-violet-100'
+                        : 'bg-blue-50 text-black border-blue-300 hover:bg-blue-100';
 
                 return (
                   <button

@@ -164,7 +164,7 @@ export const PendingCommentsTray: React.FC<PendingCommentsTrayProps> = ({
             const quoteExpanded = Boolean(expandedQuotes[item.id]);
             const canLocate =
               Boolean(onLocateComment) &&
-              (item.host === 'word' || item.host === 'excel');
+              (item.host === 'word' || item.host === 'excel' || item.host === 'pdf');
 
             return (
               <div key={item.id} className="px-2.5 py-2 space-y-1.5">

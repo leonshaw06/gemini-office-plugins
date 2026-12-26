@@ -1,4 +1,4 @@
-export type OfficeHostType = 'word' | 'excel' | 'powerpoint' | 'browser';
+export type OfficeHostType = 'word' | 'excel' | 'powerpoint' | 'pdf' | 'browser';
 
 export type PermissionMode = 'ask' | 'review' | 'auto';
 
@@ -47,7 +47,7 @@ export interface ProviderProfilePublic extends Omit<ProviderProfile, 'apiKey'> {
   apiKeyMasked: string;
 }
 
-export type BrandRuleCategory = 'common' | 'word' | 'excel' | 'powerpoint';
+export type BrandRuleCategory = 'common' | 'word' | 'excel' | 'powerpoint' | 'pdf';
 
 export interface BrandRuleItem {
   id: string;

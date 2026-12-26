@@ -74,6 +74,7 @@ const BRAND_RULE_BADGE_CLASS: Record<BrandRuleCategory, string> = {
   word: 'bg-blue-50 text-blue-700 border-blue-200',
   excel: 'bg-emerald-50 text-emerald-700 border-emerald-200',
   powerpoint: 'bg-amber-50 text-amber-700 border-amber-200',
+  pdf: 'bg-violet-50 text-violet-700 border-violet-200',
 };
 
 const MAX_PROMPT_HEIGHT_PX = 160;
@@ -1976,6 +1977,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
                       <option value="word">Word</option>
                       <option value="excel">Excel</option>
                       <option value="powerpoint">PPT</option>
+                      <option value="pdf">PDF</option>
                     </select>
                   </div>
                   <textarea

@@ -29,6 +29,7 @@ test('formatBrandRulesForHost respects master switch, item toggles, and host cat
     { id: 'r2', category: 'word', text: '合同必须写明整改期', enabled: true },
     { id: 'r3', category: 'excel', text: '金额列使用千分位', enabled: true },
     { id: 'r4', category: 'powerpoint', text: 'PPT 默认微软雅黑\n标题结论先行', enabled: true },
+    { id: 'r4b', category: 'pdf', text: 'PDF 批注统一使用中文', enabled: true },
     { id: 'r5', category: 'common', text: '已停用规范', enabled: false },
     { id: 'r6', category: 'word', text: '   ', enabled: true },
   ];
@@ -51,6 +52,11 @@ test('formatBrandRulesForHost respects master switch, item toggles, and host cat
   assert.equal(
     formatBrandRulesForHost({ brandRulesEnabled: true, brandRules: rules }, 'excel'),
     '- [通用] 数字保留两位小数\n- [Excel] 金额列使用千分位',
+  );
+
+  assert.equal(
+    formatBrandRulesForHost({ brandRulesEnabled: true, brandRules: rules }, 'pdf'),
+    '- [通用] 数字保留两位小数\n- [PDF] PDF 批注统一使用中文',
   );
 
   assert.equal(

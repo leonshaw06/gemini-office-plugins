@@ -35,6 +35,10 @@ if (-not $SkipBuild) {
   if (Test-Path $bubbleBuildScript) {
     & $bubbleBuildScript
   }
+  $pdfSidebarBuildScript = Join-Path $RootDir 'native\windows-pdf-sidebar\build-windows.ps1'
+  if (Test-Path $pdfSidebarBuildScript) {
+    & $pdfSidebarBuildScript
+  }
 }
 
 $manifestFile = Join-Path $RootDir "manifests\manifest.$Target.xml"

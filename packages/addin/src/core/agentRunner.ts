@@ -83,8 +83,13 @@ function buildSystemPrompt(opts: {
     opts.adapter.host,
   );
 
+  const hostIntro =
+    opts.adapter.host === 'pdf'
+      ? `你是贴靠在 ${opts.adapter.displayName} 侧边栏中的专业 AI 文档代理（Gemini Office）。`
+      : `你是嵌入在 Microsoft ${opts.adapter.displayName} 侧边栏中的专业 AI 办公代理（Gemini Office）。`;
+
   return [
-    `你是嵌入在 Microsoft ${opts.adapter.displayName} 侧边栏中的专业 AI 办公代理（Gemini Office）。`,
+    hostIntro,
     '## 核心行为准则',
     '1. **先探查后操作**：修改文档前必须先通过读类工具核实当前结构、选区、样式或公式，严禁盲猜位置或凭空编造数据。',
     '2. **精准克制、保格式**：优先做最小必要修改，尊重原有标题样式、编号体系、单元格公式依赖或 PPT 母版主题。',
@@ -129,7 +134,8 @@ function formatQuoteLocationForWire(q: PendingQuoteItem): string {
       source.startsWith('word:inline:') ||
       source.startsWith('word:shape:') ||
       source.startsWith('excel:visual:') ||
-      source.startsWith('ppt:slide:')) &&
+      source.startsWith('ppt:slide:') ||
+      source.startsWith('pdf:page:')) &&
     !label.includes(source);
   if (label && hasStructuredSource) {
     return `${label} | 定位: ${source}`;

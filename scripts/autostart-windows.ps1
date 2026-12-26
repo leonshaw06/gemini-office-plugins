@@ -42,7 +42,7 @@ function Stop-HubService {
     $stopped++
   }
 
-  Get-Process -Name 'GeminiOfficeBubble' -ErrorAction SilentlyContinue | ForEach-Object {
+  Get-Process -Name 'GeminiOfficeBubble','GeminiPdfSidebar' -ErrorAction SilentlyContinue | ForEach-Object {
     Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
     $stopped++
   }
@@ -68,6 +68,8 @@ function Start-HubService {
   $addinHtml = Join-Path $RootDir 'packages\addin\dist\taskpane.html'
   $bubbleExe = Join-Path $RootDir 'native\windows-bubble\bin\GeminiOfficeBubble.exe'
   $bubbleBuildScript = Join-Path $RootDir 'native\windows-bubble\build-windows.ps1'
+  $pdfSidebarExe = Join-Path $RootDir 'native\windows-pdf-sidebar\bin\GeminiPdfSidebar.exe'
+  $pdfSidebarBuildScript = Join-Path $RootDir 'native\windows-pdf-sidebar\build-windows.ps1'
   if (-not (Test-Path $serverEntry) -or -not (Test-Path $addinHtml)) {
     Write-Host '[Gemini Office] 正在构建服务端与前端...' -ForegroundColor Yellow
     npm run build
@@ -75,6 +77,10 @@ function Start-HubService {
   if ((-not (Test-Path $bubbleExe)) -and (Test-Path $bubbleBuildScript)) {
     Write-Host '[Gemini Office] 正在编译原生悬浮气泡伴侣...' -ForegroundColor Yellow
     & $bubbleBuildScript -Quiet
+  }
+  if ((-not (Test-Path $pdfSidebarExe)) -and (Test-Path $pdfSidebarBuildScript)) {
+    Write-Host '[Gemini Office] 正在编译 Adobe PDF 侧边栏伴侣...' -ForegroundColor Yellow
+    & $pdfSidebarBuildScript -Quiet
   }
 
   $certPath = Join-Path $env:USERPROFILE '.office-addin-dev-certs\localhost.crt'
@@ -145,11 +151,13 @@ switch ($Action) {
     $healthy = Test-HubHealth
     $procs = @(Get-HubNodeProcesses)
     $bubbleProcs = @(Get-Process -Name 'GeminiOfficeBubble' -ErrorAction SilentlyContinue)
+    $pdfSidebarProcs = @(Get-Process -Name 'GeminiPdfSidebar' -ErrorAction SilentlyContinue)
     Write-Host '=== Gemini Office 后台服务状态 ===' -ForegroundColor Cyan
     Write-Host ("  开机自启动: " + ($(if ($autoItem) { '已启用' } else { '未启用' })))
     Write-Host ("  服务健康状态: " + ($(if ($healthy) { '运行中 (https://localhost:3443)' } else { '未运行' })))
     Write-Host ("  后台进程数: " + $procs.Count)
     Write-Host ("  悬浮气泡伴侣: " + ($(if ($bubbleProcs.Count -gt 0) { "运行中 (PID $($bubbleProcs[0].Id))" } else { '未运行' })))
+    Write-Host ("  PDF 侧边栏伴侣: " + ($(if ($pdfSidebarProcs.Count -gt 0) { "运行中 (PID $($pdfSidebarProcs[0].Id))" } else { '未运行' })))
     Write-Host ("  日志文件: " + $LogFile)
   }
 }

@@ -14,6 +14,7 @@ import type {
   SelectionBoundsPt,
   SelectionKind,
   SelectionProbeEvent,
+  SelectionStateSnapshot,
   SelectionSyncReason,
   StreamEvent,
   UIMessage,
@@ -1069,5 +1070,203 @@ export function subscribeBubbleActions(
     } catch {
       // ignore close errors
     }
+  };
+}
+
+// ============================================================================
+// Adobe Acrobat PDF Companion API Client
+// ============================================================================
+
+export interface PdfActiveDocResponse {
+  ok: boolean;
+  unsupported?: boolean;
+  acrobatRunning: boolean;
+  hasActiveDoc: boolean;
+  title?: string;
+  fileName?: string;
+  filePath?: string;
+  pageCount?: number;
+  currentPage?: number;
+  dirty?: boolean;
+  openDocCount?: number;
+  error?: string;
+}
+
+export interface PdfStatusResponse {
+  ok: boolean;
+  pymupdfVersion?: string;
+  pythonVersion?: string;
+  hasPillow?: boolean;
+  availableFonts?: string[];
+  error?: string;
+}
+
+export interface PdfAnnotationInput {
+  kind: 'highlight' | 'underline' | 'squiggly' | 'strikeout' | 'note' | 'replace' | 'freetext';
+  page: number;
+  searchText?: string;
+  comment?: string;
+  replacementText?: string;
+  color?: string;
+  author?: string;
+  subject?: string;
+  occurrence?: number;
+  rect?: [number, number, number, number];
+  fontSize?: number;
+}
+
+export interface PdfBodyTextEditInput {
+  page: number;
+  operation?: 'replace' | 'delete' | 'insert';
+  searchText?: string;
+  newText?: string;
+  occurrence?: number;
+  allOccurrences?: boolean;
+  rect?: [number, number, number, number];
+  position?: 'above' | 'below' | 'right';
+  mode?: 'auto' | 'inline' | 'block';
+  fontSize?: number;
+  color?: string;
+  fontFamily?: string;
+  align?: 'left' | 'center' | 'right' | 'justify';
+  allowShrinkToFit?: boolean;
+}
+
+export async function fetchCurrentSelection(): Promise<SelectionStateSnapshot | null> {
+  try {
+    const res = await fetch('/api/selection');
+    if (!res.ok) return null;
+    const data = (await res.json()) as { ok?: boolean; selection?: SelectionStateSnapshot | null };
+    return data.selection || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getPdfStatusApi(): Promise<PdfStatusResponse> {
+  const res = await fetch('/api/pdf/status');
+  return (await res.json()) as PdfStatusResponse;
+}
+
+export async function getPdfActiveDocApi(): Promise<PdfActiveDocResponse> {
+  const res = await fetch('/api/pdf/active');
+  return (await res.json()) as PdfActiveDocResponse;
+}
+
+export async function navigatePdfPageApi(payload: {
+  filePath?: string;
+  page: number;
+  searchText?: string;
+}): Promise<{ ok: boolean; page?: number; foundSearch?: boolean; error?: string }> {
+  const res = await fetch('/api/pdf/navigate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return (await res.json()) as { ok: boolean; page?: number; foundSearch?: boolean; error?: string };
+}
+
+async function postPdfJson(
+  url: string,
+  payload: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return (await res.json()) as Record<string, unknown>;
+}
+
+export const getPdfOutlineApi = (filePath?: string) =>
+  postPdfJson('/api/pdf/outline', { filePath });
+
+export const readPdfPagesApi = (payload: {
+  filePath?: string;
+  startPage?: number;
+  endPage?: number;
+  includeBlocks?: boolean;
+}) => postPdfJson('/api/pdf/read-pages', payload);
+
+export const searchPdfTextApi = (payload: {
+  filePath?: string;
+  query: string;
+  startPage?: number;
+  endPage?: number;
+  maxMatches?: number;
+}) => postPdfJson('/api/pdf/search', payload);
+
+export const readPdfAnnotationsApi = (payload: {
+  filePath?: string;
+  startPage?: number;
+  endPage?: number;
+  author?: string;
+}) => postPdfJson('/api/pdf/annotations/read', payload);
+
+export const addPdfAnnotationsApi = (payload: {
+  filePath?: string;
+  annotations: PdfAnnotationInput[];
+  author?: string;
+}) => postPdfJson('/api/pdf/annotations/add', payload);
+
+export const deletePdfAnnotationsApi = (payload: {
+  filePath?: string;
+  annotIds?: string[];
+  page?: number;
+  author?: string;
+}) => postPdfJson('/api/pdf/annotations/delete', payload);
+
+export const editPdfBodyTextApi = (payload: {
+  filePath?: string;
+  edits: PdfBodyTextEditInput[];
+}) => postPdfJson('/api/pdf/edit-body-text', payload);
+
+export const renderPdfPageApi = (payload: {
+  filePath?: string;
+  page?: number;
+  dpi?: number;
+  rect?: [number, number, number, number];
+  cropNormalized?: { x: number; y: number; w: number; h: number };
+}) => postPdfJson('/api/pdf/render-page', payload);
+
+export const extractPdfTablesApi = (payload: {
+  filePath?: string;
+  startPage?: number;
+  endPage?: number;
+}) => postPdfJson('/api/pdf/extract-tables', payload);
+
+export const insertPdfImageApi = (payload: {
+  filePath?: string;
+  page?: number;
+  newPage?: boolean;
+  imageBase64: string;
+  mimeType?: string;
+  rect?: [number, number, number, number];
+}) => postPdfJson('/api/pdf/insert-image', payload);
+
+export const managePdfPagesApi = (payload: {
+  filePath?: string;
+  action: 'rotate' | 'delete_pages' | 'extract_pages' | 'save_copy';
+  pages?: number[];
+  angle?: number;
+  outputPath?: string;
+}) => postPdfJson('/api/pdf/manage-pages', payload);
+
+export async function restorePdfSnapshotApi(snapshotId: string): Promise<{
+  ok: boolean;
+  reloaded?: boolean;
+  reopenedPage?: number;
+  error?: string;
+}> {
+  const res = await fetch('/api/pdf/restore-snapshot', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotId }),
+  });
+  return (await res.json()) as {
+    ok: boolean;
+    reloaded?: boolean;
+    reopenedPage?: number;
+    error?: string;
   };
 }

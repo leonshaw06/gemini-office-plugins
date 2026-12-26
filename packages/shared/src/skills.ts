@@ -88,6 +88,44 @@ export const BUILTIN_SKILLS: PromptSkill[] = [
       '请先读取整份演示文稿的大纲与关键页面内容，梳理整体叙事逻辑，指出过渡生硬之处，并可按我的要求为各页生成自然口语化的演讲备注与时间分配建议。',
   },
 
+  // PDF skills
+  {
+    id: 'pdf-review-annotate',
+    host: 'pdf',
+    name: '全文审阅 + 批注/替换建议',
+    description: '通读 PDF 条款与重点段落，添加高亮、批注便签及红线替换建议',
+    recommendedMode: 'review',
+    prompt:
+      '请先调用 pdf_get_outline 和 pdf_read_pages 阅读当前 PDF 的结构与核心内容，识别关键风险、错误表述或可优化处。使用 pdf_add_annotations 批量添加批注（重点用 highlight，解释用 note，明确修改建议用 replace 并提供准确的 searchText 和 replacementText）；最后输出带页码引用 [[pdf:page:N|第N页]] 的审查摘要。',
+  },
+  {
+    id: 'pdf-edit-body',
+    host: 'pdf',
+    name: '精准直接修改 PDF 正文',
+    description: '原位擦除并重绘指定文字（保留底图与表格线），自动回传预览图复核',
+    recommendedMode: 'review',
+    prompt:
+      '请先用 pdf_search_text 或 pdf_read_pages（includeBlocks: true）精准核实目标文字、所在页码与上下文；再调用 pdf_edit_body_text 执行最小必要修改（保留原有字号、颜色与表格线）。修改完成后务必检查工具返回的局部视觉预览图，确认无重叠、乱码或截断后再向我汇报。',
+  },
+  {
+    id: 'pdf-summarize-workspace',
+    host: 'pdf',
+    name: '提炼摘要 + 推送共享工作区',
+    description: '总结 PDF 核心要点并存入跨应用工作区，方便在 Word/PPT 复用',
+    recommendedMode: 'auto',
+    prompt:
+      '请先调用 pdf_get_outline 并分页阅读核心章节，提炼结构化执行摘要（核心结论、关键数据、风险与行动项），附带可点击页码引用 [[pdf:page:N|第N页]]，然后调用 workspace_push_artifact 存入跨应用共享工作区，便于在 Word / Excel / PowerPoint 中继续使用。',
+  },
+  {
+    id: 'pdf-extract-tables',
+    host: 'pdf',
+    name: '提取 PDF 表格到工作区',
+    description: '结构化识别 PDF 表格并推送到共享工作区，供 Excel/PPT 引用',
+    recommendedMode: 'ask',
+    prompt:
+      '请调用 pdf_extract_tables 提取指定页（默认当前页或前几页）中的结构化表格，以清晰 Markdown 表格展示并说明页码来源；如需进一步在 Excel 分析或生成 PPT 图表，可调用 workspace_push_artifact 将表格推送至跨应用共享工作区。',
+  },
+
   // Common skill
   {
     id: 'common-workspace-sync',

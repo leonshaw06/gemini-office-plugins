@@ -142,7 +142,7 @@ export interface SaveConfigPatch {
 
 function sanitizeBrandRules(raw: AppConfig['brandRules']): BrandRuleItem[] {
   if (!Array.isArray(raw)) return [];
-  const allowedCategories = new Set<BrandRuleCategory>(['common', 'word', 'excel', 'powerpoint']);
+  const allowedCategories = new Set<BrandRuleCategory>(['common', 'word', 'excel', 'powerpoint', 'pdf']);
   const out: BrandRuleItem[] = [];
   const seen = new Set<string>();
   for (const item of raw.slice(0, 100)) {
@@ -172,7 +172,7 @@ function sanitizeBrandRules(raw: AppConfig['brandRules']): BrandRuleItem[] {
 
 function sanitizeCustomSkills(raw: AppConfig['customSkills']): NonNullable<AppConfig['customSkills']> {
   if (!Array.isArray(raw)) return [];
-  const allowedHosts = new Set(['word', 'excel', 'powerpoint', 'common']);
+  const allowedHosts = new Set(['word', 'excel', 'powerpoint', 'pdf', 'common']);
   const allowedModes = new Set(['ask', 'review', 'auto']);
   const out: NonNullable<AppConfig['customSkills']> = [];
   const seen = new Set<string>();

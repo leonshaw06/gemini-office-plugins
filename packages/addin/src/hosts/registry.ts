@@ -4,8 +4,13 @@ import { BrowserPreviewAdapter } from './browserAdapter';
 import { WordHostAdapter } from './word/wordAdapter';
 import { ExcelHostAdapter } from './excel/excelAdapter';
 import { PowerPointHostAdapter } from './powerpoint/pptAdapter';
+import { PdfHostAdapter } from './pdf/pdfAdapter';
 
 export function resolveHostType(officeHost?: Office.HostType | null): OfficeHostType {
+  if (typeof window !== 'undefined') {
+    const hostParam = new URLSearchParams(window.location.search).get('host')?.toLowerCase();
+    if (hostParam === 'pdf') return 'pdf';
+  }
   if (typeof Office !== 'undefined' && Office.HostType) {
     if (officeHost === Office.HostType.Word) return 'word';
     if (officeHost === Office.HostType.Excel) return 'excel';
@@ -21,6 +26,7 @@ const hostFactories: Partial<Record<OfficeHostType, HostFactory>> = {
   word: () => new WordHostAdapter(),
   excel: () => new ExcelHostAdapter(),
   powerpoint: () => new PowerPointHostAdapter(),
+  pdf: () => new PdfHostAdapter(),
 };
 
 export function registerHostAdapter(host: OfficeHostType, factory: HostFactory): void {

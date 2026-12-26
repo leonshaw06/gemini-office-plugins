@@ -394,6 +394,169 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
     );
   }
 
+  if (request.name === 'pdf_add_annotations') {
+    const items = Array.isArray(a.annotations)
+      ? (a.annotations as Array<{
+          kind?: string;
+          page?: number;
+          searchText?: string;
+          replacementText?: string;
+          comment?: string;
+        }>).slice(0, 8)
+      : [];
+    const kindLabels: Record<string, string> = {
+      highlight: '高亮',
+      underline: '下划线',
+      squiggly: '波浪线',
+      strikeout: '删除线',
+      note: '便签',
+      replace: '替换建议',
+      freetext: '文本框',
+    };
+    return (
+      <div className="space-y-1.5 text-[12px]">
+        <div className="flex flex-wrap items-center gap-1">
+          <Badge tone="amber">PDF 批注</Badge>
+          <Badge tone="blue">{items.length} 条{Array.isArray(a.annotations) && a.annotations.length > 8 ? ` / 共 ${a.annotations.length} 条` : ''}</Badge>
+        </div>
+        <div className="space-y-1 max-h-36 overflow-y-auto">
+          {items.map((it, idx) => (
+            <div key={idx} className="rounded border border-slate-200 bg-slate-50 px-2 py-1 space-y-0.5">
+              <div className="flex items-center gap-1">
+                <Badge tone={it.kind === 'replace' ? 'rose' : 'blue'}>
+                  {kindLabels[String(it.kind || '')] || String(it.kind || '批注')}
+                </Badge>
+                <Badge tone="slate">第 {Number(it.page || 1)} 页</Badge>
+              </div>
+              {it.searchText && (
+                <div className={it.kind === 'replace' ? 'text-rose-800 line-through truncate' : 'text-slate-700 truncate'}>
+                  {it.searchText}
+                </div>
+              )}
+              {it.replacementText && (
+                <div className="text-emerald-900 bg-emerald-50 rounded px-1 truncate">
+                  → {it.replacementText}
+                </div>
+              )}
+              {it.comment && (
+                <div className="text-slate-600 break-words">{it.comment}</div>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  if (request.name === 'pdf_delete_annotations') {
+    const ids = Array.isArray(a.annotIds) ? a.annotIds.map(String) : [];
+    return (
+      <div className="flex flex-wrap items-center gap-1 text-[12px]">
+        <Badge tone="rose">删除 PDF 批注</Badge>
+        {ids.length > 0 && <Badge tone="slate">{ids.length} 条指定 ID</Badge>}
+        {typeof a.page === 'number' && <Badge tone="slate">第 {a.page} 页</Badge>}
+        {typeof a.author === 'string' && a.author && <Badge tone="blue">作者：{a.author}</Badge>}
+      </div>
+    );
+  }
+
+  if (request.name === 'pdf_edit_body_text') {
+    const edits = Array.isArray(a.edits)
+      ? (a.edits as Array<{
+          page?: number;
+          operation?: string;
+          searchText?: string;
+          newText?: string;
+          mode?: string;
+        }>).slice(0, 6)
+      : [];
+    return (
+      <div className="space-y-1.5 text-[12px]">
+        <div className="flex flex-wrap items-center gap-1">
+          <Badge tone="rose">直接修改 PDF 正文</Badge>
+          <Badge tone="emerald">保底图/表格线</Badge>
+          <Badge tone="slate">
+            {edits.length} 处{Array.isArray(a.edits) && a.edits.length > 6 ? ` / 共 ${a.edits.length} 处` : ''}
+          </Badge>
+        </div>
+        <div className="space-y-1.5 max-h-44 overflow-y-auto">
+          {edits.map((ed, idx) => {
+            const op = String(ed.operation || 'replace');
+            const oldText = typeof ed.searchText === 'string' ? ed.searchText : '';
+            const newText = typeof ed.newText === 'string' ? ed.newText : '';
+            const inlineDiff =
+              op === 'replace' && oldText && newText ? computeFineGrainedDiff(oldText, newText) : null;
+            const showInlineDiff =
+              inlineDiff !== null && !inlineDiff.unchanged && !inlineDiff.shouldUseWholeReplace;
+            return (
+              <div key={idx} className="rounded border border-slate-200 bg-slate-50 px-2 py-1 space-y-1">
+                <div className="flex items-center gap-1">
+                  <Badge tone="slate">第 {Number(ed.page || 1)} 页</Badge>
+                  <Badge tone={op === 'delete' ? 'rose' : 'blue'}>{op}</Badge>
+                  {ed.mode && ed.mode !== 'auto' && <Badge tone="slate">{ed.mode}</Badge>}
+                </div>
+                {showInlineDiff ? (
+                  <div className="leading-relaxed break-words">
+                    {inlineDiff.segments.map((seg, sIdx) =>
+                      seg.kind === 'equal' ? (
+                        <React.Fragment key={sIdx}>{seg.text}</React.Fragment>
+                      ) : seg.kind === 'delete' ? (
+                        <del key={sIdx} className="bg-rose-100 text-rose-900 line-through rounded-[2px] px-0.5">
+                          {seg.text}
+                        </del>
+                      ) : (
+                        <ins key={sIdx} className="bg-emerald-100 text-emerald-950 underline rounded-[2px] px-0.5">
+                          {seg.text}
+                        </ins>
+                      ),
+                    )}
+                  </div>
+                ) : (
+                  <>
+                    {oldText && (
+                      <div className="rounded bg-rose-50 border border-rose-200 px-1.5 py-0.5 text-rose-900 line-through break-words">
+                        {oldText}
+                      </div>
+                    )}
+                    {newText && (
+                      <div className="rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-emerald-950 break-words">
+                        {newText}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+
+  if (request.name === 'pdf_manage_pages') {
+    const pages = Array.isArray(a.pages) ? a.pages.join(', ') : '';
+    return (
+      <div className="flex flex-wrap items-center gap-1 text-[12px]">
+        <Badge tone="blue">PDF 页面管理</Badge>
+        <Badge tone="amber">{String(a.action || '')}</Badge>
+        {pages && <Badge tone="slate">页码：{pages}</Badge>}
+        {typeof a.angle === 'number' && <Badge tone="slate">{a.angle}°</Badge>}
+      </div>
+    );
+  }
+
+  if (request.name === 'pdf_insert_image') {
+    return (
+      <div className="flex flex-wrap items-center gap-1 text-[12px]">
+        <Badge tone="emerald">PDF 插图</Badge>
+        <Badge tone="slate">第 {Number(a.page || 1)} 页{a.newPage ? '（新建页）' : ''}</Badge>
+        {typeof a.prompt === 'string' && a.prompt && (
+          <Badge tone="blue">{a.prompt.slice(0, 32)}</Badge>
+        )}
+      </div>
+    );
+  }
+
   if (request.name === 'python_exec') {
     const inputs = Array.isArray(a.inputs)
       ? (a.inputs as Array<{ name?: unknown }>).map((f) => String(f?.name || '')).filter(Boolean)

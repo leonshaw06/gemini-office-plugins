@@ -31,6 +31,7 @@ function canLocateQuote(item: PendingQuoteItem, hasHandler: boolean): boolean {
     return !/^excel:visual:/.test(item.source);
   }
   if (item.host === 'powerpoint' && /^ppt:slide:\d+/.test(item.source)) return true;
+  if (item.host === 'pdf' && /^pdf:page:\d+/.test(item.source)) return true;
   return false;
 }
 

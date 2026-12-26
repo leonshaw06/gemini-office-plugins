@@ -5,6 +5,27 @@
     <meta http-equiv="X-UA-Compatible" content="IE=Edge" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Gemini Office</title>
+    <script>
+      (function () {
+        if (/[?&]host=pdf(?:&|$)/i.test(window.location.search)) {
+          document.title = 'Gemini Office · PDF';
+          var head = document.head;
+          var items = [
+            { rel: 'icon', type: 'image/x-icon', href: '/assets/pdf-sidebar-icon.ico' },
+            { rel: 'icon', type: 'image/png', sizes: '256x256', href: '/assets/pdf-sidebar-icon-256.png' },
+            { rel: 'icon', type: 'image/svg+xml', href: '/assets/pdf-sidebar-icon.svg' },
+          ];
+          for (var i = 0; i < items.length; i++) {
+            var el = document.createElement('link');
+            el.rel = items[i].rel;
+            el.type = items[i].type;
+            if (items[i].sizes) el.sizes = items[i].sizes;
+            el.href = items[i].href;
+            head.appendChild(el);
+          }
+        }
+      })();
+    </script>
     <!-- Office.js official CDN for Microsoft 365 -->
     <script
       type="text/javascript"
