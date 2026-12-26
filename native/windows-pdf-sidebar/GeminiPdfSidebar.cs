@@ -659,6 +659,19 @@ namespace GeminiPdfSidebar
                 }
                 UpdatePillVisual();
                 PositionWindows(true);
+                DockState adoptedState;
+                if (_dockedStates.TryGetValue(acro, out adoptedState) && !adoptedState.WasZoomed)
+                {
+                    Native.RECT work = Native.GetWorkArea(acro);
+                    Native.RECT acroVis = Native.GetVisualRect(acro);
+                    if (acroVis.Left <= work.Left + 12 &&
+                        acroVis.Top <= work.Top + 12 &&
+                        acroVis.Bottom >= work.Bottom - 12 &&
+                        curSb.Right >= work.Right - 20)
+                    {
+                        adoptedState.WasZoomed = true;
+                    }
+                }
                 Logger.Info("Adopted already-visible PDF sidebar window into docked mode.");
             }
         }
@@ -1264,24 +1277,17 @@ namespace GeminiPdfSidebar
 
                 if (st.WasZoomed)
                 {
-                    if (sameMonitor)
+                    if (restoreFocus)
                     {
-                        Native.WINDOWPLACEMENT wp = st.SavedPlacement;
-                        wp.length = Marshal.SizeOf(typeof(Native.WINDOWPLACEMENT));
-                        wp.showCmd = Native.SW_SHOWMAXIMIZED;
-                        Native.SetWindowPlacement(acroHwnd, ref wp);
+                        Native.SetForegroundWindow(acroHwnd);
                     }
-                    else
-                    {
-                        Native.ShowWindow(acroHwnd, Native.SW_MAXIMIZE);
-                    }
+                    // Use ShowWindow(SW_MAXIMIZE) directly instead of SetWindowPlacement so Windows 11 DWM
+                    // smoothly expands from the current docked left rect instead of replaying a bottom-up
+                    // open/restore animation from the old rcNormalPosition.
+                    Native.ShowWindow(acroHwnd, Native.SW_MAXIMIZE);
                     if (!restoreFocus && prevFg != IntPtr.Zero && prevFg != acroHwnd && prevFg != _sidebarHwnd && Native.IsWindow(prevFg))
                     {
                         Native.SetForegroundWindow(prevFg);
-                    }
-                    else if (restoreFocus)
-                    {
-                        Native.SetForegroundWindow(acroHwnd);
                     }
                 }
                 else
@@ -1501,18 +1507,19 @@ namespace GeminiPdfSidebar
             _sidebarExpanded = false;
             _hasAppliedSb = false;
             IntPtr sb = FindSidebarWindow();
-            if (sb != IntPtr.Zero && Native.IsWindowVisible(sb))
+            if (sb != IntPtr.Zero && _lastTopmostState)
             {
-                if (_lastTopmostState)
-                {
-                    Native.SetWindowPos(sb, Native.HWND_NOTOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
-                }
-                Native.ShowWindow(sb, Native.SW_HIDE);
+                Native.SetWindowPos(sb, Native.HWND_NOTOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
             }
             _lastTopmostState = false;
             _lastAppliedPosKey = "";
             _lastZPairKey = "";
+            // Restore/maximize Acrobat first so it expands smoothly right over the vacated slot without flashing the desktop
             RestoreDockedAcrobat(_acroHwnd, true);
+            if (sb != IntPtr.Zero && Native.IsWindowVisible(sb))
+            {
+                Native.ShowWindow(sb, Native.SW_HIDE);
+            }
             UpdatePillVisual();
             PositionWindows(true);
         }
