@@ -1,0 +1,313 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  parseWordOoxmlParagraphs,
+  parseWordRangeOoxml,
+  parseWordSingleParagraphOoxml,
+} from './wordOoxml.js';
+
+function wrapFlatOpc(bodyInnerXml: string, extraParts = ''): string {
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<?mso-application progid="Word.Document"?>
+<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">
+  <pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml">
+    <pkg:xmlData><Relationships/></pkg:xmlData>
+  </pkg:part>
+  ${extraParts}
+  <pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml">
+    <pkg:xmlData>
+      <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                  xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"
+                  xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+        <w:body>
+          ${bodyInnerXml}
+        </w:body>
+      </w:document>
+    </pkg:xmlData>
+  </pkg:part>
+  <pkg:part pkg:name="/word/styles.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml">
+    <pkg:xmlData><w:styles><w:p><w:r><w:t>SHOULD_NOT_BE_PARSED</w:t></w:r></w:p></w:styles></pkg:xmlData>
+  </pkg:part>
+</pkg:package>`;
+}
+
+describe('parseWordSingleParagraphOoxml', () => {
+  it('detects a completely deleted paragraph (including deleted paragraph mark)', () => {
+    const xml = wrapFlatOpc(`
+      <w:p>
+        <w:pPr>
+          <w:rPr>
+            <w:del w:id="1" w:author="User" w:date="2026-12-26T12:00:00Z"/>
+          </w:rPr>
+        </w:pPr>
+        <w:del w:id="2" w:author="User" w:date="2026-12-26T12:00:00Z">
+          <w:r><w:delText>模型训练采用 AdamW 优化器（权重衰减 0.01，β1=0.9），连续 43 轮无提升。</w:delText></w:r>
+        </w:del>
+      </w:p>
+    `);
+
+    const parsed = parseWordSingleParagraphOoxml(xml);
+    assert.ok(parsed);
+    assert.equal(parsed.revisionStatus, 'deleted');
+    assert.equal(parsed.currentText, '');
+    assert.equal(
+      parsed.deletedText,
+      '模型训练采用 AdamW 优化器（权重衰减 0.01，β1=0.9），连续 43 轮无提升。',
+    );
+    assert.equal(parsed.paragraphMarkDeleted, true);
+    assert.equal(parsed.paragraphMarkInserted, false);
+    assert.equal(parsed.hasTextRevisions, true);
+  });
+
+  it('detects a deleted paragraph even when paragraph mark itself is not deleted', () => {
+    const xml = wrapFlatOpc(`
+      <w:p>
+        <w:del w:id="2" w:author="User">
+          <w:r><w:delText>整段正文已被修订删除</w:delText></w:r>
+        </w:del>
+      </w:p>
+    `);
+
+    const parsed = parseWordSingleParagraphOoxml(xml);
+    assert.ok(parsed);
+    assert.equal(parsed.revisionStatus, 'deleted');
+    assert.equal(parsed.currentText, '');
+    assert.equal(parsed.deletedText, '整段正文已被修订删除');
+    assert.equal(parsed.paragraphMarkDeleted, false);
+  });
+
+  it('detects a completely inserted paragraph', () => {
+    const xml = wrapFlatOpc(`
+      <w:p>
+        <w:pPr>
+          <w:rPr><w:ins w:id="5" w:author="User"/></w:rPr>
+        </w:pPr>
+        <w:ins w:id="6" w:author="User">
+          <w:r><w:t>采用梯度裁剪，阈值 0.1，防止梯度爆炸。</w:t></w:r>
+        </w:ins>
+      </w:p>
+    `);
+
+    const parsed = parseWordSingleParagraphOoxml(xml);
+    assert.ok(parsed);
+    assert.equal(parsed.revisionStatus, 'inserted');
+    assert.equal(parsed.currentText, '采用梯度裁剪，阈值 0.1，防止梯度爆炸。');
+    assert.equal(parsed.originalText, '');
+    assert.equal(parsed.insertedText, '采用梯度裁剪，阈值 0.1，防止梯度爆炸。');
+    assert.equal(parsed.deletedText, '');
+    assert.equal(parsed.paragraphMarkInserted, true);
+  });
+
+  it('separates inline deletions and insertions cleanly without concatenating old+new', () => {
+    const xml = wrapFlatOpc(`
+      <w:p>
+        <w:r><w:t>采用 AdamW 优化器（权重衰减 0.01</w:t></w:r>
+        <w:del w:id="1" w:author="A"><w:r><w:delText>，等效L2正则</w:delText></w:r></w:del>
+        <w:r><w:t>），连续 </w:t></w:r>
+        <w:del w:id="2" w:author="A"><w:r><w:delText>43</w:delText></w:r></w:del>
+        <w:ins w:id="3" w:author="A"><w:r><w:t>10</w:t></w:r></w:ins>
+        <w:r><w:t xml:space="preserve"> 轮无提升。</w:t></w:r>
+      </w:p>
+    `);
+
+    const parsed = parseWordSingleParagraphOoxml(xml);
+    assert.ok(parsed);
+    assert.equal(parsed.revisionStatus, 'modified');
+    assert.equal(parsed.currentText, '采用 AdamW 优化器（权重衰减 0.01），连续 10 轮无提升。');
+    assert.equal(
+      parsed.originalText,
+      '采用 AdamW 优化器（权重衰减 0.01，等效L2正则），连续 43 轮无提升。',
+    );
+    assert.deepEqual(parsed.deletedSegments, ['，等效L2正则', '43']);
+    assert.deepEqual(parsed.insertedSegments, ['10']);
+    assert.equal(
+      parsed.annotatedText,
+      '采用 AdamW 优化器（权重衰减 0.01[-，等效L2正则-]），连续 [-43-]{+10+} 轮无提升。',
+    );
+  });
+
+  it('handles nested <w:del> inside <w:ins> (Author B deletes text inserted by Author A)', () => {
+    const xml = wrapFlatOpc(`
+      <w:p>
+        <w:ins w:id="1" w:author="A">
+          <w:r><w:t>保留</w:t></w:r>
+          <w:del w:id="2" w:author="B">
+            <w:r><w:delText>已撤回</w:delText></w:r>
+          </w:del>
+        </w:ins>
+      </w:p>
+    `);
+
+    const parsed = parseWordSingleParagraphOoxml(xml);
+    assert.ok(parsed);
+    assert.equal(parsed.revisionStatus, 'modified');
+    assert.equal(parsed.currentText, '保留');
+    assert.equal(parsed.deletedText, '已撤回');
+    assert.equal(parsed.annotatedText, '{+保留+}[-已撤回-]');
+  });
+
+  it('handles moveFrom and moveTo revisions', () => {
+    const xml = wrapFlatOpc(`
+      <w:p>
+        <w:moveFrom w:id="10" w:author="U">
+          <w:r><w:delText>被移走的整段</w:delText></w:r>
+        </w:moveFrom>
+      </w:p>
+    `);
+
+    const parsed = parseWordSingleParagraphOoxml(xml);
+    assert.ok(parsed);
+    assert.equal(parsed.revisionStatus, 'deleted');
+    assert.equal(parsed.currentText, '');
+    assert.equal(parsed.deletedText, '被移走的整段');
+  });
+
+  it('handles OMML equations inside normal runs and inside <w:del>', () => {
+    const xml = wrapFlatOpc(`
+      <w:p>
+        <w:r><w:t>学习率 </w:t></w:r>
+        <m:oMath><m:r><m:t>η=0.001</m:t></m:r></m:oMath>
+        <w:del w:id="9" w:author="U">
+          <m:oMath><m:r><m:t>, β=0.9</m:t></m:r></m:oMath>
+        </w:del>
+      </w:p>
+    `);
+
+    const parsed = parseWordSingleParagraphOoxml(xml);
+    assert.ok(parsed);
+    assert.equal(parsed.revisionStatus, 'modified');
+    assert.equal(parsed.currentText, '学习率 η=0.001');
+    assert.equal(parsed.deletedText, ', β=0.9');
+  });
+
+  it('skips field instructions, formatting-only change histories, drawings, and mc:Fallback', () => {
+    const xml = wrapFlatOpc(`
+      <w:p>
+        <w:pPr>
+          <w:pPrChange w:id="1" w:author="U">
+            <w:pPr><w:rPr><w:del w:id="99"/></w:rPr></w:pPr>
+          </w:pPrChange>
+        </w:pPr>
+        <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+        <w:r><w:instrText> REF _Ref12345 \\h </w:instrText></w:r>
+        <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+        <w:r><w:t>图 3-1</w:t></w:r>
+        <w:r><w:fldChar w:fldCharType="end"/></w:r>
+        <w:r>
+          <w:rPr><w:rPrChange w:id="2"><w:rPr><w:b/></w:rPr></w:rPrChange></w:rPr>
+          <w:t> 展示了结果 &amp; 对比 &lt;a &gt; b&gt;。</w:t>
+        </w:r>
+        <mc:AlternateContent>
+          <mc:Choice Requires="wps"><w:drawing><w:txbxContent><w:p><w:r><w:t>FLOATING_BOX</w:t></w:r></w:p></w:txbxContent></w:drawing></mc:Choice>
+          <mc:Fallback><w:pict><w:txbxContent><w:p><w:r><w:t>FALLBACK_BOX</w:t></w:r></w:p></w:txbxContent></w:pict></mc:Fallback>
+        </mc:AlternateContent>
+      </w:p>
+    `);
+
+    const parsed = parseWordSingleParagraphOoxml(xml);
+    assert.ok(parsed);
+    assert.equal(parsed.revisionStatus, 'none');
+    assert.equal(parsed.paragraphMarkDeleted, false);
+    assert.equal(parsed.currentText, '图 3-1 展示了结果 & 对比 <a > b>。');
+  });
+
+  it('handles > inside XML attribute values and table-cell trailing empty <w:p/>', () => {
+    const xml = wrapFlatOpc(`
+      <w:tbl>
+        <w:tr>
+          <w:tc>
+            <w:p>
+              <w:del w:id="1" w:author="User -> Reviewer">
+                <w:r><w:delText>旧表项</w:delText></w:r>
+              </w:del>
+              <w:ins w:id="2" w:author="User -> Reviewer">
+                <w:r><w:t>新表项</w:t></w:r>
+              </w:ins>
+            </w:p>
+          </w:tc>
+        </w:tr>
+      </w:tbl>
+      <w:p/>
+    `);
+
+    const parsed = parseWordSingleParagraphOoxml(xml);
+    assert.ok(parsed);
+    assert.equal(parsed.revisionStatus, 'modified');
+    assert.equal(parsed.currentText, '新表项');
+    assert.equal(parsed.deletedText, '旧表项');
+    assert.equal(parsed.annotatedText, '[-旧表项-]{+新表项+}');
+  });
+
+  it('ignores non-document parts like comments.xml or styles.xml', () => {
+    const xml = wrapFlatOpc(
+      `<w:p><w:r><w:t>正文</w:t></w:r></w:p>`,
+      `<pkg:part pkg:name="/word/comments.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml">
+        <pkg:xmlData><w:comments><w:comment><w:p><w:del><w:r><w:delText>批注里删除的字</w:delText></w:r></w:del></w:p></w:comment></w:comments></pkg:xmlData>
+      </pkg:part>`,
+    );
+
+    const paras = parseWordOoxmlParagraphs(xml);
+    assert.equal(paras.length, 1);
+    assert.equal(paras[0]!.currentText, '正文');
+    assert.equal(paras[0]!.revisionStatus, 'none');
+  });
+
+  it('handles dense adjacent numeric revisions without concatenating deleted+inserted digits', () => {
+    const xml = wrapFlatOpc(`
+      <w:p>
+        <w:r><w:t>连续</w:t></w:r>
+        <w:ins w:id="1"><w:r><w:t>10</w:t></w:r></w:ins>
+        <w:del w:id="2"><w:r><w:delText>43</w:delText></w:r></w:del>
+        <w:r><w:t>轮无提升时学习率乘0.</w:t></w:r>
+        <w:ins w:id="3"><w:r><w:t>1</w:t></w:r></w:ins>
+        <w:del w:id="4"><w:r><w:delText>5</w:delText></w:r></w:del>
+        <w:r><w:t>；batch size为</w:t></w:r>
+        <w:del w:id="5"><w:r><w:delText>2</w:delText></w:r></w:del>
+        <w:ins w:id="6"><w:r><w:t>32</w:t></w:r></w:ins>
+        <w:r><w:t>，共训练</w:t></w:r>
+        <w:del w:id="7"><w:r><w:delText>100</w:delText></w:r></w:del>
+        <w:ins w:id="8"><w:r><w:t>50</w:t></w:r></w:ins>
+        <w:r><w:t>个epoch，每</w:t></w:r>
+        <w:ins w:id="9"><w:r><w:t>5</w:t></w:r></w:ins>
+        <w:del w:id="10"><w:r><w:delText>10</w:delText></w:r></w:del>
+        <w:r><w:t>个epoch保存一次。</w:t></w:r>
+      </w:p>
+    `);
+
+    const parsed = parseWordSingleParagraphOoxml(xml);
+    assert.ok(parsed);
+    assert.equal(parsed.revisionStatus, 'modified');
+    assert.equal(
+      parsed.currentText,
+      '连续10轮无提升时学习率乘0.1；batch size为32，共训练50个epoch，每5个epoch保存一次。',
+    );
+    assert.equal(
+      parsed.originalText,
+      '连续43轮无提升时学习率乘0.5；batch size为2，共训练100个epoch，每10个epoch保存一次。',
+    );
+    assert.deepEqual(parsed.deletedSegments, ['43', '5', '2', '100', '10']);
+    assert.deepEqual(parsed.insertedSegments, ['10', '1', '32', '50', '5']);
+    assert.equal(
+      parsed.annotatedText,
+      '连续{+10+}[-43-]轮无提升时学习率乘0.{+1+}[-5-]；batch size为[-2-]{+32+}，共训练[-100-]{+50+}个epoch，每{+5+}[-10-]个epoch保存一次。',
+    );
+  });
+
+  it('merges multi-paragraph selection ranges cleanly via parseWordRangeOoxml', () => {
+    const xml = wrapFlatOpc(`
+      <w:p><w:ins w:id="1"><w:r><w:t>新配置段落</w:t></w:r></w:ins></w:p>
+      <w:p>
+        <w:pPr><w:rPr><w:del w:id="2"/></w:rPr></w:pPr>
+        <w:del w:id="3"><w:r><w:delText>旧配置段落</w:delText></w:r></w:del>
+      </w:p>
+      <w:p><w:r><w:t>后续正常段落</w:t></w:r></w:p>
+    `);
+
+    const range = parseWordRangeOoxml(xml);
+    assert.ok(range);
+    assert.equal(range.revisionStatus, 'modified');
+    assert.equal(range.currentText, '新配置段落\n后续正常段落');
+    assert.equal(range.deletedText, '旧配置段落\n');
+    assert.equal(range.insertedText, '新配置段落\n');
+  });
+});

@@ -2331,7 +2331,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             </div>
             <div className="p-4 space-y-3 text-[14px] text-black leading-relaxed">
               <p>
-                原生理解当前文档结构，通过工具调用闭环精准编辑、校验公式、保留修订痕迹，并支持拖入 PDF/截图 与三端跨应用协同。
+                原生理解当前文档结构，通过工具调用闭环精准编辑、校验公式、保留修订痕迹，并支持拖入 PDF/截图 与四端跨应用协同。
               </p>
               <ul className="list-disc pl-5 space-y-1.5 text-[13.5px]">
                 <li>
@@ -2344,7 +2344,10 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                   <strong>PowerPoint</strong>：自动提取母版主题色与字体，支持就地改字及原生可编辑图表页合成。
                 </li>
                 <li>
-                  <strong>跨应用协同</strong>：点击顶部工作区图标，可在 Word / Excel / PPT 间无缝传递表格与摘要。
+                  <strong>PDF（Acrobat）</strong>：支持批注与替换建议、原位正文编辑、表格提取、页面渲染核查及引用直达页码，修改自动快照撤销。
+                </li>
+                <li>
+                  <strong>跨应用协同</strong>：点击顶部工作区图标，可在 Word / Excel / PPT / PDF 间无缝传递表格与摘要。
                 </li>
               </ul>
             </div>

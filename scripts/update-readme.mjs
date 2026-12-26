@@ -12,7 +12,7 @@ const END_MARKER = "<!-- AUTO:PROJECT_INDEX_END -->";
 const isCheckMode = process.argv.includes("--check");
 
 const PACKAGE_DESCRIPTIONS = {
-  "@gemini-office/shared": "共享类型定义、细粒度文本 Diff（textDiff）、分宿主品牌规范（brandRules）、Citation 协议、模型模糊搜索与工具契约",
+  "@gemini-office/shared": "共享类型定义、Word OOXML 修订解析（wordOoxml）、细粒度文本 Diff（textDiff）、分宿主品牌规范（brandRules）、Citation 协议、模型模糊搜索与工具契约",
   "@gemini-office/server": "本地 HTTPS Hub、多模型网关、联网检索/抓取、Python 沙盒、MCP 客户端、会话历史存储、原生目录选择、SSE 选区桥接、Office COM/PPT 合成与 Adobe PDF/PyMuPDF 引擎",
   "@gemini-office/addin": "Office.js 与 PDF 任务窗格（React + Vite，Word/Excel/PPT/PDF 适配器、图像裁剪与缩放预览、Mermaid/SVG 渲染、内联引用输入框、工具差异预览、历史抽屉与托盘组件）",
 };

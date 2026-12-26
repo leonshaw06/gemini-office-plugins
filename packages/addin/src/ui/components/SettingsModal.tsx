@@ -1714,7 +1714,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
             <div className="flex items-center justify-between gap-2 px-0.5">
               <div className="flex items-center gap-1 min-w-0">
                 <span className="text-[11.5px] font-semibold text-slate-500">品牌与文档规范</span>
-                <FieldHint text="仅在总开关与条目同时启用时生效，并自动按当前应用（通用 / Word / Excel / PPT）过滤注入；临时处理外部文档时可一键关闭" />
+                <FieldHint text="仅在总开关与条目同时启用时生效，并自动按当前应用（通用 / Word / Excel / PPT / PDF）过滤注入；临时处理外部文档时可一键关闭" />
               </div>
               <button
                 type="button"

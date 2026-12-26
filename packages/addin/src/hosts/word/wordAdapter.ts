@@ -3,14 +3,18 @@ import {
   computeFineGrainedDiff,
   containsUnsafeWordFindChar,
   escapeWordFindLiteral,
+  parseWordRangeOoxml,
+  parseWordSingleParagraphOoxml,
   type AttachmentItem,
   type CitationTarget,
   type GeneratedImageItem,
+  type ParsedWordParagraphRevision,
   type SelectionSyncReason,
   type TextDiffHunk,
   type ToolCallRequest,
   type ToolCallResult,
   type ToolDefinition,
+  type WordRevisionStatus,
 } from '@gemini-office/shared';
 import {
   cropOfficeImageComApi,
@@ -66,7 +70,7 @@ const WORD_TOOLS: ToolDefinition[] = [
   {
     name: 'word_get_outline',
     description:
-      '获取当前 Word 文档的全景大纲：所有标题段落（含 0-based 段落索引）、总段落数、表格数、批注与修订数量、当前修订模式状态。适合先快速掌握全文结构。',
+      '获取当前 Word 文档的全景大纲：所有有效标题段落（已排除修订模式中标记删除的标题，含 0-based 段落索引）、总段落数、表格数、批注与修订数量、当前修订模式状态。适合先快速掌握全文结构。',
     category: 'read',
     host: 'word',
     parameters: {
@@ -77,7 +81,7 @@ const WORD_TOOLS: ToolDefinition[] = [
   {
     name: 'word_read_paragraphs',
     description:
-      '按段落索引范围分页读取 Word 正文内容与样式名（索引从 0 开始，与 word_get_outline 及引用 [[word:p:idx]] 严格一致）。',
+      '按段落索引范围分页读取 Word 正文内容与样式名（索引从 0 开始，与 word_get_outline 及引用 [[word:p:idx]] 严格一致）。会自动识别修订模式（Tracked Changes）：text 始终返回当前生效正文（已排除修订删除文本，不再将删除与新增拼接）；若整段已被修订删除则返回 text="" 与 revisionStatus="deleted" 及 deletedText；若段内有局部修订则额外返回 revisionStatus="modified" 与 annotatedText（[-已删-]{+新增+}）。',
     category: 'read',
     host: 'word',
     parameters: {
@@ -96,7 +100,8 @@ const WORD_TOOLS: ToolDefinition[] = [
   },
   {
     name: 'word_read_selection',
-    description: '读取用户在 Word 中当前鼠标选中的文本及其所在段落上下文。',
+    description:
+      '读取用户在 Word 中当前鼠标选中的文本及其所在段落上下文（自动区分修订模式中的有效正文、已删除内容与局部修订标记）。',
     category: 'read',
     host: 'word',
     parameters: {
@@ -106,7 +111,8 @@ const WORD_TOOLS: ToolDefinition[] = [
   },
   {
     name: 'word_search_text',
-    description: '在整篇 Word 文档中检索关键词或条款短语，返回匹配片段与上下文预览。',
+    description:
+      '在整篇 Word 文档中检索关键词或条款短语，返回有效正文中的匹配片段与上下文预览；若关键词仅存在于修订模式已删除内容中，会单独归入 deletedMatches 以便区分。',
     category: 'read',
     host: 'word',
     parameters: {
@@ -127,7 +133,7 @@ const WORD_TOOLS: ToolDefinition[] = [
   {
     name: 'word_read_tables',
     description:
-      '读取文档中的原生 Word 表格内容与排版几何信息（返回每个表格的行列数、二维文本数组，以及列宽、表宽、页面可用宽度、单元格边距、是否含合并单元格、原生数学公式 OMML 数量、单元格缩进与当前换行单元格诊断）。',
+      '读取文档中的原生 Word 表格内容与排版几何信息（自动排除单元格中修订模式已删除文本并返回修订明细，同时提供列宽、表宽、页面可用宽度、单元格边距、是否含合并单元格、原生数学公式 OMML 数量、单元格缩进与当前换行单元格诊断）。',
     category: 'read',
     host: 'word',
     parameters: {
@@ -146,12 +152,26 @@ const WORD_TOOLS: ToolDefinition[] = [
   },
   {
     name: 'word_read_comments_and_revisions',
-    description: '读取文档中已有的审阅批注（Comments）与修订记录（Tracked Changes）。',
+    description:
+      '读取文档中已有的审阅批注（Comments）与修订记录（Tracked Changes）。支持 offset/limit 分页读取全部修订，也支持指定 paragraphIndex 定向查看某一段的批注与修订。',
     category: 'read',
     host: 'word',
     parameters: {
       type: 'object',
-      properties: {},
+      properties: {
+        paragraphIndex: {
+          type: 'integer',
+          description: '可选：仅读取指定 0-based 段落内的批注与修订记录',
+        },
+        offset: {
+          type: 'integer',
+          description: '可选：修订记录分页起始偏移（默认 0）',
+        },
+        limit: {
+          type: 'integer',
+          description: '可选：单次最多返回的修订条数（默认 100，最大 200）',
+        },
+      },
     },
   },
   {
@@ -292,7 +312,8 @@ const WORD_TOOLS: ToolDefinition[] = [
   },
   {
     name: 'word_resolve_tracked_changes',
-    description: '按用户明确要求批量接受（accept）或拒绝（reject）文档中的修订记录（需要 WordApi 1.7+）。',
+    description:
+      '按用户明确要求批量接受（accept）或拒绝（reject）文档中的修订记录（需要 WordApi 1.6+），可选按 paragraphIndex 或 containsText 精确筛选。',
     category: 'write',
     host: 'word',
     parameters: {
@@ -303,9 +324,13 @@ const WORD_TOOLS: ToolDefinition[] = [
           enum: ['accept', 'reject'],
           description: '执行接受还是拒绝',
         },
+        paragraphIndex: {
+          type: 'integer',
+          description: '可选：仅处理指定 0-based 段落内的修订记录',
+        },
         containsText: {
           type: 'string',
-          description: '可选：仅处理包含该关键词的修订；留空则处理全部修订',
+          description: '可选：仅处理包含该关键词的修订；留空则处理范围内全部修订',
         },
       },
       required: ['action'],
@@ -631,6 +656,468 @@ const WORD_TOOLS: ToolDefinition[] = [
 
 const MAX_INLINE_DIFF_HUNKS = 24;
 const MAX_SAFE_WORD_SEARCH_LEN = 220;
+const OOXML_REVISION_BATCH_SIZE = 15;
+
+interface ParagraphRevisionView {
+  currentText: string;
+  rawText: string;
+  revisionStatus: WordRevisionStatus;
+  deletedText?: string;
+  deletedSegments?: string[];
+  insertedSegments?: string[];
+  annotatedText?: string;
+  paragraphMarkDeleted?: boolean;
+  paragraphMarkInserted?: boolean;
+}
+
+function queueHasTrackedChangesProbe(
+  scope: Word.Body | Word.Range | Word.Paragraph,
+): Word.TrackedChange | null {
+  if (!supportsWordApi('1.6')) return null;
+  try {
+    const first = scope.getTrackedChanges().getFirstOrNullObject();
+    first.load('isNullObject');
+    return first;
+  } catch {
+    return null;
+  }
+}
+
+function readHasTrackedChangesProbe(probe: Word.TrackedChange | null): boolean | null {
+  if (!probe) return null;
+  try {
+    return !probe.isNullObject;
+  } catch {
+    return null;
+  }
+}
+
+function buildRevisionViewFromParsed(
+  rawText: string,
+  parsed: ParsedWordParagraphRevision,
+): ParagraphRevisionView {
+  if (parsed.revisionStatus === 'deleted') {
+    return {
+      currentText: '',
+      rawText,
+      revisionStatus: 'deleted',
+      deletedText: parsed.deletedText || rawText,
+      ...(parsed.paragraphMarkDeleted ? { paragraphMarkDeleted: true } : {}),
+    };
+  }
+
+  if (parsed.revisionStatus === 'inserted') {
+    return {
+      currentText: parsed.currentText || rawText,
+      rawText,
+      revisionStatus: 'inserted',
+      ...(parsed.paragraphMarkInserted ? { paragraphMarkInserted: true } : {}),
+    };
+  }
+
+  if (parsed.revisionStatus === 'modified') {
+    return {
+      currentText: parsed.currentText,
+      rawText,
+      revisionStatus: 'modified',
+      ...(parsed.deletedText ? { deletedText: parsed.deletedText } : {}),
+      ...(parsed.deletedSegments.length > 0 ? { deletedSegments: parsed.deletedSegments } : {}),
+      ...(parsed.insertedSegments.length > 0 ? { insertedSegments: parsed.insertedSegments } : {}),
+      ...(parsed.annotatedText ? { annotatedText: parsed.annotatedText } : {}),
+      ...(parsed.paragraphMarkDeleted ? { paragraphMarkDeleted: true } : {}),
+      ...(parsed.paragraphMarkInserted ? { paragraphMarkInserted: true } : {}),
+    };
+  }
+
+  return {
+    currentText: rawText,
+    rawText,
+    revisionStatus: 'none',
+  };
+}
+
+interface ParagraphRevisionFields {
+  revisionStatus?: WordRevisionStatus;
+  deletedText?: string;
+  annotatedText?: string;
+  deletedSegments?: string[];
+  insertedSegments?: string[];
+  paragraphMarkDeleted?: boolean;
+  paragraphMarkInserted?: boolean;
+}
+
+function formatParagraphRevisionFields(view: ParagraphRevisionView): ParagraphRevisionFields {
+  const fields: ParagraphRevisionFields = {};
+  if (view.revisionStatus !== 'none') {
+    fields.revisionStatus = view.revisionStatus;
+  }
+  if (view.revisionStatus === 'deleted') {
+    if (view.deletedText) fields.deletedText = view.deletedText;
+  } else if (view.revisionStatus === 'modified') {
+    if (view.annotatedText) fields.annotatedText = view.annotatedText;
+    if (view.deletedSegments && view.deletedSegments.length > 0) {
+      fields.deletedSegments = view.deletedSegments;
+    }
+    if (view.insertedSegments && view.insertedSegments.length > 0) {
+      fields.insertedSegments = view.insertedSegments;
+    }
+  }
+  if (view.paragraphMarkDeleted) fields.paragraphMarkDeleted = true;
+  if (view.paragraphMarkInserted) fields.paragraphMarkInserted = true;
+  return fields;
+}
+
+/**
+ * Inspects a list of Word paragraphs for Track Changes (deletions, insertions, moves),
+ * computing each paragraph's effective current text (excluding tracked deletions) and
+ * structured revision annotations while avoiding unnecessary IPC / binary image serialization.
+ */
+async function inspectParagraphsRevisions(
+  context: Word.RequestContext,
+  paragraphs: Word.Paragraph[],
+  rawTexts: string[],
+  options?: { bodyHasTrackedChanges?: boolean | null },
+): Promise<ParagraphRevisionView[]> {
+  const views: ParagraphRevisionView[] = rawTexts.map((rawText) => ({
+    currentText: rawText,
+    rawText,
+    revisionStatus: 'none',
+  }));
+
+  if (paragraphs.length === 0 || options?.bodyHasTrackedChanges === false) {
+    return views;
+  }
+
+  const hasApi16 = supportsWordApi('1.6');
+  const hasApi17 = supportsWordApi('1.7');
+  const hasApi14 = supportsWordApi('1.4');
+
+  let tcCols: Array<Word.TrackedChangeCollection | null> = paragraphs.map(() => null);
+  let textCurrentRes: Array<OfficeExtension.ClientResult<string> | null> = paragraphs.map(() => null);
+  let textWithDelRes: Array<OfficeExtension.ClientResult<string> | null> = paragraphs.map(() => null);
+  let detectedApi16Ok = false;
+  let detectedApi17Ok = false;
+
+  if (hasApi16 || hasApi17) {
+    try {
+      if (hasApi16) {
+        tcCols = paragraphs.map((p) => {
+          const tc = p.getTrackedChanges();
+          tc.load('items/type,items/text');
+          return tc;
+        });
+      }
+      if (hasApi17) {
+        textCurrentRes = paragraphs.map((p) => p.getText({ includeTextMarkedAsDeleted: false }));
+        textWithDelRes = paragraphs.map((p) => p.getText({ includeTextMarkedAsDeleted: true }));
+      }
+      await context.sync();
+      detectedApi16Ok = hasApi16;
+      detectedApi17Ok = hasApi17;
+    } catch {
+      // Retry individually by capability if combined sync fails on a specific Word build
+      tcCols = paragraphs.map(() => null);
+      textCurrentRes = paragraphs.map(() => null);
+      textWithDelRes = paragraphs.map(() => null);
+      if (hasApi16) {
+        try {
+          tcCols = paragraphs.map((p) => {
+            const tc = p.getTrackedChanges();
+            tc.load('items/type,items/text');
+            return tc;
+          });
+          await context.sync();
+          detectedApi16Ok = true;
+        } catch {
+          tcCols = paragraphs.map(() => null);
+        }
+      }
+      if (hasApi17) {
+        try {
+          textCurrentRes = paragraphs.map((p) => p.getText({ includeTextMarkedAsDeleted: false }));
+          textWithDelRes = paragraphs.map((p) => p.getText({ includeTextMarkedAsDeleted: true }));
+          await context.sync();
+          detectedApi17Ok = true;
+        } catch {
+          textCurrentRes = paragraphs.map(() => null);
+          textWithDelRes = paragraphs.map(() => null);
+        }
+      }
+    }
+  }
+
+  const flaggedIndices: number[] = [];
+  for (let i = 0; i < paragraphs.length; i++) {
+    const tcItems = detectedApi16Ok ? tcCols[i]?.items || [] : [];
+    const hasNonFormatTc = tcItems.some((tc) => {
+      const t = String(tc.type);
+      return t !== 'Formatted' && t !== 'None';
+    });
+    const hasDeletedViaGetText =
+      detectedApi17Ok &&
+      textCurrentRes[i] !== null &&
+      textWithDelRes[i] !== null &&
+      textCurrentRes[i]!.value !== textWithDelRes[i]!.value;
+
+    if (detectedApi16Ok) {
+      if (hasNonFormatTc || hasDeletedViaGetText) {
+        flaggedIndices.push(i);
+      }
+    } else if (detectedApi17Ok) {
+      if (hasDeletedViaGetText) {
+        flaggedIndices.push(i);
+      }
+    } else if (rawTexts[i]!.trim().length > 0 && flaggedIndices.length < 100) {
+      // Older WordApi < 1.6 fallback: inspect non-empty paragraphs
+      flaggedIndices.push(i);
+    }
+  }
+
+  if (flaggedIndices.length === 0) {
+    return views;
+  }
+
+  // Guard against serializing large embedded images inside paragraph.getOoxml()
+  const ooxmlIndices: number[] = [];
+  const fallbackIndices: number[] = [];
+  try {
+    const picProbes = flaggedIndices.map((idx) => {
+      const firstPic = paragraphs[idx]!.inlinePictures.getFirstOrNullObject();
+      firstPic.load('isNullObject');
+      return { idx, firstPic };
+    });
+    await context.sync();
+    for (const { idx, firstPic } of picProbes) {
+      if (firstPic.isNullObject) {
+        ooxmlIndices.push(idx);
+      } else {
+        fallbackIndices.push(idx);
+      }
+    }
+  } catch {
+    for (const idx of flaggedIndices) {
+      if (/[\u0001\ufffc]/.test(rawTexts[idx]!)) {
+        fallbackIndices.push(idx);
+      } else {
+        ooxmlIndices.push(idx);
+      }
+    }
+  }
+
+  const applyParsedOrFallback = (idx: number, ooxml: string | null) => {
+    if (!ooxml) {
+      fallbackIndices.push(idx);
+      return;
+    }
+    const parsed = parseWordSingleParagraphOoxml(ooxml);
+    if (!parsed) {
+      fallbackIndices.push(idx);
+      return;
+    }
+    views[idx] = buildRevisionViewFromParsed(rawTexts[idx]!, parsed);
+  };
+
+  for (let start = 0; start < ooxmlIndices.length; start += OOXML_REVISION_BATCH_SIZE) {
+    const chunk = ooxmlIndices.slice(start, start + OOXML_REVISION_BATCH_SIZE);
+    try {
+      const results = chunk.map((idx) => ({ idx, res: paragraphs[idx]!.getOoxml() }));
+      await context.sync();
+      for (const { idx, res } of results) {
+        applyParsedOrFallback(idx, res.value || null);
+      }
+    } catch {
+      // Retry individually so one malformed paragraph (e.g. Word Web ooxmlIsMalformated) doesn't spoil the chunk
+      for (const idx of chunk) {
+        try {
+          const single = paragraphs[idx]!.getOoxml();
+          await context.sync();
+          applyParsedOrFallback(idx, single.value || null);
+        } catch {
+          fallbackIndices.push(idx);
+        }
+      }
+    }
+  }
+
+  // Fallback path for image-bearing paragraphs or platforms where getOoxml() threw
+  for (const idx of fallbackIndices) {
+    const rawText = rawTexts[idx]!;
+    const tcItems = detectedApi16Ok ? tcCols[idx]?.items || [] : [];
+    const deletedTcTexts = tcItems
+      .filter((tc) => String(tc.type) === 'Deleted' && tc.text)
+      .map((tc) => tc.text);
+    const addedTcTexts = tcItems
+      .filter((tc) => String(tc.type) === 'Added' && tc.text)
+      .map((tc) => tc.text);
+    const hasDeletedTc = tcItems.some((tc) => String(tc.type) === 'Deleted');
+    const hasAddedTc = tcItems.some((tc) => String(tc.type) === 'Added');
+
+    if (detectedApi17Ok && textCurrentRes[idx] && textWithDelRes[idx]) {
+      const cur = textCurrentRes[idx]!.value;
+      const withDel = textWithDelRes[idx]!.value;
+      if (cur.trim().length === 0 && (withDel.trim().length > 0 || hasDeletedTc)) {
+        views[idx] = {
+          currentText: '',
+          rawText,
+          revisionStatus: 'deleted',
+          deletedText: withDel || rawText,
+        };
+        continue;
+      }
+      if (cur !== withDel) {
+        views[idx] = {
+          currentText: cur,
+          rawText,
+          revisionStatus: 'modified',
+          ...(deletedTcTexts.length > 0 ? { deletedSegments: deletedTcTexts } : {}),
+          ...(addedTcTexts.length > 0 ? { insertedSegments: addedTcTexts } : {}),
+        };
+        continue;
+      }
+      if (hasAddedTc) {
+        const addedLen = addedTcTexts.reduce((sum, s) => sum + s.length, 0);
+        views[idx] = {
+          currentText: rawText,
+          rawText,
+          revisionStatus:
+            !hasDeletedTc && addedLen > 0 && addedLen >= cur.trim().length ? 'inserted' : 'modified',
+          ...(addedTcTexts.length > 0 ? { insertedSegments: addedTcTexts } : {}),
+        };
+        continue;
+      }
+    }
+
+    if (hasApi14) {
+      try {
+        const reviewed = paragraphs[idx]!.getReviewedText(Word.ChangeTrackingVersion.current);
+        await context.sync();
+        const cur = reviewed.value;
+        if (cur.trim().length === 0 && rawText.trim().length > 0 && (hasDeletedTc || !detectedApi16Ok)) {
+          views[idx] = {
+            currentText: '',
+            rawText,
+            revisionStatus: 'deleted',
+            deletedText: rawText,
+          };
+          continue;
+        }
+        if (cur !== rawText) {
+          views[idx] = {
+            currentText: cur,
+            rawText,
+            revisionStatus: 'modified',
+            ...(deletedTcTexts.length > 0 ? { deletedSegments: deletedTcTexts } : {}),
+            ...(addedTcTexts.length > 0 ? { insertedSegments: addedTcTexts } : {}),
+          };
+          continue;
+        }
+      } catch {
+        // Keep rawText safely if getReviewedText is unsupported or throws
+      }
+    }
+
+    if (hasDeletedTc || hasAddedTc) {
+      views[idx] = {
+        currentText: rawText,
+        rawText,
+        revisionStatus: 'modified',
+        ...(deletedTcTexts.length > 0 ? { deletedSegments: deletedTcTexts } : {}),
+        ...(addedTcTexts.length > 0 ? { insertedSegments: addedTcTexts } : {}),
+      };
+    }
+  }
+
+  return views;
+}
+
+/**
+ * Inspects a Word.Range (selection, search hit, or tracked-change range) for Track Changes.
+ */
+async function inspectRangeRevision(
+  context: Word.RequestContext,
+  range: Word.Range,
+  rawText: string,
+  options?: {
+    bodyHasTrackedChanges?: boolean | null;
+    skipTrackedCheck?: boolean;
+    hasInlinePicture?: boolean;
+  },
+): Promise<ParagraphRevisionView> {
+  const defaultView: ParagraphRevisionView = {
+    currentText: rawText,
+    rawText,
+    revisionStatus: 'none',
+  };
+
+  if (options?.bodyHasTrackedChanges === false) {
+    return defaultView;
+  }
+
+  if (!options?.skipTrackedCheck && supportsWordApi('1.6')) {
+    try {
+      const firstTc = range.getTrackedChanges().getFirstOrNullObject();
+      firstTc.load('isNullObject');
+      await context.sync();
+      if (firstTc.isNullObject) {
+        return defaultView;
+      }
+    } catch {
+      // Continue conservatively
+    }
+  }
+
+  let hasPic = options?.hasInlinePicture;
+  if (hasPic === undefined) {
+    try {
+      const firstPic = range.inlinePictures.getFirstOrNullObject();
+      firstPic.load('isNullObject');
+      await context.sync();
+      hasPic = !firstPic.isNullObject;
+    } catch {
+      hasPic = /[\u0001\ufffc]/.test(rawText);
+    }
+  }
+
+  if (!hasPic) {
+    try {
+      const ooxmlRes = range.getOoxml();
+      await context.sync();
+      const parsed = parseWordRangeOoxml(ooxmlRes.value || '');
+      if (parsed) {
+        return buildRevisionViewFromParsed(rawText, parsed);
+      }
+    } catch {
+      // Fall through to getReviewedText
+    }
+  }
+
+  if (supportsWordApi('1.4')) {
+    try {
+      const reviewed = range.getReviewedText(Word.ChangeTrackingVersion.current);
+      await context.sync();
+      const cur = reviewed.value;
+      if (cur.trim().length === 0 && rawText.trim().length > 0) {
+        return {
+          currentText: '',
+          rawText,
+          revisionStatus: 'deleted',
+          deletedText: rawText,
+        };
+      }
+      if (cur !== rawText) {
+        return {
+          currentText: cur,
+          rawText,
+          revisionStatus: 'modified',
+        };
+      }
+    } catch {
+      // Return rawText safely
+    }
+  }
+
+  return defaultView;
+}
 
 interface AppliedDiffResult {
   applied: boolean;
@@ -697,16 +1184,46 @@ async function applyFineGrainedTextEdit(
   context: Word.RequestContext,
   targetRange: Word.Range,
   newTextRaw: string,
+  options?: { hasTrackedChanges?: boolean | null },
 ): Promise<AppliedDiffResult> {
   const hasDesktop14 = supportsWordApiDesktop('1.4');
   targetRange.load(hasDesktop14 ? 'text,start,end' : 'text');
+  const rangeTrackedProbe =
+    options?.hasTrackedChanges === false ? null : queueHasTrackedChangesProbe(targetRange);
   await context.sync();
 
   const rawOldText = targetRange.text;
   const normalizedNew = newTextRaw.replace(/\r\n/g, '\n');
   const trimmedTrailingCr =
     rawOldText.endsWith('\r') && !normalizedNew.endsWith('\r') && !normalizedNew.endsWith('\n');
-  const oldText = trimmedTrailingCr ? rawOldText.slice(0, -1) : rawOldText;
+  const rawOldWithoutCr = trimmedTrailingCr ? rawOldText.slice(0, -1) : rawOldText;
+
+  let oldText = rawOldWithoutCr;
+  let hasPreExistingDeletions = false;
+  const rangeHasTracked = readHasTrackedChangesProbe(rangeTrackedProbe);
+
+  if (
+    rangeHasTracked === true ||
+    (rangeHasTracked === null && options?.hasTrackedChanges !== false)
+  ) {
+    const revView = await inspectRangeRevision(context, targetRange, rawOldWithoutCr, {
+      skipTrackedCheck: rangeHasTracked === true,
+    });
+    if (revView.revisionStatus === 'deleted' && normalizedNew.trim().length === 0) {
+      return {
+        applied: false,
+        unchanged: true,
+        fineGrained: false,
+        method: 'noop',
+        editCount: 0,
+        edits: [],
+      };
+    }
+    if (revView.deletedText && revView.deletedText.length > 0) {
+      hasPreExistingDeletions = true;
+      oldText = revView.currentText;
+    }
+  }
 
   const diff = computeFineGrainedDiff(oldText, normalizedNew);
   if (diff.unchanged) {
@@ -731,7 +1248,7 @@ async function applyFineGrainedTextEdit(
       inner.end = targetRange.end - 1;
       inner.load('text');
       await context.sync();
-      if (inner.text === oldText) {
+      if (inner.text === rawOldWithoutCr) {
         inner.insertText(normalizedNew, Word.InsertLocation.replace);
         await context.sync();
         return {
@@ -784,6 +1301,7 @@ async function applyFineGrainedTextEdit(
 
   const baseStart = hasDesktop14 ? targetRange.start : -1;
   const spanMatchesPlainText =
+    !hasPreExistingDeletions &&
     hasDesktop14 &&
     typeof targetRange.start === 'number' &&
     typeof targetRange.end === 'number' &&
@@ -1213,15 +1731,16 @@ export class WordHostAdapter implements HostAdapter {
         sel.load('text');
         const inlinePics = sel.inlinePictures;
         inlinePics.load('items/width,items/height,items/altTextTitle,items/altTextDescription');
+        const selTrackedProbe = queueHasTrackedChangesProbe(sel);
         await context.sync();
 
-        const text = sel.text
+        const rawSelectedText = sel.text
           .replace(/\r\n/g, '\n')
           .replace(/\r/g, '\n')
           .replace(/[\u0007\u0001]/g, '')
           .trim();
 
-        if (!text) {
+        if (!rawSelectedText) {
           if (inlinePics.items.length > 0) {
             const p = inlinePics.items[0]!;
             const alt = [p.altTextTitle || '', p.altTextDescription || '']
@@ -1235,6 +1754,22 @@ export class WordHostAdapter implements HostAdapter {
             };
           }
           return null;
+        }
+
+        let text = rawSelectedText;
+        let selectionRevisionLabel = '';
+        if (readHasTrackedChangesProbe(selTrackedProbe) === true && inlinePics.items.length === 0) {
+          const rev = await inspectRangeRevision(context, sel, rawSelectedText, {
+            skipTrackedCheck: true,
+            hasInlinePicture: false,
+          });
+          if (rev.revisionStatus === 'deleted') {
+            text = `[修订模式已删除内容] ${rev.deletedText || rawSelectedText}`;
+            selectionRevisionLabel = '已修订删除';
+          } else if (rev.revisionStatus === 'modified' && rev.currentText.trim().length > 0) {
+            text = rev.currentText.trim();
+            selectionRevisionLabel = '含待审修订';
+          }
         }
 
         let source = 'word:selection';
@@ -1298,6 +1833,10 @@ export class WordHostAdapter implements HostAdapter {
                 ? `第 ${startParaIdx + 1}-${endParaIdx + 1} 段`
                 : `第 ${startParaIdx + 1} 段`,
             );
+          }
+
+          if (selectionRevisionLabel) {
+            locationParts.push(selectionRevisionLabel);
           }
 
           if (!cell.isNullObject) {
@@ -1460,24 +1999,67 @@ export class WordHostAdapter implements HostAdapter {
       tables.load('items');
 
       const hasTrackApi = supportsWordApi('1.4');
+      const hasTrackRead = supportsWordApi('1.6');
+      const tracked = hasTrackRead ? body.getTrackedChanges() : null;
+      if (tracked) tracked.load('items/type');
       if (hasTrackApi) {
         context.document.load('changeTrackingMode');
       }
       await context.sync();
 
-      const selText = selection.text.trim();
+      const rawSelText = selection.text.trim();
       const totalParas = paragraphs.items.length;
       const totalTables = tables.items.length;
       const trackingState = hasTrackApi ? String(context.document.changeTrackingMode) : 'Unknown';
+      const totalTrackedChanges = tracked ? tracked.items.length : null;
+      const bodyHasTrackedChanges =
+        totalTrackedChanges !== null ? totalTrackedChanges > 0 : null;
 
-      const headings = paragraphs.items
-        .map((p, idx) => ({ idx, text: p.text.trim(), style: p.style }))
+      let selView: ParagraphRevisionView | null = null;
+      if (rawSelText.length > 0 && bodyHasTrackedChanges !== false) {
+        selView = await inspectRangeRevision(context, selection, rawSelText, {
+          bodyHasTrackedChanges,
+        });
+      }
+      const selText = selView ? selView.currentText.trim() : rawSelText;
+
+      const rawHeadingCandidates = paragraphs.items
+        .map((p, idx) => ({ idx, para: p, text: p.text.trim(), style: p.style }))
         .filter((p) => p.text.length > 0 && /heading|标题|title/i.test(p.style))
-        .slice(0, 15);
+        .slice(0, 25);
+
+      let headings: Array<{ idx: number; text: string; style: string; revisionStatus?: WordRevisionStatus }>;
+      if (rawHeadingCandidates.length > 0 && bodyHasTrackedChanges !== false) {
+        const headingViews = await inspectParagraphsRevisions(
+          context,
+          rawHeadingCandidates.map((h) => h.para),
+          rawHeadingCandidates.map((h) => h.text),
+          { bodyHasTrackedChanges },
+        );
+        headings = rawHeadingCandidates
+          .map((h, i) => ({
+            idx: h.idx,
+            text: headingViews[i]!.currentText.trim(),
+            style: h.style,
+            revisionStatus: headingViews[i]!.revisionStatus,
+          }))
+          .filter((h) => h.revisionStatus !== 'deleted' && h.text.length > 0)
+          .slice(0, 15);
+      } else {
+        headings = rawHeadingCandidates.slice(0, 15).map((h) => ({
+          idx: h.idx,
+          text: h.text,
+          style: h.style,
+        }));
+      }
 
       const badgeParts: string[] = [];
-      if (selText.length > 0) {
-        badgeParts.push(`已选中 ${selText.length} 字`);
+      if (rawSelText.length > 0) {
+        if (selView?.revisionStatus === 'deleted') {
+          badgeParts.push('已选中已删修订');
+        } else {
+          badgeParts.push(`已选中 ${selText.length} 字`);
+        }
       }
       badgeParts.push(`共 ${totalParas} 段`);
       if (totalTables > 0) badgeParts.push(`${totalTables} 表`);
@@ -1486,13 +2068,36 @@ export class WordHostAdapter implements HostAdapter {
           trackingState === Word.ChangeTrackingMode.off ? '修订:关' : '修订:开',
         );
       }
+      if (totalTrackedChanges && totalTrackedChanges > 0) {
+        badgeParts.push(`${totalTrackedChanges} 待审修订`);
+      }
 
+      const trackedStatText =
+        totalTrackedChanges !== null
+          ? `，待审修订=${totalTrackedChanges} 条`
+          : '';
       const promptLines = [
-        `- 文档统计：共 ${totalParas} 个段落，${totalTables} 张表格，原生修订状态=${trackingState}`,
-        selText
-          ? `- 当前选中文本（${selText.length} 字）：\n"""\n${selText.slice(0, 3000)}\n"""`
-          : '- 当前未选中特定文本（光标处无选区）。',
+        `- 文档统计：共 ${totalParas} 个段落，${totalTables} 张表格，原生修订状态=${trackingState}${trackedStatText}`,
       ];
+
+      if (rawSelText) {
+        if (selView?.revisionStatus === 'deleted') {
+          promptLines.push(
+            `- 当前选中内容为【修订模式中已标记删除的内容】（当前生效正文为空，已划删除线）：\n"""\n${(selView.deletedText || rawSelText).slice(0, 3000)}\n"""`,
+          );
+        } else if (selView?.revisionStatus === 'modified' && selView.annotatedText) {
+          promptLines.push(
+            `- 当前选中文本（含待审修订，当前生效正文 ${selText.length} 字）：\n"""\n${selText.slice(0, 2000)}\n"""\n  修订对照（[-已删-]{+新增+}）：\n"""\n${selView.annotatedText.slice(0, 2000)}\n"""`,
+          );
+        } else {
+          promptLines.push(
+            `- 当前选中文本（${selText.length} 字${selView?.revisionStatus === 'inserted' ? '，修订模式新增' : ''}）：\n"""\n${selText.slice(0, 3000)}\n"""`,
+          );
+        }
+      } else {
+        promptLines.push('- 当前未选中特定文本（光标处无选区）。');
+      }
+
       if (headings.length > 0) {
         promptLines.push(
           `- 文档标题大纲预览：\n${headings
@@ -1504,7 +2109,7 @@ export class WordHostAdapter implements HostAdapter {
       return {
         badge: badgeParts.join(' · '),
         promptContext: promptLines.join('\n'),
-        selectionText: selText || undefined,
+        selectionText: selText || rawSelText || undefined,
       };
     });
   }
@@ -1513,11 +2118,12 @@ export class WordHostAdapter implements HostAdapter {
     return [
       '你是 Word 专业文档编辑与合同审阅专家（对标 Claude for Word 体验）：',
       '1. 修改正文时优先调用 `word_propose_edit` 并保持 `trackChanges: true`，以 Word 原生红线修订（Tracked Changes）形式提交建议，让用户可逐条接受或拒绝。',
-      '2. 局部改词优先用 `operation: "replace_text"`（配合 `paragraphIndex` 与需要修改的最小精确 `searchText` 词组，避免为改几个字传入整句或使用 `replace_paragraph` 重写整段）。即使传入较长句子或选区，工具也会自动执行字/词级最小 Diff，仅对变化字词生成红线修订，保留其余文字与格式。',
-      '3. 审阅风险条款或学术批注时，可同时结合 `word_add_comment` 留评与 `word_propose_edit` 给修改案。',
-      '4. **图片插图、图表与裁剪**：插入配图或 AI 生成插画时调用 `word_insert_image`；插入流程图/架构图/时序图调用 `word_insert_diagram`（支持 Mermaid / SVG）；要求裁掉 Word 图片空白边框、去白边/透明边或按比例裁剪现有图片时，直接调用 `word_crop_image`（Windows 桌面版通过 Word COM `PictureFormat.Crop` 执行原生无损裁剪，支持撤销）。',
-      '5. **表格编辑与原位排版**：修改表格单元格文本或增删行列时，先调 `word_read_tables` 确认索引，再调用 `word_edit_table`；**调整现有表格的列宽、列间距/单元格边距、尽量让每行不换行、表格对齐或行高时，直接调用 `word_format_table`**（如 `autoFit: "fit_single_line"` 或指定 `columnWidthsPt` / `cellPadding`）。`word_format_table` 仅修改布局属性，**100% 原位保留 Word 原生数学公式（OMML）、合并单元格与富文本格式**；严禁用 `word_insert_formatted_html` 重建并覆盖原有表格。',
-      '6. 在总结和答复中请务必附带可点击段落引用，例如 `[[word:p:5|第6段]]` 或 `[[word:search:违约责任|违约条款]]`。',
+      '2. **正确识别已有修订（Tracked Changes）**：`word_read_paragraphs` / `word_read_selection` / `word_search_text` / `word_get_outline` / `word_read_tables` 中的 `text`（或 `values`）均为**当前生效正文（已自动排除修订删除的文字）**。若某段返回 `revisionStatus: "deleted"`，说明**整段已在修订模式中被标记为删除（待接受）**，**绝不要将其当成仍存在的正文或重复段落，也不要再提议删除它**；若返回 `revisionStatus: "inserted"`，说明该段是修订模式新增的待审段落；若返回 `revisionStatus: "modified"`，可参考 `annotatedText`（`[-已删-]{+新增+}`）与 `deletedSegments` 准确区分哪些字词已被删、哪些仍有效。需要查看全文全部修订时可分页调用 `word_read_comments_and_revisions`（支持 `offset`/`limit` 或 `paragraphIndex`）。',
+      '3. 局部改词优先用 `operation: "replace_text"`（配合 `paragraphIndex` 与需要修改的最小精确 `searchText` 词组，避免为改几个字传入整句或使用 `replace_paragraph` 重写整段）。即使传入较长句子或选区，工具也会自动执行字/词级最小 Diff，仅对变化字词生成红线修订，保留其余文字与格式。',
+      '4. 审阅风险条款或学术批注时，可同时结合 `word_add_comment` 留评与 `word_propose_edit` 给修改案。',
+      '5. **图片插图、图表与裁剪**：插入配图或 AI 生成插画时调用 `word_insert_image`；插入流程图/架构图/时序图调用 `word_insert_diagram`（支持 Mermaid / SVG）；要求裁掉 Word 图片空白边框、去白边/透明边或按比例裁剪现有图片时，直接调用 `word_crop_image`（Windows 桌面版通过 Word COM `PictureFormat.Crop` 执行原生无损裁剪，支持撤销）。',
+      '6. **表格编辑与原位排版**：修改表格单元格文本或增删行列时，先调 `word_read_tables` 确认索引，再调用 `word_edit_table`；**调整现有表格的列宽、列间距/单元格边距、尽量让每行不换行、表格对齐或行高时，直接调用 `word_format_table`**（如 `autoFit: "fit_single_line"` 或指定 `columnWidthsPt` / `cellPadding`）。`word_format_table` 仅修改布局属性，**100% 原位保留 Word 原生数学公式（OMML）、合并单元格与富文本格式**；严禁用 `word_insert_formatted_html` 重建并覆盖原有表格。',
+      '7. 在总结和答复中请务必附带可点击段落引用，例如 `[[word:p:5|第6段]]` 或 `[[word:search:违约责任|违约条款]]`。',
     ].join('\n');
   }
 
@@ -1541,7 +2147,9 @@ export class WordHostAdapter implements HostAdapter {
           ? `读取第 ${Number(a.tableIndex) + 1} 张表格`
           : '读取文档表格';
       case 'word_read_comments_and_revisions':
-        return '读取审阅批注与修订记录';
+        return a.paragraphIndex !== undefined
+          ? `读取第 ${Number(a.paragraphIndex) + 1} 段的批注与修订记录`
+          : '读取审阅批注与修订记录';
       case 'word_propose_edit': {
         const op = String(a.operation || '');
         const trackLabel = a.trackChanges === false ? '直接修改' : '红线修订';
@@ -1562,8 +2170,12 @@ export class WordHostAdapter implements HostAdapter {
         return `插入 Word 表格（${Array.isArray(a.rows) ? a.rows.length : 0} 行）`;
       case 'word_insert_formatted_html':
         return '插入格式化章节内容 (HTML)';
-      case 'word_resolve_tracked_changes':
-        return a.action === 'accept' ? '批量接受修订记录' : '批量拒绝修订记录';
+      case 'word_resolve_tracked_changes': {
+        const verb = a.action === 'accept' ? '接受' : '拒绝';
+        return a.paragraphIndex !== undefined
+          ? `${verb}第 ${Number(a.paragraphIndex) + 1} 段的修订记录`
+          : `批量${verb}修订记录`;
+      }
       case 'word_crop_image':
         return a.mode === 'manual' ? '按比例无损裁剪 Word 图片' : '自动裁掉 Word 图片空白边框';
       case 'word_edit_table':
@@ -1716,37 +2328,124 @@ export class WordHostAdapter implements HostAdapter {
       const comments = hasComments ? body.getComments() : null;
       const tracked = hasTrackRead ? body.getTrackedChanges() : null;
       if (comments) comments.load('items');
-      if (tracked) tracked.load('items');
+      if (tracked) tracked.load('items/type');
       if (hasComments) context.document.load('changeTrackingMode');
 
       await context.sync();
 
-      const headings = paragraphs.items
-        .map((p, index) => ({ index, style: p.style, text: p.text.trim() }))
+      const totalTrackedChanges = tracked ? tracked.items.length : null;
+      const bodyHasTrackedChanges =
+        totalTrackedChanges !== null ? totalTrackedChanges > 0 : null;
+
+      const rawHeadingItems = paragraphs.items
+        .map((p, index) => ({ index, para: p, style: p.style, text: p.text.trim() }))
         .filter((p) => p.text.length > 0 && /heading|标题|title/i.test(p.style));
 
-      const nonEmptyPreview = paragraphs.items
-        .map((p, index) => ({ index, style: p.style, text: p.text.trim() }))
-        .filter((p) => p.text.length > 0)
-        .slice(0, 12)
-        .map((p) => ({ index: p.index, style: p.style, snippet: p.text.slice(0, 100) }));
+      let headings: Array<Record<string, unknown>> = [];
+      let deletedHeadings: Array<{ index: number; style: string; deletedText: string }> = [];
+
+      if (rawHeadingItems.length > 0 && bodyHasTrackedChanges !== false) {
+        const headingViews = await inspectParagraphsRevisions(
+          context,
+          rawHeadingItems.map((h) => h.para),
+          rawHeadingItems.map((h) => h.text),
+          { bodyHasTrackedChanges },
+        );
+        for (let i = 0; i < rawHeadingItems.length; i++) {
+          const item = rawHeadingItems[i]!;
+          const view = headingViews[i]!;
+          if (view.revisionStatus === 'deleted') {
+            deletedHeadings.push({
+              index: item.index,
+              style: item.style,
+              deletedText: view.deletedText || item.text,
+            });
+          } else if (view.currentText.trim().length > 0) {
+            headings.push({
+              index: item.index,
+              style: item.style,
+              text: view.currentText.trim(),
+              ...(view.revisionStatus !== 'none' ? { revisionStatus: view.revisionStatus } : {}),
+            });
+          }
+        }
+      } else {
+        headings = rawHeadingItems.map((h) => ({
+          index: h.index,
+          style: h.style,
+          text: h.text,
+        }));
+      }
+
+      let nonEmptyPreview: Array<Record<string, unknown>> | undefined;
+      if (headings.length === 0) {
+        const previewCandidates = paragraphs.items
+          .map((p, index) => ({ index, para: p, style: p.style, text: p.text.trim() }))
+          .filter((p) => p.text.length > 0)
+          .slice(0, 18);
+        if (previewCandidates.length > 0 && bodyHasTrackedChanges !== false) {
+          const previewViews = await inspectParagraphsRevisions(
+            context,
+            previewCandidates.map((p) => p.para),
+            previewCandidates.map((p) => p.text),
+            { bodyHasTrackedChanges },
+          );
+          nonEmptyPreview = previewCandidates
+            .map((p, i) => ({ item: p, view: previewViews[i]! }))
+            .filter(({ view }) => view.revisionStatus !== 'deleted' && view.currentText.trim().length > 0)
+            .slice(0, 12)
+            .map(({ item, view }) => ({
+              index: item.index,
+              style: item.style,
+              snippet: view.currentText.trim().slice(0, 100),
+              ...(view.revisionStatus !== 'none' ? { revisionStatus: view.revisionStatus } : {}),
+            }));
+        } else {
+          nonEmptyPreview = previewCandidates.slice(0, 12).map((p) => ({
+            index: p.index,
+            style: p.style,
+            snippet: p.text.slice(0, 100),
+          }));
+        }
+      }
+
+      let trackedChangeBreakdown: { added: number; deleted: number; formatted: number } | undefined;
+      if (tracked && tracked.items.length > 0) {
+        let added = 0;
+        let deleted = 0;
+        let formatted = 0;
+        for (const tc of tracked.items) {
+          const t = String(tc.type);
+          if (t === 'Added') added += 1;
+          else if (t === 'Deleted') deleted += 1;
+          else if (t === 'Formatted') formatted += 1;
+        }
+        trackedChangeBreakdown = { added, deleted, formatted };
+      }
 
       return {
         totalParagraphs: paragraphs.items.length,
         totalTables: tables.items.length,
         totalComments: comments ? comments.items.length : null,
-        totalTrackedChanges: tracked ? tracked.items.length : null,
+        totalTrackedChanges,
+        ...(trackedChangeBreakdown ? { trackedChangeBreakdown } : {}),
         changeTrackingMode: hasComments ? String(context.document.changeTrackingMode) : null,
         headings,
+        ...(deletedHeadings.length > 0 ? { deletedHeadings } : {}),
         firstParagraphsPreview: headings.length === 0 ? nonEmptyPreview : undefined,
       };
     });
+
+    const revSuffix =
+      data.totalTrackedChanges && data.totalTrackedChanges > 0
+        ? ` · ${data.totalTrackedChanges} 条待审修订`
+        : '';
 
     return {
       callId: call.id,
       name: call.name,
       ok: true,
-      summary: `${data.totalParagraphs} 段 · ${data.headings.length} 个标题 · ${data.totalTables} 张表`,
+      summary: `${data.totalParagraphs} 段 · ${data.headings.length} 个标题 · ${data.totalTables} 张表${revSuffix}`,
       output: data,
     };
   }
@@ -1756,58 +2455,127 @@ export class WordHostAdapter implements HostAdapter {
     const count = Math.min(100, Math.max(1, Number(call.args.count ?? 40)));
 
     const data = await Word.run(async (context) => {
-      const paragraphs = context.document.body.paragraphs;
+      const body = context.document.body;
+      const paragraphs = body.paragraphs;
       paragraphs.load('items/text,items/style,items/isListItem');
+      const trackedProbe = queueHasTrackedChangesProbe(body);
       await context.sync();
 
+      const bodyHasTrackedChanges = readHasTrackedChangesProbe(trackedProbe);
       const total = paragraphs.items.length;
-      const slice = paragraphs.items.slice(startIndex, startIndex + count).map((p, offset) => ({
-        index: startIndex + offset,
-        style: p.style,
-        isListItem: p.isListItem,
-        text: p.text,
-      }));
+      const sliceItems = paragraphs.items.slice(startIndex, startIndex + count);
+      const rawTexts = sliceItems.map((p) => p.text);
+
+      const views = await inspectParagraphsRevisions(context, sliceItems, rawTexts, {
+        bodyHasTrackedChanges,
+      });
+
+      let deletedCount = 0;
+      let insertedCount = 0;
+      let modifiedCount = 0;
+
+      const slice = sliceItems.map((p, offset) => {
+        const view = views[offset]!;
+        if (view.revisionStatus === 'deleted') deletedCount += 1;
+        else if (view.revisionStatus === 'inserted') insertedCount += 1;
+        else if (view.revisionStatus === 'modified') modifiedCount += 1;
+        return {
+          index: startIndex + offset,
+          style: p.style,
+          isListItem: p.isListItem,
+          text: view.currentText,
+          ...formatParagraphRevisionFields(view),
+        };
+      });
+
+      const hasSliceRevisions = deletedCount + insertedCount + modifiedCount > 0;
 
       return {
         totalParagraphs: total,
         startIndex,
         returnedCount: slice.length,
         hasMore: startIndex + slice.length < total,
+        hasTrackedChanges: bodyHasTrackedChanges === true || hasSliceRevisions,
+        ...(hasSliceRevisions
+          ? {
+              revisionSummary: {
+                deletedParagraphs: deletedCount,
+                insertedParagraphs: insertedCount,
+                modifiedParagraphs: modifiedCount,
+              },
+              revisionNote:
+                'text 字段均为当前生效正文（已排除修订删除文本）；revisionStatus="deleted" 表示整段已在修订模式中删除（无需重复删除）；modified 段落的 annotatedText 以 [-已删-]{+新增+} 标注待审修订。',
+            }
+          : {}),
         paragraphs: slice,
       };
     });
+
+    const revSummary = data.revisionSummary;
+    const revParts: string[] = [];
+    if (revSummary) {
+      if (revSummary.deletedParagraphs > 0) revParts.push(`${revSummary.deletedParagraphs} 段已删`);
+      if (revSummary.insertedParagraphs > 0) revParts.push(`${revSummary.insertedParagraphs} 段新增`);
+      if (revSummary.modifiedParagraphs > 0) revParts.push(`${revSummary.modifiedParagraphs} 段局部修订`);
+    }
 
     return {
       callId: call.id,
       name: call.name,
       ok: true,
-      summary: `已读 ${data.returnedCount} 段（共 ${data.totalParagraphs} 段）`,
+      summary: `已读 ${data.returnedCount} 段（共 ${data.totalParagraphs} 段${revParts.length > 0 ? ` · 含修订：${revParts.join('/')}` : ''}）`,
       output: data,
     };
   }
 
   private async execReadSelection(call: ToolCallRequest): Promise<ToolCallResult> {
     const data = await Word.run(async (context) => {
+      const body = context.document.body;
       const sel = context.document.getSelection();
       const selParas = sel.paragraphs;
       sel.load('text');
       selParas.load('items/text,items/style');
+      const trackedProbe = queueHasTrackedChangesProbe(body);
       await context.sync();
 
+      const bodyHasTrackedChanges = readHasTrackedChangesProbe(trackedProbe);
+      const rawSelText = sel.text;
+      const selView =
+        rawSelText.length > 0 && bodyHasTrackedChanges !== false
+          ? await inspectRangeRevision(context, sel, rawSelText, { bodyHasTrackedChanges })
+          : ({ currentText: rawSelText, rawText: rawSelText, revisionStatus: 'none' } as ParagraphRevisionView);
+
+      const paraViews = await inspectParagraphsRevisions(
+        context,
+        selParas.items,
+        selParas.items.map((p) => p.text),
+        { bodyHasTrackedChanges },
+      );
+
       return {
-        selectedText: sel.text,
+        selectedText: selView.currentText,
+        ...formatParagraphRevisionFields(selView),
         paragraphCount: selParas.items.length,
-        paragraphs: selParas.items.map((p) => ({ style: p.style, text: p.text })),
+        paragraphs: selParas.items.map((p, i) => ({
+          style: p.style,
+          text: paraViews[i]!.currentText,
+          ...formatParagraphRevisionFields(paraViews[i]!),
+        })),
       };
     });
+
+    const summary =
+      data.revisionStatus === 'deleted'
+        ? '当前选区为修订模式已删除内容'
+        : data.selectedText
+          ? `已读选区（${data.selectedText.length} 字${data.revisionStatus && data.revisionStatus !== 'none' ? ' · 含待审修订' : ''}）`
+          : '当前无选中内容';
 
     return {
       callId: call.id,
       name: call.name,
       ok: true,
-      summary: data.selectedText
-        ? `已读选区（${data.selectedText.length} 字）`
-        : '当前无选中内容',
+      summary,
       output: data,
     };
   }
@@ -1823,29 +2591,148 @@ export class WordHostAdapter implements HostAdapter {
       const body = context.document.body;
       const allParas = body.paragraphs;
       allParas.load('items/text');
+      const trackedProbe = queueHasTrackedChangesProbe(body);
       await context.sync();
 
+      const bodyHasTrackedChanges = readHasTrackedChangesProbe(trackedProbe);
       const needle = matchCase ? query : query.toLowerCase();
-      const hits: Array<{ paragraphIndex: number; snippet: string }> = [];
+
+      if (bodyHasTrackedChanges === false) {
+        const hits: Array<{ paragraphIndex: number; snippet: string }> = [];
+        allParas.items.forEach((p, idx) => {
+          const hay = matchCase ? p.text : p.text.toLowerCase();
+          if (hay.includes(needle)) {
+            hits.push({ paragraphIndex: idx, snippet: p.text.slice(0, 260) });
+          }
+        });
+        return {
+          query,
+          matchCount: hits.length,
+          matches: hits.slice(0, 30),
+        };
+      }
+
+      // Collect candidate paragraphs:
+      // 1) Any paragraph whose raw text contains the query (catches normal, inserted, modified, and deleted-only hits)
+      // 2) When tracked changes exist, also catch active phrases that span across an inline deletion
+      //    (e.g. searching "连续10轮" when raw text is "连续1043轮" because "43" was deleted).
+      const candidateIndexSet = new Set<number>();
       allParas.items.forEach((p, idx) => {
         const hay = matchCase ? p.text : p.text.toLowerCase();
         if (hay.includes(needle)) {
-          hits.push({ paragraphIndex: idx, snippet: p.text.slice(0, 260) });
+          candidateIndexSet.add(idx);
         }
       });
 
+      if (allParas.items.length <= 600) {
+        if (supportsWordApi('1.7')) {
+          try {
+            const cleanRes = allParas.items.map((p) =>
+              p.getText({ includeTextMarkedAsDeleted: false }),
+            );
+            await context.sync();
+            cleanRes.forEach((res, idx) => {
+              const hay = matchCase ? res.value : res.value.toLowerCase();
+              if (hay.includes(needle)) {
+                candidateIndexSet.add(idx);
+              }
+            });
+          } catch {
+            // Ignore and proceed with raw candidates
+          }
+        } else if (supportsWordApi('1.6')) {
+          try {
+            const probes = allParas.items.map((p) => {
+              const first = p.getTrackedChanges().getFirstOrNullObject();
+              first.load('isNullObject');
+              return first;
+            });
+            await context.sync();
+            let extra = 0;
+            for (let idx = 0; idx < probes.length && extra < 80; idx++) {
+              if (!probes[idx]!.isNullObject && !candidateIndexSet.has(idx)) {
+                candidateIndexSet.add(idx);
+                extra += 1;
+              }
+            }
+          } catch {
+            // Ignore and proceed with raw candidates
+          }
+        }
+      }
+
+      const candidateIndices = Array.from(candidateIndexSet)
+        .sort((a, b) => a - b)
+        .slice(0, 80);
+      const candidateParas = candidateIndices.map((idx) => allParas.items[idx]!);
+      const candidateRawTexts = candidateParas.map((p) => p.text);
+      const candidateViews = await inspectParagraphsRevisions(
+        context,
+        candidateParas,
+        candidateRawTexts,
+        { bodyHasTrackedChanges },
+      );
+
+      const activeMatches: Array<Record<string, unknown>> = [];
+      const deletedMatches: Array<Record<string, unknown>> = [];
+
+      for (let i = 0; i < candidateIndices.length; i++) {
+        const paragraphIndex = candidateIndices[i]!;
+        const view = candidateViews[i]!;
+        const curHay = matchCase ? view.currentText : view.currentText.toLowerCase();
+        const delHay = matchCase ? (view.deletedText || '') : (view.deletedText || '').toLowerCase();
+
+        if (curHay.includes(needle)) {
+          activeMatches.push({
+            paragraphIndex,
+            snippet: view.currentText.slice(0, 260),
+            ...(view.revisionStatus !== 'none' ? { revisionStatus: view.revisionStatus } : {}),
+            ...(view.revisionStatus === 'modified' && view.annotatedText
+              ? { annotatedSnippet: view.annotatedText.slice(0, 320) }
+              : {}),
+          });
+        } else if (
+          delHay.includes(needle) ||
+          (view.revisionStatus === 'deleted' &&
+            (matchCase ? view.rawText : view.rawText.toLowerCase()).includes(needle))
+        ) {
+          deletedMatches.push({
+            paragraphIndex,
+            revisionStatus: view.revisionStatus,
+            matchLocation: 'deleted_revision_only',
+            deletedSnippet: (view.deletedText || view.rawText).slice(0, 260),
+            ...(view.currentText ? { currentSnippet: view.currentText.slice(0, 200) } : {}),
+          });
+        }
+      }
+
       return {
         query,
-        matchCount: hits.length,
-        matches: hits.slice(0, 30),
+        matchCount: activeMatches.length,
+        matches: activeMatches.slice(0, 30),
+        ...(deletedMatches.length > 0
+          ? {
+              deletedMatchCount: deletedMatches.length,
+              deletedMatches: deletedMatches.slice(0, 20),
+              note: 'matches 仅包含当前生效正文中的命中；deletedMatches 仅存在于修订模式已删除内容中。',
+            }
+          : {}),
       };
     });
+
+    const delCount =
+      'deletedMatchCount' in data && typeof data.deletedMatchCount === 'number'
+        ? data.deletedMatchCount
+        : 0;
 
     return {
       callId: call.id,
       name: call.name,
       ok: true,
-      summary: `命中 ${data.matchCount} 个段落`,
+      summary:
+        delCount > 0
+          ? `命中 ${data.matchCount} 个有效段落（另有 ${delCount} 处仅在修订已删除内容中）`
+          : `命中 ${data.matchCount} 个段落`,
       output: data,
     };
   }
@@ -1857,10 +2744,13 @@ export class WordHostAdapter implements HostAdapter {
     const fileName = getOfficeDocumentFileName();
 
     const data = await Word.run(async (context) => {
-      const tables = context.document.body.tables;
+      const body = context.document.body;
+      const tables = body.tables;
       tables.load('items/rowCount,items/values,items/isUniform,items/width,items/alignment');
+      const trackedProbe = queueHasTrackedChangesProbe(body);
       await context.sync();
 
+      const bodyHasTrackedChanges = readHasTrackedChangesProbe(trackedProbe);
       const total = tables.items.length;
       const selected =
         tableIndex !== undefined
@@ -1880,47 +2770,190 @@ export class WordHostAdapter implements HostAdapter {
         }
       >();
 
-      if (includeLayout && selected.length > 0) {
+      const tableRowsMap = new Map<number, Word.TableRowCollection>();
+      const tableTrackedProbes = new Map<number, Word.TrackedChange | null>();
+
+      if (selected.length > 0) {
         try {
           const metaRefs = selected.map(({ index, table }) => {
-            const top = table.getCellPadding('Top');
-            const bottom = table.getCellPadding('Bottom');
-            const left = table.getCellPadding('Left');
-            const right = table.getCellPadding('Right');
+            const top = includeLayout ? table.getCellPadding('Top') : null;
+            const bottom = includeLayout ? table.getCellPadding('Bottom') : null;
+            const left = includeLayout ? table.getCellPadding('Left') : null;
+            const right = includeLayout ? table.getCellPadding('Right') : null;
             const rows = table.rows;
             rows.load('items');
+            tableRowsMap.set(index, rows);
+            if (bodyHasTrackedChanges !== false) {
+              tableTrackedProbes.set(index, queueHasTrackedChangesProbe(table.getRange()));
+            }
             return { index, table, top, bottom, left, right, rows };
           });
           await context.sync();
 
-          const firstRowCellsRefs = metaRefs.map((ref) => {
-            const firstRow = ref.rows.items[0];
-            if (firstRow) {
-              firstRow.cells.load('items/width');
-            }
-            return { ref, firstRow };
-          });
-          await context.sync();
-
-          for (const { ref, firstRow } of firstRowCellsRefs) {
-            const colWidths = firstRow
-              ? firstRow.cells.items.map((c) => Math.round(Number(c.width || 0) * 10) / 10)
-              : [];
-            jsLayouts.set(ref.index, {
-              isUniform: Boolean(ref.table.isUniform),
-              tableWidthPt: Math.round(Number(ref.table.width || 0) * 10) / 10,
-              alignment: String(ref.table.alignment || 'Left'),
-              paddingPt: {
-                top: Math.round(Number(ref.top.value || 0) * 100) / 100,
-                bottom: Math.round(Number(ref.bottom.value || 0) * 100) / 100,
-                left: Math.round(Number(ref.left.value || 0) * 100) / 100,
-                right: Math.round(Number(ref.right.value || 0) * 100) / 100,
-              },
-              columnWidthsPt: colWidths,
+          if (includeLayout) {
+            const firstRowCellsRefs = metaRefs.map((ref) => {
+              const firstRow = ref.rows.items[0];
+              if (firstRow) {
+                firstRow.cells.load('items/width');
+              }
+              return { ref, firstRow };
             });
+            await context.sync();
+
+            for (const { ref, firstRow } of firstRowCellsRefs) {
+              const colWidths = firstRow
+                ? firstRow.cells.items.map((c) => Math.round(Number(c.width || 0) * 10) / 10)
+                : [];
+              jsLayouts.set(ref.index, {
+                isUniform: Boolean(ref.table.isUniform),
+                tableWidthPt: Math.round(Number(ref.table.width || 0) * 10) / 10,
+                alignment: String(ref.table.alignment || 'Left'),
+                paddingPt: {
+                  top: Math.round(Number(ref.top?.value || 0) * 100) / 100,
+                  bottom: Math.round(Number(ref.bottom?.value || 0) * 100) / 100,
+                  left: Math.round(Number(ref.left?.value || 0) * 100) / 100,
+                  right: Math.round(Number(ref.right?.value || 0) * 100) / 100,
+                },
+                columnWidthsPt: colWidths,
+              });
+            }
           }
         } catch {
           // Layout probing via Word.js is best-effort; never fail text reading
+        }
+      }
+
+      // Inspect table cells ONLY for tables that actually contain Track Changes
+      const cleanedValuesMap = new Map<number, string[][]>();
+      const tableCellRevisionsMap = new Map<number, Array<Record<string, unknown>>>();
+
+      if (bodyHasTrackedChanges !== false) {
+        for (const { index, table } of selected) {
+          const tblHasTc = readHasTrackedChangesProbe(tableTrackedProbes.get(index) ?? null);
+          if (tblHasTc === false) continue;
+
+          try {
+            const rowsCol = tableRowsMap.get(index);
+            if (!rowsCol) continue;
+            const rowItems = rowsCol.items;
+            const cellCols = rowItems.map((r) => {
+              const cells = r.cells;
+              cells.load('items');
+              return cells;
+            });
+            await context.sync();
+
+            // Probe each cell for tracked changes in one batch
+            const cellRefs: Array<{
+              row: number;
+              col: number;
+              cell: Word.TableCell;
+              probe: Word.TrackedChange | null;
+            }> = [];
+            for (let r = 0; r < cellCols.length; r++) {
+              const cItems = cellCols[r]!.items;
+              for (let c = 0; c < cItems.length; c++) {
+                cellRefs.push({
+                  row: r,
+                  col: c,
+                  cell: cItems[c]!,
+                  probe: queueHasTrackedChangesProbe(cItems[c]!.body),
+                });
+              }
+            }
+            if (cellRefs.some((cr) => cr.probe !== null)) {
+              await context.sync();
+            }
+
+            const dirtyCells = cellRefs.filter((cr) => {
+              const hasTc = readHasTrackedChangesProbe(cr.probe);
+              return hasTc !== false;
+            });
+            if (dirtyCells.length === 0) continue;
+
+            // Load paragraphs only for dirty cells
+            const cellParaCols = dirtyCells.map((dc) => {
+              const paras = dc.cell.body.paragraphs;
+              paras.load('items/text');
+              return { dc, paras };
+            });
+            await context.sync();
+
+            const flatParas: Word.Paragraph[] = [];
+            const flatRawTexts: string[] = [];
+            const cellRanges: Array<{ row: number; col: number; start: number; count: number }> = [];
+            for (const { dc, paras } of cellParaCols) {
+              cellRanges.push({
+                row: dc.row,
+                col: dc.col,
+                start: flatParas.length,
+                count: paras.items.length,
+              });
+              for (const p of paras.items) {
+                flatParas.push(p);
+                flatRawTexts.push(p.text);
+              }
+            }
+
+            const views = await inspectParagraphsRevisions(context, flatParas, flatRawTexts, {
+              bodyHasTrackedChanges: true,
+            });
+
+            const clonedValues = (table.values || []).map((row) => [...row]);
+            const cellRevs: Array<Record<string, unknown>> = [];
+
+            for (const cr of cellRanges) {
+              const sliceViews = views.slice(cr.start, cr.start + cr.count);
+              const anyRev = sliceViews.some((v) => v.revisionStatus !== 'none');
+              if (!anyRev) continue;
+
+              const activeText = sliceViews
+                .filter((v) => v.revisionStatus !== 'deleted')
+                .map((v) => v.currentText)
+                .join('\n');
+              const deletedText = sliceViews
+                .map((v) => v.deletedText || '')
+                .filter(Boolean)
+                .join('\n');
+              const annotatedText = sliceViews
+                .map((v) =>
+                  v.revisionStatus === 'deleted'
+                    ? `[-${v.deletedText || v.rawText}-]`
+                    : v.revisionStatus === 'inserted'
+                      ? `{+${v.currentText}+}`
+                      : v.revisionStatus === 'modified' && v.annotatedText
+                        ? v.annotatedText
+                        : v.currentText,
+                )
+                .join('\n');
+
+              if (clonedValues[cr.row] && cr.col < clonedValues[cr.row]!.length) {
+                clonedValues[cr.row]![cr.col] = activeText;
+              }
+              const allDeleted =
+                sliceViews.every((v) => v.revisionStatus === 'deleted' || !v.currentText.trim()) &&
+                sliceViews.some((v) => v.revisionStatus === 'deleted');
+              const allInserted =
+                sliceViews.every((v) => v.revisionStatus === 'inserted' || !v.currentText.trim()) &&
+                sliceViews.some((v) => v.revisionStatus === 'inserted');
+
+              cellRevs.push({
+                row: cr.row,
+                col: cr.col,
+                revisionStatus: allDeleted ? 'deleted' : allInserted ? 'inserted' : 'modified',
+                currentText: activeText,
+                ...(deletedText ? { deletedText } : {}),
+                ...(annotatedText ? { annotatedText } : {}),
+              });
+            }
+
+            if (cellRevs.length > 0) {
+              cleanedValuesMap.set(index, clonedValues);
+              tableCellRevisionsMap.set(index, cellRevs);
+            }
+          } catch {
+            // Best-effort cell revision cleanup; never fail table reading
+          }
         }
       }
 
@@ -1929,7 +2962,10 @@ export class WordHostAdapter implements HostAdapter {
         tables: selected.map(({ index, table }) => ({
           index,
           rowCount: table.rowCount,
-          values: table.values,
+          values: cleanedValuesMap.get(index) ?? table.values,
+          ...(tableCellRevisionsMap.has(index)
+            ? { cellRevisions: tableCellRevisionsMap.get(index) }
+            : {}),
           layout: jsLayouts.get(index),
         })),
       };
@@ -1985,29 +3021,56 @@ export class WordHostAdapter implements HostAdapter {
   }
 
   private async execReadCommentsAndRevisions(call: ToolCallRequest): Promise<ToolCallResult> {
+    const paragraphIndex =
+      call.args.paragraphIndex !== undefined && call.args.paragraphIndex !== null
+        ? Math.floor(Number(call.args.paragraphIndex))
+        : undefined;
+    const offset = Math.max(0, Math.floor(Number(call.args.offset ?? 0)));
+    const limit = Math.min(200, Math.max(1, Math.floor(Number(call.args.limit ?? 100))));
+
     const data = await Word.run(async (context) => {
       const body = context.document.body;
+      let targetPara: Word.Paragraph | null = null;
+      if (paragraphIndex !== undefined) {
+        if (!Number.isFinite(paragraphIndex) || paragraphIndex < 0) {
+          throw new Error('paragraphIndex 必须是 >= 0 的整数');
+        }
+        const paras = body.paragraphs;
+        paras.load('items');
+        await context.sync();
+        targetPara = paras.items[paragraphIndex] ?? null;
+        if (!targetPara) {
+          throw new Error(`段落索引 ${paragraphIndex} 越界（共 ${paras.items.length} 段）`);
+        }
+      }
+
       const commentList: Array<{
         author: string;
         content: string;
         resolved: boolean;
         anchoredText: string;
       }> = [];
+      let totalComments = 0;
+
       const revisionList: Array<{
+        index: number;
         author: string;
         type: string;
         text: string;
         date: string;
       }> = [];
+      let totalTrackedChanges = 0;
 
       if (supportsWordApi('1.4')) {
-        const comments = body.getComments();
+        const comments = targetPara ? targetPara.getRange().getComments() : body.getComments();
         comments.load('items/authorName,items/content,items/resolved');
         await context.sync();
-        const ranges = comments.items.slice(0, 30).map((c) => c.getRange());
+        totalComments = comments.items.length;
+        const commentSlice = comments.items.slice(0, 50);
+        const ranges = commentSlice.map((c) => c.getRange());
         ranges.forEach((r) => r.load('text'));
         await context.sync();
-        comments.items.slice(0, 30).forEach((c, i) => {
+        commentSlice.forEach((c, i) => {
           commentList.push({
             author: c.authorName,
             content: c.content,
@@ -2018,30 +3081,73 @@ export class WordHostAdapter implements HostAdapter {
       }
 
       if (supportsWordApi('1.6')) {
-        const changes = body.getTrackedChanges();
+        const changes = targetPara ? targetPara.getTrackedChanges() : body.getTrackedChanges();
         changes.load('items/author,items/type,items/text,items/date');
         await context.sync();
-        changes.items.slice(0, 50).forEach((tc) => {
+        totalTrackedChanges = changes.items.length;
+        const slice = changes.items.slice(offset, offset + limit);
+
+        // Work around OfficeDev/office-js #5188 where TrackedChange.text can be empty on Deleted items
+        const emptyDeletedIndices: number[] = [];
+        slice.forEach((tc, i) => {
+          if (!tc.text && String(tc.type) === 'Deleted') {
+            emptyDeletedIndices.push(i);
+          }
+        });
+
+        const recoveredTexts = new Map<number, string>();
+        for (let s = 0; s < emptyDeletedIndices.length; s += OOXML_REVISION_BATCH_SIZE) {
+          const chunk = emptyDeletedIndices.slice(s, s + OOXML_REVISION_BATCH_SIZE);
+          try {
+            const ooxmlBatch = chunk.map((idx) => ({
+              idx,
+              res: slice[idx]!.getRange().getOoxml(),
+            }));
+            await context.sync();
+            for (const { idx, res } of ooxmlBatch) {
+              const parsed = parseWordRangeOoxml(res.value || '');
+              if (parsed) {
+                recoveredTexts.set(idx, parsed.deletedText || parsed.originalText || parsed.currentText);
+              }
+            }
+          } catch {
+            // Best-effort recovery
+          }
+        }
+
+        slice.forEach((tc, i) => {
           revisionList.push({
+            index: offset + i,
             author: tc.author,
             type: String(tc.type),
-            text: tc.text,
+            text: tc.text || recoveredTexts.get(i) || '',
             date: tc.date ? new Date(tc.date).toISOString() : '',
           });
         });
       }
 
       return {
+        ...(paragraphIndex !== undefined ? { paragraphIndex } : {}),
+        totalComments,
         comments: commentList,
+        totalTrackedChanges,
+        offset,
+        returnedTrackedChanges: revisionList.length,
+        hasMoreTrackedChanges: offset + revisionList.length < totalTrackedChanges,
         trackedChanges: revisionList,
       };
     });
+
+    const scopeLabel = paragraphIndex !== undefined ? `第 ${paragraphIndex + 1} 段：` : '';
+    const pagingNote = data.hasMoreTrackedChanges
+      ? `（本次返回 ${data.offset + 1}-${data.offset + data.returnedTrackedChanges} / 共 ${data.totalTrackedChanges} 条，可传 offset 继续翻页）`
+      : '';
 
     return {
       callId: call.id,
       name: call.name,
       ok: true,
-      summary: `${data.comments.length} 条批注 · ${data.trackedChanges.length} 条修订`,
+      summary: `${scopeLabel}${data.totalComments} 条批注 · ${data.returnedTrackedChanges}/${data.totalTrackedChanges} 条修订${pagingNote}`,
       output: data,
     };
   }
@@ -2065,8 +3171,10 @@ export class WordHostAdapter implements HostAdapter {
           sel.load('text');
           const selParas = sel.paragraphs;
           selParas.load('items/text');
+          const trackedProbe = queueHasTrackedChangesProbe(body);
           await context.sync();
 
+          const bodyHasTrackedChanges = readHasTrackedChangesProbe(trackedProbe);
           const selTextClean = sel.text.replace(/\r$/, '');
           const newNorm = newText.replace(/\r\n/g, '\n');
 
@@ -2077,6 +3185,7 @@ export class WordHostAdapter implements HostAdapter {
                 context,
                 selParas.items[0]!.getRange(Word.RangeLocation.content),
                 newNorm,
+                { hasTrackedChanges: bodyHasTrackedChanges },
               );
               return {
                 operation,
@@ -2103,6 +3212,7 @@ export class WordHostAdapter implements HostAdapter {
                   context,
                   selParas.items[i]!.getRange(Word.RangeLocation.content),
                   newLines[i]!,
+                  { hasTrackedChanges: bodyHasTrackedChanges },
                 );
                 if (res.applied) {
                   anyApplied = true;
@@ -2126,7 +3236,9 @@ export class WordHostAdapter implements HostAdapter {
             }
           }
 
-          const applied = await applyFineGrainedTextEdit(context, sel, newText);
+          const applied = await applyFineGrainedTextEdit(context, sel, newText, {
+            hasTrackedChanges: bodyHasTrackedChanges,
+          });
           return {
             operation,
             detail: applied.unchanged ? '选区文本无变化，未产生修订' : '已替换当前选区内容',
@@ -2141,14 +3253,17 @@ export class WordHostAdapter implements HostAdapter {
           const searchNorm = searchText.replace(/\r\n/g, '\n');
 
           // Word's Range.search() fails when the search string exceeds 255 characters or contains
-          // certain control chars. Fall back to JS substring matching inside paragraph.text and
-          // apply the fine-grained diff strictly to the matched slice.
+          // certain control chars. Fall back to JS substring matching inside the paragraph's effective
+          // current text and apply the fine-grained diff strictly to the matched slice.
           if (searchNorm.length > MAX_SAFE_WORD_SEARCH_LEN || containsUnsafeWordFindChar(searchNorm)) {
             const paragraphs = body.paragraphs;
             paragraphs.load('items/text');
+            const trackedProbe = queueHasTrackedChangesProbe(body);
             await context.sync();
 
+            const bodyHasTrackedChanges = readHasTrackedChangesProbe(trackedProbe);
             let targetPara: Word.Paragraph | undefined;
+            let targetEffectiveText = '';
             let matchOffset = -1;
 
             if (paragraphIndex !== undefined) {
@@ -2156,29 +3271,150 @@ export class WordHostAdapter implements HostAdapter {
               if (!targetPara) {
                 throw new Error(`段落索引 ${paragraphIndex} 越界`);
               }
+              const [paraView] = await inspectParagraphsRevisions(
+                context,
+                [targetPara],
+                [targetPara.text],
+                { bodyHasTrackedChanges },
+              );
+              if (paraView!.revisionStatus === 'deleted') {
+                if (newText.trim().length === 0) {
+                  return {
+                    operation,
+                    paragraphIndex,
+                    replacedText: searchText,
+                    newText,
+                    applied: false,
+                    unchanged: true,
+                    alreadyDeletedInTrackChanges: true,
+                    fineGrained: false,
+                    method: 'noop' as const,
+                    editCount: 0,
+                    edits: [],
+                    detail: `第 ${paragraphIndex + 1} 段已在修订模式中被标记为删除，无需重复删除`,
+                  };
+                }
+                throw new Error(`第 ${paragraphIndex + 1} 段已在修订模式中被整体删除，无法对其执行局部替换`);
+              }
+              targetEffectiveText = paraView!.currentText;
               matchOffset = findNonOverlappingIndexInText(
-                targetPara.text,
+                targetEffectiveText,
                 searchNorm,
                 occurrenceIndex,
                 false,
               );
+              if (
+                matchOffset < 0 &&
+                paraView!.deletedText &&
+                paraView!.deletedText.toLowerCase().includes(searchNorm.toLowerCase())
+              ) {
+                if (newText.trim().length === 0) {
+                  return {
+                    operation,
+                    paragraphIndex,
+                    replacedText: searchText,
+                    newText,
+                    applied: false,
+                    unchanged: true,
+                    alreadyDeletedInTrackChanges: true,
+                    fineGrained: false,
+                    method: 'noop' as const,
+                    editCount: 0,
+                    edits: [],
+                    detail: `目标文本「${searchText.slice(0, 60)}」已在修订模式中被标记为删除，无需重复删除`,
+                  };
+                }
+                throw new Error(
+                  `目标文本「${searchText.slice(0, 60)}」已在修订模式中被标记为删除，当前正文中已不存在该片段`,
+                );
+              }
             } else {
+              const needleLower = searchNorm.toLowerCase();
+              const effectiveTextByIdx = new Map<number, string>();
+
+              if (bodyHasTrackedChanges !== false) {
+                const candidateSet = new Set<number>();
+                paragraphs.items.forEach((p, idx) => {
+                  if (p.text.toLowerCase().includes(needleLower)) {
+                    candidateSet.add(idx);
+                  }
+                });
+                if (supportsWordApi('1.7') && paragraphs.items.length <= 600) {
+                  try {
+                    const cleanRes = paragraphs.items.map((p) =>
+                      p.getText({ includeTextMarkedAsDeleted: false }),
+                    );
+                    await context.sync();
+                    cleanRes.forEach((res, idx) => {
+                      if (res.value.toLowerCase().includes(needleLower)) {
+                        candidateSet.add(idx);
+                      }
+                    });
+                  } catch {
+                    // Continue with raw candidates
+                  }
+                } else if (supportsWordApi('1.6') && paragraphs.items.length <= 600) {
+                  try {
+                    const probes = paragraphs.items.map((p) => queueHasTrackedChangesProbe(p));
+                    await context.sync();
+                    probes.forEach((probe, idx) => {
+                      if (readHasTrackedChangesProbe(probe) === true) {
+                        candidateSet.add(idx);
+                      }
+                    });
+                  } catch {
+                    // Continue with raw candidates
+                  }
+                }
+
+                const candidateIndices = Array.from(candidateSet).sort((a, b) => a - b);
+                if (candidateIndices.length > 0) {
+                  const candidateParas = candidateIndices.map((idx) => paragraphs.items[idx]!);
+                  const candidateViews = await inspectParagraphsRevisions(
+                    context,
+                    candidateParas,
+                    candidateParas.map((p) => p.text),
+                    { bodyHasTrackedChanges },
+                  );
+                  candidateIndices.forEach((idx, i) => {
+                    const view = candidateViews[i]!;
+                    effectiveTextByIdx.set(
+                      idx,
+                      view.revisionStatus === 'deleted' ? '' : view.currentText,
+                    );
+                  });
+                }
+              }
+
               let remaining = occurrenceIndex;
-              for (const p of paragraphs.items) {
-                const idx = findNonOverlappingIndexInText(p.text, searchNorm, remaining, false);
+              for (let pIdx = 0; pIdx < paragraphs.items.length; pIdx++) {
+                const p = paragraphs.items[pIdx]!;
+                const effectiveText =
+                  bodyHasTrackedChanges === false
+                    ? p.text
+                    : effectiveTextByIdx.has(pIdx)
+                      ? effectiveTextByIdx.get(pIdx)!
+                      : p.text;
+                if (!effectiveText) continue;
+                const idx = findNonOverlappingIndexInText(
+                  effectiveText,
+                  searchNorm,
+                  remaining,
+                  false,
+                );
                 if (idx >= 0) {
                   targetPara = p;
+                  targetEffectiveText = effectiveText;
                   matchOffset = idx;
                   break;
                 }
-                const hay = p.text.toLowerCase();
-                const needle = searchNorm.toLowerCase();
+                const hay = effectiveText.toLowerCase();
                 let pos = 0;
-                while (needle && pos <= hay.length - needle.length) {
-                  const found = hay.indexOf(needle, pos);
+                while (needleLower && pos <= hay.length - needleLower.length) {
+                  const found = hay.indexOf(needleLower, pos);
                   if (found < 0) break;
                   remaining -= 1;
-                  pos = found + needle.length;
+                  pos = found + needleLower.length;
                 }
               }
             }
@@ -2187,15 +3423,15 @@ export class WordHostAdapter implements HostAdapter {
               throw new Error(`未找到精确匹配文本「${searchText.slice(0, 60)}」`);
             }
 
-            const paraText = targetPara.text;
             const updatedParaText =
-              paraText.slice(0, matchOffset) +
+              targetEffectiveText.slice(0, matchOffset) +
               newText.replace(/\r\n/g, '\n') +
-              paraText.slice(matchOffset + searchNorm.length);
+              targetEffectiveText.slice(matchOffset + searchNorm.length);
             const applied = await applyFineGrainedTextEdit(
               context,
               targetPara.getRange(Word.RangeLocation.content),
               updatedParaText,
+              { hasTrackedChanges: bodyHasTrackedChanges },
             );
             return {
               operation,
@@ -2207,29 +3443,132 @@ export class WordHostAdapter implements HostAdapter {
           }
 
           let scope: Word.Body | Word.Paragraph = body;
+          let bodyHasTrackedChanges: boolean | null = null;
+          let targetParaView: ParagraphRevisionView | null = null;
+
           if (paragraphIndex !== undefined) {
             const paragraphs = body.paragraphs;
-            paragraphs.load('items');
+            paragraphs.load('items/text');
+            const trackedProbe = queueHasTrackedChangesProbe(body);
             await context.sync();
+            bodyHasTrackedChanges = readHasTrackedChangesProbe(trackedProbe);
+
             const targetPara = paragraphs.items[paragraphIndex];
             if (!targetPara) {
               throw new Error(`段落索引 ${paragraphIndex} 越界`);
             }
+            if (bodyHasTrackedChanges !== false) {
+              const [pv] = await inspectParagraphsRevisions(
+                context,
+                [targetPara],
+                [targetPara.text],
+                { bodyHasTrackedChanges },
+              );
+              targetParaView = pv!;
+              if (targetParaView.revisionStatus === 'deleted') {
+                if (newText.trim().length === 0) {
+                  return {
+                    operation,
+                    paragraphIndex,
+                    replacedText: searchText,
+                    newText,
+                    applied: false,
+                    unchanged: true,
+                    alreadyDeletedInTrackChanges: true,
+                    fineGrained: false,
+                    method: 'noop' as const,
+                    editCount: 0,
+                    edits: [],
+                    detail: `第 ${paragraphIndex + 1} 段已在修订模式中被标记为删除，无需重复删除`,
+                  };
+                }
+                throw new Error(`第 ${paragraphIndex + 1} 段已在修订模式中被整体删除，无法对其执行局部替换`);
+              }
+            }
             scope = targetPara;
+          } else {
+            const trackedProbe = queueHasTrackedChangesProbe(body);
+            if (trackedProbe) {
+              await context.sync();
+              bodyHasTrackedChanges = readHasTrackedChangesProbe(trackedProbe);
+            }
           }
 
           const matches = scope.search(escapeWordFindLiteral(searchNorm), {
             matchCase: false,
             matchWildcards: false,
           });
-          matches.load('items');
+          matches.load('items/text');
           await context.sync();
 
-          const hit = matches.items[occurrenceIndex];
+          let hit: Word.Range | undefined = matches.items[occurrenceIndex];
+          let deletedHitCount = 0;
+
+          if (bodyHasTrackedChanges !== false && matches.items.length > 0) {
+            // Skip search hits that live exclusively inside already-deleted Track Changes runs
+            const inspectLimit = Math.min(matches.items.length, occurrenceIndex + 20);
+            const candidates = matches.items.slice(0, inspectLimit);
+            const hitProbes = candidates.map((m) => queueHasTrackedChangesProbe(m));
+            if (hitProbes.some((p) => p !== null)) {
+              await context.sync();
+            }
+
+            const activeHits: Word.Range[] = [];
+            for (let i = 0; i < candidates.length; i++) {
+              const cand = candidates[i]!;
+              const hasTc = readHasTrackedChangesProbe(hitProbes[i] ?? null);
+              if (hasTc === false) {
+                activeHits.push(cand);
+                if (activeHits.length > occurrenceIndex) break;
+                continue;
+              }
+              const candRev = await inspectRangeRevision(context, cand, cand.text, {
+                skipTrackedCheck: hasTc === true,
+              });
+              if (candRev.revisionStatus === 'deleted') {
+                deletedHitCount += 1;
+                continue;
+              }
+              activeHits.push(cand);
+              if (activeHits.length > occurrenceIndex) break;
+            }
+            hit = activeHits[occurrenceIndex];
+          }
+
           if (!hit) {
+            const existedInDeleted =
+              deletedHitCount > 0 ||
+              Boolean(
+                targetParaView?.deletedText &&
+                  targetParaView.deletedText.toLowerCase().includes(searchNorm.toLowerCase()),
+              );
+            if (existedInDeleted) {
+              if (newText.trim().length === 0) {
+                return {
+                  operation,
+                  paragraphIndex,
+                  replacedText: searchText,
+                  newText,
+                  applied: false,
+                  unchanged: true,
+                  alreadyDeletedInTrackChanges: true,
+                  fineGrained: false,
+                  method: 'noop' as const,
+                  editCount: 0,
+                  edits: [],
+                  detail: `目标文本「${searchText}」已在修订模式中被标记为删除，无需重复删除`,
+                };
+              }
+              throw new Error(
+                `目标文本「${searchText}」仅存在于修订模式已删除内容中，当前生效正文中无此文本`,
+              );
+            }
             throw new Error(`未找到精确匹配文本「${searchText}」`);
           }
-          const applied = await applyFineGrainedTextEdit(context, hit, newText);
+
+          const applied = await applyFineGrainedTextEdit(context, hit, newText, {
+            hasTrackedChanges: bodyHasTrackedChanges,
+          });
           return {
             operation,
             paragraphIndex,
@@ -2244,20 +3583,52 @@ export class WordHostAdapter implements HostAdapter {
             throw new Error(`${operation} 必须提供 paragraphIndex 参数`);
           }
           const paragraphs = body.paragraphs;
-          paragraphs.load('items/style');
+          paragraphs.load('items/style,items/text');
+          const trackedProbe = queueHasTrackedChangesProbe(body);
           await context.sync();
 
+          const bodyHasTrackedChanges = readHasTrackedChangesProbe(trackedProbe);
           const targetPara = paragraphs.items[paragraphIndex];
           if (!targetPara) {
             throw new Error(`段落索引 ${paragraphIndex} 越界（共 ${paragraphs.items.length} 段）`);
           }
 
           if (operation === 'replace_paragraph') {
+            if (bodyHasTrackedChanges !== false) {
+              const [paraView] = await inspectParagraphsRevisions(
+                context,
+                [targetPara],
+                [targetPara.text],
+                { bodyHasTrackedChanges },
+              );
+              if (paraView!.revisionStatus === 'deleted') {
+                if (newText.trim().length === 0) {
+                  return {
+                    operation,
+                    paragraphIndex,
+                    style: targetPara.style,
+                    applied: false,
+                    unchanged: true,
+                    alreadyDeletedInTrackChanges: true,
+                    fineGrained: false,
+                    method: 'noop' as const,
+                    editCount: 0,
+                    edits: [],
+                    detail: `第 ${paragraphIndex + 1} 段已在修订模式中被标记为删除，无需重复删除`,
+                  };
+                }
+                throw new Error(
+                  `第 ${paragraphIndex + 1} 段已在修订模式中被标记为删除（尚未接受），无法直接改写；如需新增内容请在相邻有效段落后使用 insert_after_paragraph，或先处理已有修订`,
+                );
+              }
+            }
+
             const origStyle = targetPara.style;
             const applied = await applyFineGrainedTextEdit(
               context,
               targetPara.getRange(Word.RangeLocation.content),
               newText,
+              { hasTrackedChanges: bodyHasTrackedChanges },
             );
             if (style && style !== origStyle) {
               targetPara.style = style;
@@ -2295,12 +3666,16 @@ export class WordHostAdapter implements HostAdapter {
 
     const editVal = result.value as {
       unchanged?: boolean;
+      alreadyDeletedInTrackChanges?: boolean;
+      detail?: string;
       fineGrained?: boolean;
       editCount?: number;
       method?: string;
     };
     let summary: string;
-    if (editVal.unchanged) {
+    if (editVal.alreadyDeletedInTrackChanges) {
+      summary = editVal.detail || '目标内容已在修订模式中被标记为删除，无需重复删除';
+    } else if (editVal.unchanged) {
       summary = '文本无变化，未产生修订';
     } else if (result.tracked) {
       summary =
@@ -2484,43 +3859,94 @@ export class WordHostAdapter implements HostAdapter {
   }
 
   private async execResolveTrackedChanges(call: ToolCallRequest): Promise<ToolCallResult> {
-    if (!supportsWordApi('1.7')) {
+    if (!supportsWordApi('1.6')) {
       return {
         callId: call.id,
         name: call.name,
         ok: false,
-        error: '当前 Word 版本不支持 WordApi 1.7 自动接受/拒绝修订接口，请在 Word「审阅」选项卡中操作。',
+        error: '当前 Word 版本不支持 WordApi 1.6 自动接受/拒绝修订接口，请在 Word「审阅」选项卡中操作。',
       };
     }
 
     const action = call.args.action === 'reject' ? 'reject' : 'accept';
     const containsText = call.args.containsText ? String(call.args.containsText) : '';
+    const paragraphIndex =
+      call.args.paragraphIndex !== undefined && call.args.paragraphIndex !== null
+        ? Math.floor(Number(call.args.paragraphIndex))
+        : undefined;
 
     const count = await Word.run(async (context) => {
-      const changes = context.document.body.getTrackedChanges();
-      changes.load('items/text');
+      const body = context.document.body;
+      let scope: Word.Body | Word.Paragraph = body;
+      if (paragraphIndex !== undefined) {
+        if (!Number.isFinite(paragraphIndex) || paragraphIndex < 0) {
+          throw new Error('paragraphIndex 必须是 >= 0 的整数');
+        }
+        const paras = body.paragraphs;
+        paras.load('items');
+        await context.sync();
+        const targetPara = paras.items[paragraphIndex];
+        if (!targetPara) {
+          throw new Error(`段落索引 ${paragraphIndex} 越界（共 ${paras.items.length} 段）`);
+        }
+        scope = targetPara;
+      }
+
+      const changes = scope.getTrackedChanges();
+      changes.load('items/text,items/type');
       await context.sync();
 
+      // If filtering by containsText, recover empty Deleted TrackedChange.text via OOXML (#5188)
+      const resolvedTexts = new Map<number, string>();
+      if (containsText) {
+        const emptyDelIndices: number[] = [];
+        changes.items.forEach((tc, idx) => {
+          if (!tc.text && String(tc.type) === 'Deleted') {
+            emptyDelIndices.push(idx);
+          }
+        });
+        for (let s = 0; s < emptyDelIndices.length; s += OOXML_REVISION_BATCH_SIZE) {
+          const chunk = emptyDelIndices.slice(s, s + OOXML_REVISION_BATCH_SIZE);
+          try {
+            const batch = chunk.map((idx) => ({
+              idx,
+              res: changes.items[idx]!.getRange().getOoxml(),
+            }));
+            await context.sync();
+            for (const { idx, res } of batch) {
+              const parsed = parseWordRangeOoxml(res.value || '');
+              if (parsed) {
+                resolvedTexts.set(idx, parsed.deletedText || parsed.originalText || parsed.currentText);
+              }
+            }
+          } catch {
+            // Best-effort recovery
+          }
+        }
+      }
+
       let handled = 0;
-      for (const tc of changes.items) {
-        if (containsText && !tc.text.includes(containsText)) continue;
+      changes.items.forEach((tc, idx) => {
+        const effectiveText = tc.text || resolvedTexts.get(idx) || '';
+        if (containsText && !effectiveText.includes(containsText)) return;
         if (action === 'accept') {
           tc.accept();
         } else {
           tc.reject();
         }
         handled++;
-      }
+      });
       await context.sync();
       return handled;
     });
 
+    const scopeLabel = paragraphIndex !== undefined ? `第 ${paragraphIndex + 1} 段内 ` : '';
     return {
       callId: call.id,
       name: call.name,
       ok: true,
-      summary: `已${action === 'accept' ? '接受' : '拒绝'} ${count} 条修订`,
-      output: { action, handledCount: count },
+      summary: `已${action === 'accept' ? '接受' : '拒绝'} ${scopeLabel}${count} 条修订`,
+      output: { action, ...(paragraphIndex !== undefined ? { paragraphIndex } : {}), handledCount: count },
     };
   }
 

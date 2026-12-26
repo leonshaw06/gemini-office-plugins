@@ -56,6 +56,7 @@ namespace GeminiPdfSidebar
         public const int GWL_EXSTYLE = -20;
         public const int WS_EX_TOOLWINDOW = 0x00000080;
         public const int WS_EX_NOACTIVATE = 0x08000000;
+        public const int DWMWA_TRANSITIONS_FORCEDISABLED = 3;
         public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
         public const int DWMWA_CLOAKED = 14;
         public const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
@@ -65,6 +66,7 @@ namespace GeminiPdfSidebar
         public const uint SWP_NOZORDER = 0x0004;
         public const uint SWP_SHOWWINDOW = 0x0040;
         public const uint SWP_HIDEWINDOW = 0x0080;
+        public const uint SWP_ASYNCWINDOWPOS = 0x4000;
         public const int SW_HIDE = 0;
         public const int SW_SHOWNORMAL = 1;
         public const int SW_SHOWMAXIMIZED = 3;
@@ -261,6 +263,18 @@ namespace GeminiPdfSidebar
         [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
         [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
         [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+        [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+
+        public static void SetDwmTransitionsDisabled(IntPtr hWnd, bool disabled)
+        {
+            if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return;
+            try
+            {
+                int val = disabled ? 1 : 0;
+                DwmSetWindowAttribute(hWnd, DWMWA_TRANSITIONS_FORCEDISABLED, ref val, Marshal.SizeOf(typeof(int)));
+            }
+            catch { }
+        }
 
         public static string GetClassNameStr(IntPtr hWnd)
         {
@@ -422,6 +436,207 @@ namespace GeminiPdfSidebar
         }
     }
 
+    internal static class AcrobatZoomHelper
+    {
+        public const int AVZoomNoVary = 0;
+        public const int AVZoomFitPage = 1;
+        public const int AVZoomFitWidth = 2;
+
+        private static readonly object ComLock = new object();
+
+        private static void ReleaseCom(object obj)
+        {
+            if (obj != null)
+            {
+                try
+                {
+                    if (Marshal.IsComObject(obj))
+                    {
+                        Marshal.FinalReleaseComObject(obj);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static object InvokeCom(object target, string methodName, object[] args)
+        {
+            return target.GetType().InvokeMember(
+                methodName,
+                System.Reflection.BindingFlags.InvokeMethod,
+                null,
+                target,
+                args
+            );
+        }
+
+        public static void EnsureFitWidthAndLockAsync(
+            IntPtr acroHwnd,
+            int targetAcroWidthPx,
+            int cachedFittedWidthPx,
+            int cachedFittedScale,
+            string cachedFittedTitle,
+            int delayMs,
+            bool lockAfterFit,
+            Action<int, int, int, string, bool> onCompleted)
+        {
+            if (acroHwnd == IntPtr.Zero) return;
+            Thread t = new Thread(new ThreadStart(delegate
+            {
+                if (delayMs > 0) Thread.Sleep(delayMs);
+                int prevType = -1;
+                int prevScale = 0;
+                int finalScale = 0;
+                string docTitle = "";
+                bool ok = false;
+                bool locked = false;
+                lock (ComLock)
+                {
+                    if (!Native.IsWindow(acroHwnd) || !Native.IsWindowVisible(acroHwnd) || Native.IsIconic(acroHwnd))
+                    {
+                        return;
+                    }
+                    docTitle = Native.GetWindowTextStr(acroHwnd);
+                    object app = null;
+                    object av = null;
+                    object pv = null;
+                    try
+                    {
+                        Type comType = Type.GetTypeFromProgID("AcroExch.App");
+                        if (comType == null) return;
+                        app = Activator.CreateInstance(comType);
+                        if (app == null) return;
+                        av = InvokeCom(app, "GetActiveDoc", null);
+                        if (av == null) return;
+                        pv = InvokeCom(av, "GetAVPageView", null);
+                        if (pv == null) return;
+
+                        try { prevType = Convert.ToInt32(InvokeCom(pv, "GetZoomType", null)); } catch { prevType = -1; }
+                        try { prevScale = Convert.ToInt32(InvokeCom(pv, "GetZoom", null)); } catch { prevScale = 0; }
+
+                        // Fast path: if already locked at the exact fitted percentage for this width & document,
+                        // skip ZoomTo completely so Acrobat does 0ms of redundant PDF re-layout/repaint!
+                        if (lockAfterFit &&
+                            prevType == AVZoomNoVary &&
+                            cachedFittedScale >= 10 &&
+                            prevScale == cachedFittedScale &&
+                            targetAcroWidthPx > 0 &&
+                            Math.Abs(targetAcroWidthPx - cachedFittedWidthPx) <= 6 &&
+                            string.Equals(docTitle, cachedFittedTitle, StringComparison.Ordinal))
+                        {
+                            finalScale = prevScale;
+                            locked = true;
+                            ok = true;
+                        }
+                        else
+                        {
+                            if (prevType != AVZoomFitWidth)
+                            {
+                                InvokeCom(pv, "ZoomTo", new object[] { (short)AVZoomFitWidth, (short)0 });
+                            }
+                            try { finalScale = Convert.ToInt32(InvokeCom(pv, "GetZoom", null)); } catch { finalScale = prevScale; }
+                            if (lockAfterFit && finalScale >= 10 && finalScale <= 6400)
+                            {
+                                InvokeCom(pv, "ZoomTo", new object[] { (short)AVZoomNoVary, (short)finalScale });
+                                locked = true;
+                            }
+                            ok = true;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Error("AcrobatZoomHelper.EnsureFitWidthAndLockAsync failed: " + ex.Message);
+                    }
+                    finally
+                    {
+                        ReleaseCom(pv);
+                        ReleaseCom(av);
+                        ReleaseCom(app);
+                        pv = null;
+                        av = null;
+                        app = null;
+                    }
+                }
+                if (ok && onCompleted != null)
+                {
+                    try { onCompleted(prevType, prevScale, finalScale, docTitle, locked); } catch { }
+                }
+            }));
+            t.IsBackground = true;
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start();
+        }
+
+        public static void LockCurrentZoomSync(IntPtr acroHwnd, int maxWaitMs)
+        {
+            if (acroHwnd == IntPtr.Zero) return;
+            ManualResetEvent done = new ManualResetEvent(false);
+            Thread t = new Thread(new ThreadStart(delegate
+            {
+                try
+                {
+                    lock (ComLock)
+                    {
+                        if (!Native.IsWindow(acroHwnd) || !Native.IsWindowVisible(acroHwnd) || Native.IsIconic(acroHwnd))
+                        {
+                            return;
+                        }
+                        object app = null;
+                        object av = null;
+                        object pv = null;
+                        try
+                        {
+                            Type comType = Type.GetTypeFromProgID("AcroExch.App");
+                            if (comType == null) return;
+                            app = Activator.CreateInstance(comType);
+                            if (app == null) return;
+                            av = InvokeCom(app, "GetActiveDoc", null);
+                            if (av == null) return;
+                            pv = InvokeCom(av, "GetAVPageView", null);
+                            if (pv == null) return;
+
+                            int curType = -1;
+                            int curZoom = 0;
+                            try { curType = Convert.ToInt32(InvokeCom(pv, "GetZoomType", null)); } catch { curType = -1; }
+                            try { curZoom = Convert.ToInt32(InvokeCom(pv, "GetZoom", null)); } catch { curZoom = 0; }
+
+                            // Convert FitWidth to fixed zoom at the exact current scale (0 visual change, tile cache stays hot)
+                            // so maximizing Acrobat expands cleanly in one motion without blowing up to ~160% or blanking out.
+                            if (curType == AVZoomFitWidth && curZoom >= 10 && curZoom <= 6400)
+                            {
+                                InvokeCom(pv, "ZoomTo", new object[] { (short)AVZoomNoVary, (short)curZoom });
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Error("AcrobatZoomHelper.LockCurrentZoomSync failed: " + ex.Message);
+                        }
+                        finally
+                        {
+                            ReleaseCom(pv);
+                            ReleaseCom(av);
+                            ReleaseCom(app);
+                            pv = null;
+                            av = null;
+                            app = null;
+                        }
+                    }
+                }
+                finally
+                {
+                    try { done.Set(); } catch { }
+                }
+            }));
+            t.IsBackground = true;
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start();
+            if (maxWaitMs > 0)
+            {
+                done.WaitOne(maxWaitMs);
+            }
+        }
+    }
+
     internal sealed class HandleWindow : Window
     {
         private const int DEFAULT_SIDEBAR_WIDTH_DIP = 400;
@@ -452,6 +667,11 @@ namespace GeminiPdfSidebar
 
             public Native.RECT LastAppliedAcroVisual;
             public bool HasAppliedAcro;
+
+            public bool HasSavedZoom;
+            public int SavedZoomType;
+            public int SavedZoomScale;
+            public string SavedZoomTitle;
         }
 
         private enum MoveSizeKind
@@ -480,6 +700,10 @@ namespace GeminiPdfSidebar
 
         private readonly Dictionary<IntPtr, DockState> _dockedStates = new Dictionary<IntPtr, DockState>();
         private readonly Dictionary<IntPtr, Native.MARGIN> _framePaddingCache = new Dictionary<IntPtr, Native.MARGIN>();
+        private readonly HashSet<IntPtr> _dwmSuppressedHwnds = new HashSet<IntPtr>();
+        private readonly DispatcherTimer _dwmRestoreTimer;
+        private readonly DispatcherTimer _pendingHideSbTimer;
+        private IntPtr _pendingHideSbHwnd = IntPtr.Zero;
 
         private IntPtr _selfHwnd = IntPtr.Zero;
         private IntPtr _acroHwnd = IntPtr.Zero;
@@ -499,6 +723,9 @@ namespace GeminiPdfSidebar
         private bool _wasAcrobatHidden = false;
         private DateTime _justRestoredUntilUtc = DateTime.MinValue;
         private DateTime _suppressExternalDetectUntilUtc = DateTime.MinValue;
+        private DateTime _pillLockUntilUtc = DateTime.MinValue;
+        private DateTime _transitionSettleUntilUtc = DateTime.MinValue;
+        private volatile bool _acrobatZoomIsLiveFitWidth = false;
         private Native.WinEventDelegate _winEventDelegate;
         private IntPtr _fgHook = IntPtr.Zero;
         private IntPtr _minHook = IntPtr.Zero;
@@ -511,6 +738,11 @@ namespace GeminiPdfSidebar
         private IntPtr _lastForegroundHwnd = IntPtr.Zero;
         private Native.RECT _lastAppliedSbVisual;
         private bool _hasAppliedSb = false;
+        private string _lastFitWidthTitle = "";
+        private DateTime _lastFitWidthTriggerUtc = DateTime.MinValue;
+        private int _cachedFittedAcroWidthPx = 0;
+        private int _cachedFittedZoomScale = 0;
+        private string _cachedFittedDocTitle = "";
 
         // Active user move/resize tracking
         private IntPtr _moveSizeHwnd = IntPtr.Zero;
@@ -626,6 +858,12 @@ namespace GeminiPdfSidebar
             _dragSyncTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(25) };
             _dragSyncTimer.Tick += OnDragSyncTick;
 
+            _dwmRestoreTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(140) };
+            _dwmRestoreTimer.Tick += OnDwmRestoreTick;
+
+            _pendingHideSbTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(60) };
+            _pendingHideSbTimer.Tick += OnPendingHideSbTick;
+
             StartSignalWatcher();
             StartSseFocusListener();
 
@@ -636,6 +874,57 @@ namespace GeminiPdfSidebar
             else
             {
                 Dispatcher.BeginInvoke(new Action(AdoptVisibleSidebarIfPresent), DispatcherPriority.Background);
+            }
+        }
+
+        private void SuppressDwmTransitionsBriefly(IntPtr h1, IntPtr h2)
+        {
+            if (h1 != IntPtr.Zero && Native.IsWindow(h1))
+            {
+                Native.SetDwmTransitionsDisabled(h1, true);
+                _dwmSuppressedHwnds.Add(h1);
+            }
+            if (h2 != IntPtr.Zero && Native.IsWindow(h2))
+            {
+                Native.SetDwmTransitionsDisabled(h2, true);
+                _dwmSuppressedHwnds.Add(h2);
+            }
+            _dwmRestoreTimer.Stop();
+            _dwmRestoreTimer.Start();
+        }
+
+        private void RestoreAllDwmTransitions()
+        {
+            _dwmRestoreTimer.Stop();
+            if (_dwmSuppressedHwnds.Count == 0) return;
+            foreach (IntPtr h in _dwmSuppressedHwnds)
+            {
+                Native.SetDwmTransitionsDisabled(h, false);
+            }
+            _dwmSuppressedHwnds.Clear();
+        }
+
+        private void OnDwmRestoreTick(object sender, EventArgs e)
+        {
+            RestoreAllDwmTransitions();
+        }
+
+        private void CancelPendingHideSb()
+        {
+            _pendingHideSbTimer.Stop();
+            _pendingHideSbHwnd = IntPtr.Zero;
+        }
+
+        private void OnPendingHideSbTick(object sender, EventArgs e)
+        {
+            _pendingHideSbTimer.Stop();
+            IntPtr h = _pendingHideSbHwnd;
+            _pendingHideSbHwnd = IntPtr.Zero;
+            if (_sidebarExpanded || h == IntPtr.Zero || !Native.IsWindow(h)) return;
+            if (Native.IsWindowVisible(h))
+            {
+                SuppressDwmTransitionsBriefly(IntPtr.Zero, h);
+                Native.ShowWindow(h, Native.SW_HIDE);
             }
         }
 
@@ -673,7 +962,64 @@ namespace GeminiPdfSidebar
                     }
                 }
                 Logger.Info("Adopted already-visible PDF sidebar window into docked mode.");
+                TriggerFitWidthForAcrobat(acro, false, true, 80);
             }
+        }
+
+        private void TriggerFitWidthForAcrobat(IntPtr acroHwnd, bool captureSavedZoom, bool lockAfterFit, int delayMs)
+        {
+            if (acroHwnd == IntPtr.Zero || !Native.IsWindow(acroHwnd) || !Native.IsWindowVisible(acroHwnd) || Native.IsIconic(acroHwnd))
+            {
+                return;
+            }
+            DateTime now = DateTime.UtcNow;
+            if (!captureSavedZoom && lockAfterFit && (now - _lastFitWidthTriggerUtc).TotalMilliseconds < 150)
+            {
+                return;
+            }
+            _lastFitWidthTriggerUtc = now;
+            _lastFitWidthTitle = Native.GetWindowTextStr(acroHwnd);
+            if (!lockAfterFit)
+            {
+                _acrobatZoomIsLiveFitWidth = true;
+            }
+
+            int targetW = Native.GetVisualRect(acroHwnd).Width;
+            int cachedW = _cachedFittedAcroWidthPx;
+            int cachedScale = _cachedFittedZoomScale;
+            string cachedTitle = _cachedFittedDocTitle;
+
+            AcrobatZoomHelper.EnsureFitWidthAndLockAsync(
+                acroHwnd,
+                targetW,
+                cachedW,
+                cachedScale,
+                cachedTitle,
+                delayMs,
+                lockAfterFit,
+                delegate(int prevType, int prevScale, int finalScale, string docTitle, bool locked)
+                {
+                    _acrobatZoomIsLiveFitWidth = !locked;
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (locked && finalScale >= 10)
+                        {
+                            _cachedFittedAcroWidthPx = Native.IsWindow(acroHwnd) ? Native.GetVisualRect(acroHwnd).Width : targetW;
+                            _cachedFittedZoomScale = finalScale;
+                            _cachedFittedDocTitle = docTitle;
+                        }
+                        if (!captureSavedZoom) return;
+                        DockState st;
+                        if (_dockedStates.TryGetValue(acroHwnd, out st) && !st.HasSavedZoom && prevType >= 0)
+                        {
+                            st.HasSavedZoom = true;
+                            st.SavedZoomType = prevType;
+                            st.SavedZoomScale = prevScale;
+                            st.SavedZoomTitle = docTitle;
+                        }
+                    }));
+                }
+            );
         }
 
         private static int GetMinSidebarWidthPx(double scale)
@@ -1145,6 +1491,11 @@ namespace GeminiPdfSidebar
             double scale = Native.GetScaleForWindow(acro);
             Native.RECT work = Native.GetWorkArea(acro);
             Native.RECT origVis = Native.GetVisualRect(acro);
+            // Clamp captured visual rect to the monitor work area so minor frame-padding drift never accumulates
+            if (origVis.Left < work.Left || origVis.Left - work.Left <= 16) origVis.Left = work.Left;
+            if (origVis.Top < work.Top || origVis.Top - work.Top <= 16) origVis.Top = work.Top;
+            if (origVis.Right > work.Right || work.Right - origVis.Right <= 16) origVis.Right = work.Right;
+            if (origVis.Bottom > work.Bottom || work.Bottom - origVis.Bottom <= 16) origVis.Bottom = work.Bottom;
             bool wasZoomed = Native.IsZoomed(acro);
             Native.WINDOWPLACEMENT wp = new Native.WINDOWPLACEMENT();
             wp.length = Marshal.SizeOf(typeof(Native.WINDOWPLACEMENT));
@@ -1257,16 +1608,21 @@ namespace GeminiPdfSidebar
             };
         }
 
-        private void RestoreDockedAcrobat(IntPtr acroHwnd, bool restoreFocus)
+        private Native.RECT RestoreDockedAcrobat(IntPtr acroHwnd, bool restoreFocus)
         {
-            if (acroHwnd == IntPtr.Zero) return;
+            Native.RECT finalTarget = new Native.RECT();
+            if (acroHwnd == IntPtr.Zero) return finalTarget;
             DockState st;
-            if (!_dockedStates.TryGetValue(acroHwnd, out st)) return;
+            if (!_dockedStates.TryGetValue(acroHwnd, out st))
+            {
+                if (Native.IsWindow(acroHwnd)) finalTarget = Native.GetVisualRect(acroHwnd);
+                return finalTarget;
+            }
             _dockedStates.Remove(acroHwnd);
 
             if (!Native.IsWindow(acroHwnd) || Native.IsIconic(acroHwnd) || !Native.IsWindowVisible(acroHwnd))
             {
-                return;
+                return finalTarget;
             }
 
             try
@@ -1275,35 +1631,31 @@ namespace GeminiPdfSidebar
                 bool sameMonitor = Native.RectEquals(curWork, st.PreDockWorkArea, 20);
                 IntPtr prevFg = Native.GetForegroundWindow();
 
+                // Only run COM lock synchronously if Acrobat is currently in live FitWidth mode (e.g. mid-drag collapse).
+                // In normal docked state, zoom is already pre-locked at the exact FitWidth percentage -> 0ms COM wait!
+                if (_acrobatZoomIsLiveFitWidth)
+                {
+                    AcrobatZoomHelper.LockCurrentZoomSync(acroHwnd, 200);
+                    _acrobatZoomIsLiveFitWidth = false;
+                }
+
                 if (st.WasZoomed)
                 {
-                    if (restoreFocus)
-                    {
-                        Native.SetForegroundWindow(acroHwnd);
-                    }
-                    // Use ShowWindow(SW_MAXIMIZE) directly instead of SetWindowPlacement so Windows 11 DWM
-                    // smoothly expands from the current docked left rect instead of replaying a bottom-up
-                    // open/restore animation from the old rcNormalPosition.
-                    Native.ShowWindow(acroHwnd, Native.SW_MAXIMIZE);
-                    if (!restoreFocus && prevFg != IntPtr.Zero && prevFg != acroHwnd && prevFg != _sidebarHwnd && Native.IsWindow(prevFg))
-                    {
-                        Native.SetForegroundWindow(prevFg);
-                    }
+                    finalTarget = curWork;
                 }
                 else
                 {
                     Native.RECT curVis = Native.GetVisualRect(acroHwnd);
-                    Native.RECT restoreTarget;
                     if (sameMonitor &&
                         Math.Abs(curVis.Left - st.GroupLeft) <= 60 &&
                         Math.Abs(curVis.Top - st.GroupTop) <= 60)
                     {
-                        restoreTarget = st.PreDockVisualRect;
+                        finalTarget = st.PreDockVisualRect;
                     }
                     else
                     {
                         int desiredW = Math.Min(curWork.Right - curVis.Left, Math.Max(curVis.Width, st.PreDockVisualRect.Width));
-                        restoreTarget = new Native.RECT
+                        finalTarget = new Native.RECT
                         {
                             Left = curVis.Left,
                             Top = curVis.Top,
@@ -1311,19 +1663,35 @@ namespace GeminiPdfSidebar
                             Bottom = curVis.Bottom
                         };
                     }
-                    SetVisualRectCached(
-                        acroHwnd,
-                        restoreTarget.Left,
-                        restoreTarget.Top,
-                        restoreTarget.Width,
-                        restoreTarget.Height,
-                        IntPtr.Zero,
-                        Native.SWP_NOACTIVATE | Native.SWP_NOZORDER
-                    );
-                    if (restoreFocus)
-                    {
-                        Native.SetForegroundWindow(acroHwnd);
-                    }
+                }
+
+                // Clamp strictly within current monitor work area
+                if (finalTarget.Left < curWork.Left) finalTarget.Left = curWork.Left;
+                if (finalTarget.Top < curWork.Top) finalTarget.Top = curWork.Top;
+                if (finalTarget.Right > curWork.Right) finalTarget.Right = curWork.Right;
+                if (finalTarget.Bottom > curWork.Bottom) finalTarget.Bottom = curWork.Bottom;
+
+                // Synchronous SetWindowPos (~34ms) keeps Acrobat expansion and sidebar hiding locked to the exact same frame
+                uint flags = restoreFocus
+                    ? Native.SWP_SHOWWINDOW
+                    : (Native.SWP_NOACTIVATE | Native.SWP_NOZORDER);
+                IntPtr zTarget = restoreFocus ? Native.HWND_TOP : IntPtr.Zero;
+                SetVisualRectCached(
+                    acroHwnd,
+                    finalTarget.Left,
+                    finalTarget.Top,
+                    finalTarget.Width,
+                    finalTarget.Height,
+                    zTarget,
+                    flags
+                );
+                if (restoreFocus)
+                {
+                    Native.SetForegroundWindow(acroHwnd);
+                }
+                else if (prevFg != IntPtr.Zero && prevFg != acroHwnd && prevFg != _sidebarHwnd && Native.IsWindow(prevFg))
+                {
+                    Native.SetForegroundWindow(prevFg);
                 }
                 Logger.Info(string.Format("Restored Acrobat hwnd=0x{0:X} wasZoomed={1}", acroHwnd.ToInt64(), st.WasZoomed));
             }
@@ -1331,6 +1699,7 @@ namespace GeminiPdfSidebar
             {
                 Logger.Error("RestoreDockedAcrobat failed: " + ex.Message);
             }
+            return finalTarget;
         }
 
         private void RestoreAllDockedAcrobatWindows(bool restoreFocus)
@@ -1422,6 +1791,7 @@ namespace GeminiPdfSidebar
         private void ShowSidebar()
         {
             CancelMoveSize();
+            CancelPendingHideSb();
             IntPtr acro = FindActiveAcrobatWindow();
             if (acro != IntPtr.Zero) _acroHwnd = acro;
 
@@ -1436,40 +1806,26 @@ namespace GeminiPdfSidebar
             _sidebarExpanded = true;
             _lastAppliedPosKey = "";
             _lastZPairKey = "";
-            _suppressExternalDetectUntilUtc = DateTime.UtcNow.AddMilliseconds(wasAlreadyExpanded ? 200 : 450);
+            _suppressExternalDetectUntilUtc = DateTime.UtcNow.AddMilliseconds(wasAlreadyExpanded ? 200 : 350);
+            _transitionSettleUntilUtc = DateTime.UtcNow.AddMilliseconds(120);
 
             Native.RECT initialSbRect = new Native.RECT { Left = 800, Top = 0, Right = 800 + _savedWidthDip, Bottom = 820 };
+            Native.RECT acroTarget = new Native.RECT();
+            Native.RECT work = new Native.RECT();
+            DockState st = null;
+            bool hasAcroTargets = false;
             double scale = 1.0;
 
             if (_acroHwnd != IntPtr.Zero && Native.IsWindow(_acroHwnd) && !Native.IsIconic(_acroHwnd))
             {
                 scale = Native.GetScaleForWindow(_acroHwnd);
-                Native.RECT work = Native.GetWorkArea(_acroHwnd);
+                work = Native.GetWorkArea(_acroHwnd);
                 int desiredSbPx = (int)Math.Round(_savedWidthDip * scale);
-                DockState st = EnsureDockState(_acroHwnd, desiredSbPx);
+                st = EnsureDockState(_acroHwnd, desiredSbPx);
                 if (st != null)
                 {
-                    Native.RECT acroTarget;
                     ComputeDockedRects(st, work, scale, desiredSbPx, out acroTarget, out initialSbRect);
-                    // Narrow Acrobat immediately so the right-hand slot opens cleanly before/as Edge appears
-                    if (Native.IsZoomed(_acroHwnd))
-                    {
-                        UnmaximizeWindowToVisualRect(_acroHwnd, acroTarget, scale, false);
-                    }
-                    else
-                    {
-                        SetVisualRectCached(
-                            _acroHwnd,
-                            acroTarget.Left,
-                            acroTarget.Top,
-                            acroTarget.Width,
-                            acroTarget.Height,
-                            IntPtr.Zero,
-                            Native.SWP_NOACTIVATE | Native.SWP_NOZORDER
-                        );
-                    }
-                    st.LastAppliedAcroVisual = Native.GetVisualRect(_acroHwnd);
-                    st.HasAppliedAcro = true;
+                    hasAcroTargets = true;
                 }
             }
 
@@ -1481,31 +1837,111 @@ namespace GeminiPdfSidebar
                 return;
             }
 
+            // 1. Place and show sidebar FIRST (~5ms) so the right-hand slot is already painted when Acrobat pulls back (zero desktop flash)
             IntPtr sb = FindSidebarWindow();
             if (sb != IntPtr.Zero)
             {
                 if (Native.IsIconic(sb)) Native.ShowWindow(sb, Native.SW_RESTORE);
-                else Native.ShowWindow(sb, Native.SW_SHOWNOACTIVATE);
-                PositionWindows(true);
-                Native.SetForegroundWindow(sb);
-                // Keep Acrobat right behind the newly focused sidebar
-                if (_acroHwnd != IntPtr.Zero && Native.IsWindow(_acroHwnd) && !Native.IsIconic(_acroHwnd) && !_lastTopmostState)
+                if (hasAcroTargets)
                 {
-                    Native.SetWindowPos(_acroHwnd, sb, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+                    SetVisualRectCached(
+                        sb,
+                        initialSbRect.Left,
+                        initialSbRect.Top,
+                        initialSbRect.Width,
+                        initialSbRect.Height,
+                        Native.HWND_TOP,
+                        Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW
+                    );
+                    Native.RECT actualSb = Native.GetVisualRect(sb);
+                    if (actualSb.Width > initialSbRect.Width + 2)
+                    {
+                        int maxSb = GetMaxSidebarWidthPx(work, scale);
+                        int clampedW = Math.Min(maxSb, actualSb.Width);
+                        int newSplitX = Math.Max(work.Left, initialSbRect.Right - clampedW);
+                        SetVisualRectCached(
+                            sb,
+                            newSplitX,
+                            initialSbRect.Top,
+                            actualSb.Width,
+                            initialSbRect.Height,
+                            Native.HWND_TOP,
+                            Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW
+                        );
+                        actualSb = Native.GetVisualRect(sb);
+                        acroTarget.Right = Math.Max(acroTarget.Left + 120, actualSb.Left);
+                    }
+                    _lastAppliedSbVisual = actualSb;
+                    _hasAppliedSb = true;
                 }
+                else
+                {
+                    Native.ShowWindow(sb, Native.SW_SHOWNOACTIVATE);
+                }
+            }
+
+            // 2. Narrow Acrobat synchronously (~32ms) right behind the sidebar in one atomic beat
+            if (hasAcroTargets && st != null && _acroHwnd != IntPtr.Zero && Native.IsWindow(_acroHwnd) && !Native.IsIconic(_acroHwnd))
+            {
+                if (Native.IsZoomed(_acroHwnd))
+                {
+                    UnmaximizeWindowToVisualRect(_acroHwnd, acroTarget, scale, false);
+                    if (sb != IntPtr.Zero)
+                    {
+                        Native.SetWindowPos(_acroHwnd, sb, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+                    }
+                }
+                else
+                {
+                    IntPtr zOrder = (sb != IntPtr.Zero) ? sb : IntPtr.Zero;
+                    uint zFlags = (sb != IntPtr.Zero) ? Native.SWP_NOACTIVATE : (Native.SWP_NOACTIVATE | Native.SWP_NOZORDER);
+                    SetVisualRectCached(
+                        _acroHwnd,
+                        acroTarget.Left,
+                        acroTarget.Top,
+                        acroTarget.Width,
+                        acroTarget.Height,
+                        zOrder,
+                        zFlags
+                    );
+                }
+                st.LastAppliedAcroVisual = Native.GetVisualRect(_acroHwnd);
+                st.HasAppliedAcro = true;
+            }
+
+            if (sb != IntPtr.Zero)
+            {
+                Native.SetForegroundWindow(sb);
+            }
+
+            UpdatePillVisual();
+            if (hasAcroTargets)
+            {
+                int seamX = (_hasAppliedSb && sb != IntPtr.Zero) ? _lastAppliedSbVisual.Left : acroTarget.Right;
+                UpdatePillPositionOnly(seamX, acroTarget.Top, acroTarget.Bottom, work, scale, true, IntPtr.Zero);
+                _pillLockUntilUtc = DateTime.UtcNow.AddMilliseconds(120);
             }
             else
             {
                 PositionWindows(true);
             }
-            UpdatePillVisual();
+
+            if (_acroHwnd != IntPtr.Zero && Native.IsWindow(_acroHwnd) && !Native.IsIconic(_acroHwnd))
+            {
+                // Since Acrobat already finished resizing synchronously above, delayMs=0; fast-path skips ZoomTo completely if scale already matches!
+                TriggerFitWidthForAcrobat(_acroHwnd, true, true, 0);
+            }
         }
 
         private void HideSidebar()
         {
             CancelMoveSize();
+            CancelPendingHideSb();
             _sidebarExpanded = false;
             _hasAppliedSb = false;
+            _lastFitWidthTitle = "";
+            _suppressExternalDetectUntilUtc = DateTime.UtcNow.AddMilliseconds(250);
+            _transitionSettleUntilUtc = DateTime.UtcNow.AddMilliseconds(120);
             IntPtr sb = FindSidebarWindow();
             if (sb != IntPtr.Zero && _lastTopmostState)
             {
@@ -1514,14 +1950,26 @@ namespace GeminiPdfSidebar
             _lastTopmostState = false;
             _lastAppliedPosKey = "";
             _lastZPairKey = "";
-            // Restore/maximize Acrobat first so it expands smoothly right over the vacated slot without flashing the desktop
-            RestoreDockedAcrobat(_acroHwnd, true);
+
+            // 1. Expand Acrobat synchronously (~34ms) ON TOP of the sidebar (0ms COM wait when pre-locked, 0 desktop flash)
+            Native.RECT restoredRect = RestoreDockedAcrobat(_acroHwnd, true);
+            // 2. Hide sidebar silently behind the already-expanded Acrobat window (~2ms)
             if (sb != IntPtr.Zero && Native.IsWindowVisible(sb))
             {
+                SuppressDwmTransitionsBriefly(IntPtr.Zero, sb);
                 Native.ShowWindow(sb, Native.SW_HIDE);
             }
             UpdatePillVisual();
-            PositionWindows(true);
+            if (_acroHwnd != IntPtr.Zero && Native.IsWindow(_acroHwnd) && !Native.IsIconic(_acroHwnd))
+            {
+                double scale = Native.GetScaleForWindow(_acroHwnd);
+                Native.RECT work = Native.GetWorkArea(_acroHwnd);
+                Native.RECT pillRef = (restoredRect.Width > 0 && restoredRect.Height > 0) ? restoredRect : work;
+                int topPx = Math.Max(work.Top, pillRef.Top);
+                int bottomPx = Math.Min(work.Bottom, pillRef.Bottom);
+                UpdatePillPositionOnly(Math.Min(work.Right, pillRef.Right), topPx, bottomPx, work, scale, true, IntPtr.Zero);
+                _pillLockUntilUtc = DateTime.UtcNow.AddMilliseconds(120);
+            }
         }
 
         private void ToggleSidebar()
@@ -1650,6 +2098,11 @@ namespace GeminiPdfSidebar
             _lastDragSeenRect = (kind == MoveSizeKind.Sidebar) ? _dragStartSbRect : _dragStartAcroRect;
             _dragDidResize = false;
             if (!_dragSyncTimer.IsEnabled) _dragSyncTimer.Start();
+            if (_sidebarExpanded && _acroHwnd != IntPtr.Zero)
+            {
+                // Engage live FitWidth during active border drag so PDF rescales smoothly at 60fps
+                TriggerFitWidthForAcrobat(_acroHwnd, false, false, 0);
+            }
         }
 
         private void CancelMoveSize()
@@ -1762,7 +2215,7 @@ namespace GeminiPdfSidebar
                             acroRight - acroLeft,
                             acroBottom - acroTop,
                             IntPtr.Zero,
-                            Native.SWP_NOACTIVATE | Native.SWP_NOZORDER
+                            Native.SWP_NOACTIVATE | Native.SWP_NOZORDER | Native.SWP_ASYNCWINDOWPOS
                         );
                         DockState st;
                         if (_dockedStates.TryGetValue(_acroHwnd, out st))
@@ -1810,7 +2263,7 @@ namespace GeminiPdfSidebar
                         sbW,
                         sbBottom - sbTop,
                         IntPtr.Zero,
-                        Native.SWP_NOACTIVATE | Native.SWP_NOZORDER
+                        Native.SWP_NOACTIVATE | Native.SWP_NOZORDER | Native.SWP_ASYNCWINDOWPOS
                     );
                     _lastAppliedSbVisual = Native.GetVisualRect(sb);
                     _hasAppliedSb = true;
@@ -1916,6 +2369,11 @@ namespace GeminiPdfSidebar
             _suppressExternalDetectUntilUtc = DateTime.UtcNow.AddMilliseconds(250);
             _lastAppliedPosKey = "";
             PositionWindows(true);
+            if (_sidebarExpanded && _acroHwnd != IntPtr.Zero)
+            {
+                // After drag settles, confirm FitWidth and pre-lock so subsequent collapse is 0ms
+                TriggerFitWidthForAcrobat(_acroHwnd, false, true, 120);
+            }
         }
 
         private void UpdatePillPositionOnly(int anchorRightPx, int topPx, int bottomPx, Native.RECT work, double scale, bool contextActive, IntPtr zAboveAcro)
@@ -2085,10 +2543,17 @@ namespace GeminiPdfSidebar
 
             if (!_sidebarExpanded)
             {
+                if (!force && DateTime.UtcNow < _pillLockUntilUtc) return;
                 Native.RECT acroRect = Native.GetVisualRect(_acroHwnd);
                 int topPx = Math.Max(work.Top, acroRect.Top);
                 int bottomPx = Math.Min(work.Bottom, acroRect.Bottom);
                 UpdatePillPositionOnly(Math.Min(work.Right, acroRect.Right), topPx, bottomPx, work, scale, contextActive, zAboveAcro);
+                return;
+            }
+
+            // Let in-flight async ShowSidebar/HideSidebar transitions settle before issuing follow-up SetWindowPos
+            if (!force && DateTime.UtcNow < _transitionSettleUntilUtc)
+            {
                 return;
             }
 
@@ -2125,8 +2590,18 @@ namespace GeminiPdfSidebar
                         }
                         SavePrefs();
                         force = true;
+                        TriggerFitWidthForAcrobat(_acroHwnd, false, true, 90);
                     }
                 }
+            }
+
+            // If user switched to another PDF tab while docked, auto-fit its width too
+            string activeAcroTitle = Native.GetWindowTextStr(_acroHwnd);
+            if (!string.IsNullOrEmpty(activeAcroTitle) &&
+                !string.Equals(activeAcroTitle, _lastFitWidthTitle, StringComparison.Ordinal))
+            {
+                _lastFitWidthTitle = activeAcroTitle;
+                TriggerFitWidthForAcrobat(_acroHwnd, false, true, 120);
             }
 
             // Detect external move/resize/maximize of Acrobat
@@ -2460,7 +2935,9 @@ namespace GeminiPdfSidebar
             _shuttingDown = true;
             _syncTimer.Stop();
             _dragSyncTimer.Stop();
+            CancelPendingHideSb();
             RestoreAllDockedAcrobatWindows(false);
+            RestoreAllDwmTransitions();
             if (_fgHook != IntPtr.Zero)
             {
                 try { Native.UnhookWinEvent(_fgHook); } catch { }

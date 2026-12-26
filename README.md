@@ -9,9 +9,9 @@
 ## 核心能力亮点
 
 - **Word 代理（对标 Claude for Word）**：
-  - 全文档大纲、段落分页、表格、批注与修订读取
-  - **原生修订模式（Tracked Changes 红线修改）**：默认自动开启 Word 修订，内置细粒度词级 Diff 引擎（`textDiff`）将局部改写自动拆分为最小原子增删/替换 hunk 精准落地（避免整段红线覆盖），用户可逐条接受/拒绝
-  - 原生审阅批注（Comments）、原生表格插入与编辑（`word_edit_table`：支持带修订改写单元格及增删行列）、**原生表格原位排版（`word_format_table` + 增强版 `word_read_tables`）**：支持直接调整现有 Word 表格的列宽（pt/百分比/局部列）、单元格边距与列间距、智能单行自适应（`autoFit: "fit_single_line"`，调用 Word 原生排版引擎结合含公式的实际宽度分配列宽、收紧左右边距并铺满版心）、内容/窗口自适应、对齐方式、行高、清除单元格段落缩进与可选字号；全程仅改布局属性，**100% 保留 Word 原生数学公式（OMML）与合并单元格**，支持一键撤销；格式化 HTML 章节起草、修订批量审批
+  - 全文档大纲、段落分页、表格、批注与修订读取（`word_read_comments_and_revisions` 支持 `offset` / `limit` 分页及 `paragraphIndex` 定向查询，并经 OOXML 还原 `Deleted` 修订空文本）
+  - **原生修订模式（Tracked Changes 红线修改与 OOXML 语义级解析）**：默认自动开启 Word 修订，内置细粒度词级 Diff 引擎（`textDiff`）将局部改写自动拆分为最小原子增删/替换 hunk 精准落地（避免整段红线覆盖），用户可逐条接受/拒绝；新增轻量级 Word OOXML 修订解析器（`wordOoxml`），`word_get_outline` / `word_read_paragraphs` / `word_read_selection` / `word_search_text` / `word_read_tables` 及上下文/选区引用均自动分离 `<w:del>` / `<w:moveFrom>` / `<w:delText>` / 删除段尾标记与 `<w:ins>` / `<w:moveTo>`（兼容嵌套修订、OMML 公式与表格单元格尾随空 `<w:p/>`，含图片段落自动回退 `WordApi 1.7` / `1.4`）：`text` / `values` 始终返回当前生效正文（不再拼接已删与新增文字），整段删除标注 `revisionStatus: "deleted"` 与 `deletedText`（大纲自动剔除），局部修订提供 `annotatedText`（`[-已删-]{+新增+}`），检索仅命中已删文字时单独归入 `deletedMatches`，改写已有待审修订段落时亦仅针对生效正文计算 Diff
+  - 原生审阅批注（Comments）、原生表格插入与编辑（`word_edit_table`：支持带修订改写单元格及增删行列）、**原生表格原位排版（`word_format_table` + 增强版 `word_read_tables`）**：支持直接调整现有 Word 表格的列宽（pt/百分比/局部列）、单元格边距与列间距、智能单行自适应（`autoFit: "fit_single_line"`，调用 Word 原生排版引擎结合含公式的实际宽度分配列宽、收紧左右边距并铺满版心）、内容/窗口自适应、对齐方式、行高、清除单元格段落缩进与可选字号；全程仅改布局属性，**100% 保留 Word 原生数学公式（OMML）与合并单元格**，支持一键撤销；格式化 HTML 章节起草、修订批量审批（`word_resolve_tracked_changes`，门槛下调至 `WordApi 1.6+`，支持按 `paragraphIndex` 定向与 `containsText` 精准筛选并还原空删除文本）
   - **图片与流程图插入（`word_insert_image` / `word_insert_diagram`）**：支持复用本轮已生成/上传图或按需 AI 绘图插入（含段落锚点与居中图注）；内置 Mermaid 13 与安全清洗 SVG 渲染管线，自动转为高清 PNG 插入文档
   - **视觉对象选中与原生图片无损裁剪 (`word_crop_image`)**：支持选中嵌入式/浮动图片、图表与形状并自动提取图像作为多模态附件；Windows 桌面版通过 Word COM `PictureFormat.Crop` 原生无损裁剪（保留画质、布局与「取消裁剪」能力），支持自动去除四周透明/纯白/纯色空白边框（可调 `paddingPt` 与 `tolerance`）及手动指定四边比例
   - **可点击段落引用**：回复中的 `段落芯片` 点击直达并选中原文
@@ -30,7 +30,7 @@
   - **批量字体样式调整 (`ppt_apply_font`)**：支持对指定页或整套演示文稿批量修改字体名称、字号、加粗、斜体与颜色，覆盖文本框、几何形状、组合形状（`PowerPointApi 1.8+`）与表格单元格（`PowerPointApi 1.9+`），并记录可一键撤销的快照
   - **母版主题解析 + 原生幻灯片/图表合成引擎**：通过 `getFileAsync` 解析当前 PPT 的 `theme1.xml` 配色方案、字体与页面比例，使用 `PptxGenJS` 生成 100% 原生可编辑的柱状/折线/饼图、KPI 卡片、表格、图片页（保持原图比例）与演讲备注，经 `insertSlidesFromBase64` 无缝插入当前演示文稿
 - **Adobe Acrobat PDF 代理（三阶段全能力落地）**：
-  - **独立贴靠侧边栏伴侣（`native/windows-pdf-sidebar/`）**：零额外运行时依赖（Windows 内置 `.NET Framework` + WPF 编译，复用本机 Microsoft Edge / Chrome `--app` 独立窗口承载界面），提供右侧悬浮 **「AI」把手** 与全局快捷键 **`Ctrl+Alt+G`** 展开/收起；展开时自动将 `AcrobatSDIWindow` 取消最大化/变窄并与助手 **DWM 零缝并排停靠**，支持拖拽助手（或 Acrobat 分界边）实时双向联动调整双方宽度并持久化宽度偏好，收起/关闭助手时先将 PDF 窗口平滑还原至停靠前状态再隐藏侧边栏（原最大化窗口直接 `SW_MAXIMIZE` 铺满，避免桌面闪露与异常还原动画，重启接管已并排铺满窗口亦可准确恢复最大化；支持跨屏、最小化联动与非置顶配对 Z-order）；复用全部聊天、模型切换、托盘、历史、共享工作区与 Diff 预览 UI（`?host=pdf` 直连入口）
+  - **独立贴靠侧边栏伴侣（`native/windows-pdf-sidebar/`）**：零额外运行时依赖（Windows 内置 `.NET Framework` + WPF 编译，复用本机 Microsoft Edge / Chrome `--app` 独立窗口承载界面），提供右侧悬浮 **「AI」把手** 与全局快捷键 **`Ctrl+Alt+G`** 展开/收起；展开时自动将 `AcrobatSDIWindow` 取消最大化/变窄并与助手 **DWM 零缝并排停靠**，支持拖拽助手（或 Acrobat 分界边）实时双向联动调整双方宽度并持久化宽度偏好；内置 **`AcrobatZoomHelper`** 在展开停靠、拖拽调宽与切换 PDF 标签页时自动执行 `FitWidth` 适应宽度并预锁定当前缩放比（同宽同文档快路径 0ms 跳过重排），收起/关闭助手时先同步锁定当前缩放比并临时禁用 DWM 过渡动画（`DWMWA_TRANSITIONS_FORCEDISABLED`）+ `SWP_ASYNCWINDOWPOS`，再将 PDF 窗口平滑还原至停靠前状态后隐藏侧边栏（原最大化窗口直接 `SW_MAXIMIZE` 铺满，避免画面暴涨、闪白重绘与桌面闪露，重启接管已并排铺满窗口亦可准确恢复最大化；支持跨屏、最小化联动与非置顶配对 Z-order）；构建脚本改为先编译至临时 exe 再停止旧进程并原子替换，避免与守护进程重启抢锁；复用全部聊天、模型切换、托盘、历史、共享工作区与 Diff 预览 UI（`?host=pdf` 直连入口）
   - **划词悬浮气泡支持**：扩展 `GeminiOfficeBubble.exe` 识别 Acrobat 文档画布（`AVL_AVView`），在左键划词拖拽/双击/三击释放后无损捕获选区（UIA `TextPattern` 优先 + 剪贴板备份恢复 `Ctrl+C` 兜底，不干扰右键原生菜单），支持 **引用 / 评论 / 提问**；侧边栏折叠时点击气泡会自动展开并立刻投递缓冲动作
   - **阶段一（读取与页面跳转）**：通过 `AcroExch.App` COM + `CallByName` 探测当前活动 PDF 文档路径、总页数与当前页（自动回退 MRU 注册表与命令行）；搭配内置 **PyMuPDF Worker**（`packages/server/scripts/pdf_worker.py`）实现 `pdf_get_outline`（目录与标题推断）、`pdf_read_pages`（分页读取与文本块坐标 `bbox`）与 `pdf_search_text`（跨行/全半角归一化检索）；回复中的 **`[[pdf:page:N|第N页]]`** 芯片点击直达对应页码
   - **阶段二（批注 / 高亮 / 替换建议 + 原子回滚）**：`pdf_read_annotations` 自动提取高亮/删除线下方原文；`pdf_add_annotations` 批量写入高亮、下划线、波浪线、删除线、便签、自由文本与 **替换建议（`replace`：红色删除线 + 配对插入符 Caret 批注）**；`pdf_delete_annotations` 支持级联删除配对 Caret；所有写入操作通过 `withAcrobatReloadLock` 安全保存/关闭/原子替换（含 OneDrive 锁重试）/重新打开并跳回原页码，写入前自动备份二进制快照至 `~/.gemini-office/pdf-backups/`，完整支持单步撤销与整轮回滚
@@ -80,7 +80,7 @@
 ```text
 gemini-office-plugins/
 ├── packages/
-│   ├── shared/              # 共享类型定义、细粒度文本 Diff（textDiff）、分宿主品牌规范（brandRules）、内置技能、Citation 协议、选区类型（text/visual）、模型模糊搜索与工具契约
+│   ├── shared/              # 共享类型定义、Word OOXML 修订解析（wordOoxml）、细粒度文本 Diff（textDiff）、分宿主品牌规范（brandRules）、内置技能、Citation 协议、选区类型（text/visual）、模型模糊搜索与工具契约
 │   ├── server/              # 本地 HTTPS Hub、多模型网关、联网检索/抓取（webTools）、Python 沙盒、MCP 客户端、`.media` 附件外置会话存储、原生目录选择、SSE 选区与聚焦桥接、Word 表格原位排版 COM（wordTableCom）、Office 媒体提取/COM 无损裁剪与 PPT 合成引擎、Acrobat COM / PyMuPDF Worker（scripts/pdf_worker.py）与 PDF 快照回滚引擎
 │   └── addin/               # Office.js 与 PDF 任务窗格（React + Vite，Word/Excel/PPT/PDF 适配器、剪贴板图片粘贴与交互式缩放预览、Mermaid/SVG 图表渲染、图像白边检测与裁剪、`/` & `@` 自动补全、内联引用输入框、工具差异预览、历史抽屉与托盘组件）
 ├── native/
@@ -227,7 +227,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-trusted-catalog.ps1 -
 | --- | --- | --- | --- |
 | `packages/addin` | `@gemini-office/addin` | `0.1.0` | Office.js 与 PDF 任务窗格（React + Vite，Word/Excel/PPT/PDF 适配器、图像裁剪与缩放预览、Mermaid/SVG 渲染、内联引用输入框、工具差异预览、历史抽屉与托盘组件） |
 | `packages/server` | `@gemini-office/server` | `0.1.0` | 本地 HTTPS Hub、多模型网关、联网检索/抓取、Python 沙盒、MCP 客户端、会话历史存储、原生目录选择、SSE 选区桥接、Office COM/PPT 合成与 Adobe PDF/PyMuPDF 引擎 |
-| `packages/shared` | `@gemini-office/shared` | `0.1.0` | 共享类型定义、细粒度文本 Diff（textDiff）、分宿主品牌规范（brandRules）、Citation 协议、模型模糊搜索与工具契约 |
+| `packages/shared` | `@gemini-office/shared` | `0.1.0` | 共享类型定义、Word OOXML 修订解析（wordOoxml）、细粒度文本 Diff（textDiff）、分宿主品牌规范（brandRules）、Citation 协议、模型模糊搜索与工具契约 |
 
 ### 可用 npm 脚本
 
