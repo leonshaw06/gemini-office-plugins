@@ -1011,7 +1011,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
         });
         return;
       }
-      const res = await fetchMcpToolsApi();
+      const res = await fetchMcpToolsApi({ forceRefresh: true, timeoutMs: 12_000 });
       const toolsByServer: Record<string, McpDiscoveredTool[]> = {};
       for (const t of res.tools) {
         const list = toolsByServer[t.serverId] || [];

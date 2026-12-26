@@ -16,6 +16,7 @@ import {
   Plus,
   Quote,
   RotateCcw,
+  RotateCw,
   Send,
   Settings,
   Shield,
@@ -673,6 +674,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
 
     const focusComposer = () => {
       setComposerHighlight(true);
+      composerRef.current?.focus();
       window.setTimeout(() => {
         composerRef.current?.focus();
       }, 30);
@@ -725,8 +727,8 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             }
             appendCapturedImages(capturedImages);
             focusComposer();
-            void requestTaskpaneFocus(adapter.host);
           }
+          void requestTaskpaneFocus(adapter.host);
           return;
         }
 
@@ -1076,77 +1078,12 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       resolver('reject');
     }
     approvalResolversRef.current.clear();
+    isStreamingRef.current = false;
     setIsStreaming(false);
   };
 
-  const handleSend = async (
-    overrideText?: string,
-    overrideMode?: PermissionMode,
-    overrideQuote?: SelectionQuote,
-    extraAttachments?: AttachmentItem[],
-  ) => {
-    const isManualComposerSend = overrideText === undefined;
-    const committedComments = isManualComposerSend
-      ? (flushCommentEditRef.current ? flushCommentEditRef.current() : pendingComments)
-      : [];
-    const liveSegments = isManualComposerSend ? composerRef.current?.getSegments() || [] : [];
-    const hasInlineQuotes = isManualComposerSend && liveSegments.some((s) => s.type === 'quote');
-    const text = (overrideText ?? inputText).trim();
-    const attachmentsToSend: AttachmentItem[] = isManualComposerSend
-      ? [...attachments, ...(extraAttachments || [])]
-      : [...(extraAttachments || [])];
-    if (
-      (!text && !hasInlineQuotes && attachmentsToSend.length === 0 && committedComments.length === 0) ||
-      isStreaming
-    ) {
-      return;
-    }
-
-    if (!config || !activeProvider) {
-      return;
-    }
-
-    if (
-      !activeProvider.hasApiKey &&
-      !activeProvider.baseUrl?.includes('localhost') &&
-      !activeProvider.baseUrl?.includes('127.0.0.1')
-    ) {
-      setShowSettings(true);
-      return;
-    }
-
-    const effectiveMode = overrideMode ?? permissionMode;
-    if (overrideMode && overrideMode !== permissionMode) {
-      setPermissionMode(overrideMode);
-    }
-
-    const quotesToSend: PendingQuoteItem[] | undefined = overrideQuote
-      ? [
-          {
-            id: `qt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-            host: adapter.host,
-            source: overrideQuote.source || `${adapter.host}:selection`,
-            label: overrideQuote.label || '当前选区',
-            text: overrideQuote.text,
-            createdAt: Date.now(),
-          },
-        ]
-      : pendingQuotes.length > 0
-        ? pendingQuotes.map((q) => ({ ...q }))
-        : undefined;
-    const commentsToSend =
-      committedComments.length > 0 ? committedComments.map((c) => ({ ...c })) : undefined;
-
-    const userMsg: UIMessage = {
-      id: `u_${Date.now().toString(36)}`,
-      role: 'user',
-      text: text || (commentsToSend || hasInlineQuotes ? '' : '请分析我上传的附件内容。'),
-      segments: hasInlineQuotes ? liveSegments : undefined,
-      quotes: quotesToSend,
-      comments: commentsToSend,
-      attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
-      createdAt: Date.now(),
-    };
+  const executeTurn = async (nextHistory: UIMessage[], effectiveMode: PermissionMode) => {
+    if (!config || !activeProvider || isStreamingRef.current) return;
 
     const assistantId = `a_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
     const assistantMsg: UIMessage = {
@@ -1168,21 +1105,9 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     const modelUsed = config.activeModel || activeProvider.defaultModel;
     let finalAssistantMsg = assistantMsg;
 
-    const nextHistory = [...messages, userMsg];
     setMessages([...nextHistory, assistantMsg]);
-    if (isManualComposerSend) {
-      setInputText('');
-      composerRef.current?.clear();
-      setAttachments([]);
-    }
-    if (quotesToSend && !overrideQuote) {
-      setPendingQuotes([]);
-      setQuotesTrayExpanded(false);
-    }
-    if (commentsToSend) {
-      setPendingComments([]);
-    }
     setShowSkillsMenu(false);
+    isStreamingRef.current = true;
     setIsStreaming(true);
 
     const controller = new AbortController();
@@ -1245,6 +1170,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       setUndoVersion((v) => v + 1);
       abortRef.current = null;
       approvalResolversRef.current.clear();
+      isStreamingRef.current = false;
       setIsStreaming(false);
       void refreshContext();
       void saveConversation(convId, {
@@ -1259,7 +1185,157 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     }
   };
 
+  const handleSend = async (
+    overrideText?: string,
+    overrideMode?: PermissionMode,
+    overrideQuote?: SelectionQuote,
+    extraAttachments?: AttachmentItem[],
+  ) => {
+    const isManualComposerSend = overrideText === undefined;
+    const committedComments = isManualComposerSend
+      ? (flushCommentEditRef.current ? flushCommentEditRef.current() : pendingComments)
+      : [];
+    const liveSegments = isManualComposerSend ? composerRef.current?.getSegments() || [] : [];
+    const hasInlineQuotes = isManualComposerSend && liveSegments.some((s) => s.type === 'quote');
+    const text = (overrideText ?? inputText).trim();
+    const attachmentsToSend: AttachmentItem[] = isManualComposerSend
+      ? [...attachments, ...(extraAttachments || [])]
+      : [...(extraAttachments || [])];
+    if (
+      (!text && !hasInlineQuotes && attachmentsToSend.length === 0 && committedComments.length === 0) ||
+      isStreamingRef.current
+    ) {
+      return;
+    }
+
+    if (!config || !activeProvider) {
+      return;
+    }
+
+    if (
+      !activeProvider.hasApiKey &&
+      !activeProvider.baseUrl?.includes('localhost') &&
+      !activeProvider.baseUrl?.includes('127.0.0.1')
+    ) {
+      setShowSettings(true);
+      return;
+    }
+
+    const effectiveMode = overrideMode ?? permissionMode;
+    if (overrideMode && overrideMode !== permissionMode) {
+      setPermissionMode(overrideMode);
+    }
+
+    const quotesToSend: PendingQuoteItem[] | undefined = overrideQuote
+      ? [
+          {
+            id: `qt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            host: adapter.host,
+            source: overrideQuote.source || `${adapter.host}:selection`,
+            label: overrideQuote.label || '当前选区',
+            text: overrideQuote.text,
+            createdAt: Date.now(),
+          },
+        ]
+      : pendingQuotes.length > 0
+        ? pendingQuotes.map((q) => ({ ...q }))
+        : undefined;
+    const commentsToSend =
+      committedComments.length > 0 ? committedComments.map((c) => ({ ...c })) : undefined;
+
+    const userMsg: UIMessage = {
+      id: `u_${Date.now().toString(36)}`,
+      role: 'user',
+      text: text || (commentsToSend || hasInlineQuotes ? '' : '请分析我上传的附件内容。'),
+      segments: hasInlineQuotes ? liveSegments : undefined,
+      quotes: quotesToSend,
+      comments: commentsToSend,
+      attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
+      createdAt: Date.now(),
+    };
+
+    const nextHistory = [...messages, userMsg];
+    if (isManualComposerSend) {
+      setInputText('');
+      composerRef.current?.clear();
+      setAttachments([]);
+    }
+    if (quotesToSend && !overrideQuote) {
+      setPendingQuotes([]);
+      setQuotesTrayExpanded(false);
+    }
+    if (commentsToSend) {
+      setPendingComments([]);
+    }
+
+    await executeTurn(nextHistory, effectiveMode);
+  };
+
   handleSendRef.current = handleSend;
+
+  const cloneUserMessageForResend = (src: UIMessage): UIMessage => ({
+    ...src,
+    id: `u_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+    segments: src.segments?.map((s) => ({ ...s })),
+    quotes: src.quotes?.map((q) => ({ ...q })),
+    comments: src.comments?.map((c) => ({ ...c })),
+    attachments: src.attachments?.map((a) => ({ ...a })),
+    createdAt: Date.now(),
+  });
+
+  const handleResend = async (targetMsg: UIMessage) => {
+    if (isStreamingRef.current || !config || !activeProvider) return;
+
+    if (
+      !activeProvider.hasApiKey &&
+      !activeProvider.baseUrl?.includes('localhost') &&
+      !activeProvider.baseUrl?.includes('127.0.0.1')
+    ) {
+      setShowSettings(true);
+      return;
+    }
+
+    const targetIndex = messages.findIndex((m) => m.id === targetMsg.id);
+    if (targetIndex < 0) return;
+
+    let userIndex = -1;
+    if (targetMsg.role === 'user') {
+      userIndex = targetIndex;
+    } else {
+      for (let i = targetIndex - 1; i >= 0; i -= 1) {
+        if (messages[i]?.role === 'user') {
+          userIndex = i;
+          break;
+        }
+      }
+    }
+    if (userIndex < 0) return;
+
+    const resentUserMsg = cloneUserMessageForResend(messages[userIndex]!);
+    const isLastUserTurn = !messages.slice(userIndex + 1).some((m) => m.role === 'user');
+
+    if (isLastUserTurn) {
+      const removedIds = new Set(messages.slice(userIndex).map((m) => m.id));
+      setTurnCheckpoints((prev) => {
+        let changed = false;
+        const next: Record<string, { startDepth: number; count: number }> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (removedIds.has(k)) {
+            changed = true;
+          } else {
+            next[k] = v;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+
+    const nextHistory = isLastUserTurn
+      ? [...messages.slice(0, userIndex), resentUserMsg]
+      : [...messages, resentUserMsg];
+
+    await executeTurn(nextHistory, permissionMode);
+  };
 
   const handleDecision = (callId: string, decision: ApprovalDecision) => {
     const resolver = approvalResolversRef.current.get(callId);
@@ -1273,8 +1349,91 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     void handleSend(skill.prompt, skill.recommendedMode);
   };
 
+  const getMessageCopyText = (msg: UIMessage): string => {
+    if (msg.role === 'assistant') {
+      return msg.text || msg.error || '';
+    }
+
+    const hasInlineQuotes = Boolean(
+      msg.segments?.some((s) => s.type === 'quote') && msg.quotes?.length,
+    );
+    const hasComments = Boolean(msg.comments?.length);
+    const hasQuotes = Boolean(msg.quotes?.length);
+
+    if (!hasComments && !hasQuotes && !hasInlineQuotes) {
+      return msg.text;
+    }
+
+    const sections: string[] = [];
+
+    if (msg.comments && msg.comments.length > 0) {
+      for (const [idx, c] of msg.comments.entries()) {
+        const lines: string[] = [];
+        const header = c.label || c.source;
+        lines.push(header ? `#${idx + 1} (${header})` : `#${idx + 1}`);
+        if (c.quotedText?.trim()) {
+          lines.push(`> ${c.quotedText.trim().replace(/\n/g, '\n> ')}`);
+        }
+        if (c.comment?.trim()) {
+          lines.push(c.comment.trim());
+        }
+        sections.push(lines.join('\n'));
+      }
+    }
+
+    const inlineQuoteIds = new Set<string>();
+    const quoteById = new Map((msg.quotes || []).map((q) => [q.id, q]));
+    let inlineBody = '';
+
+    if (hasInlineQuotes && msg.segments) {
+      inlineBody = msg.segments
+        .map((seg) => {
+          if (seg.type === 'text') return seg.text;
+          const q = quoteById.get(seg.quoteId);
+          if (!q) return '';
+          inlineQuoteIds.add(q.id);
+          return `「${q.text.trim()}」`;
+        })
+        .join('')
+        .trim();
+    }
+
+    const separateQuotes = (msg.quotes || []).filter((q) => !inlineQuoteIds.has(q.id));
+    for (const q of separateQuotes) {
+      const trimmed = q.text.trim();
+      if (!trimmed) continue;
+      const prefix = q.source !== CHAT_QUOTE_SOURCE && q.label ? `[${q.label}]\n` : '';
+      sections.push(`${prefix}> ${trimmed.replace(/\n/g, '\n> ')}`);
+    }
+
+    const body = inlineBody || msg.text.trim();
+    if (body) {
+      sections.push(body);
+    }
+
+    return sections.join('\n\n');
+  };
+
   const handleCopy = async (msg: UIMessage) => {
-    await navigator.clipboard.writeText(msg.text);
+    const text = getMessageCopyText(msg);
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      let copied = false;
+      try {
+        copied = document.execCommand('copy');
+      } finally {
+        document.body.removeChild(textarea);
+      }
+      if (!copied) return;
+    }
     setCopiedId(msg.id);
     window.setTimeout(() => setCopiedId((prev) => (prev === msg.id ? null : prev)), 1500);
   };
@@ -1484,10 +1643,11 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
         onScroll={() => setChatSelectionBubble(null)}
         className="flex-1 overflow-y-auto px-3 py-3 space-y-3"
       >
-        {messages.map((msg) => {
+        {messages.map((msg, msgIdx) => {
             if (msg.role === 'user') {
+              const userCopyText = getMessageCopyText(msg);
               return (
-                <div key={msg.id} className="flex justify-end">
+                <div key={msg.id} className="flex flex-col items-end gap-1">
                   <div className="max-w-[92%] rounded-2xl rounded-tr-sm bg-blue-600 text-white px-3.5 py-2.5 text-[14.5px] shadow-2xs space-y-1.5">
                     {msg.comments && msg.comments.length > 0 && (
                       <div className="space-y-1.5">
@@ -1584,12 +1744,40 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                       );
                     })()}
                   </div>
+                  <div className="flex items-center gap-0.5 pr-0.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopy(msg)}
+                      disabled={!userCopyText}
+                      title={copiedId === msg.id ? '已复制' : '复制'}
+                      aria-label={copiedId === msg.id ? '已复制' : '复制'}
+                      className="p-1 rounded-md text-slate-500 hover:text-slate-800 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                    >
+                      {copiedId === msg.id ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-600" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleResend(msg)}
+                      disabled={isStreaming}
+                      title="重新发送"
+                      aria-label="重新发送"
+                      className="p-1 rounded-md text-slate-500 hover:text-slate-800 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                    >
+                      <RotateCw className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
               );
             }
 
             const isLastAssistant =
               isStreaming && msg.id === messages[messages.length - 1]?.id;
+            const hasPrecedingUser = messages.slice(0, msgIdx).some((m) => m.role === 'user');
+            const assistantCopyText = getMessageCopyText(msg);
 
             return (
               <div
@@ -1724,46 +1912,56 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                   </div>
                 )}
 
-                {(msg.text || msg.generatedImages?.length) && (
+                {(!isLastAssistant &&
+                  (assistantCopyText || msg.generatedImages?.length || hasPrecedingUser)) ||
+                (isLastAssistant && (msg.text || msg.generatedImages?.length)) ? (
                   <div className="flex items-center justify-between pt-1 text-[12.5px] text-black">
-                    <span>
+                    <span className="text-slate-500">
                       {msg.usage?.outputTokens
                         ? `Tokens: ${msg.usage.inputTokens ?? '-'} in / ${msg.usage.outputTokens} out`
                         : ''}
                     </span>
-                    <span className="flex items-center gap-3">
+                    <span className="flex items-center gap-0.5">
                       {latestTurnCheckpoint?.msgId === msg.id && adapter.undoToDepth && (
                         <button
                           type="button"
                           onClick={() => void handleRollbackTurn(latestTurnCheckpoint.startDepth)}
-                          className="inline-flex items-center gap-1 text-rose-800 hover:underline cursor-pointer"
+                          className="inline-flex items-center gap-1 mr-1.5 text-rose-800 hover:underline cursor-pointer"
                         >
                           <RotateCcw className="w-3.5 h-3.5" />
                           <span>回滚本轮({latestTurnCheckpoint.remaining})</span>
                         </button>
                       )}
-                      {msg.text && (
+                      {assistantCopyText && (
                         <button
                           type="button"
                           onClick={() => void handleCopy(msg)}
-                          className="inline-flex items-center gap-1 hover:underline cursor-pointer text-black"
+                          title={copiedId === msg.id ? '已复制' : '复制'}
+                          aria-label={copiedId === msg.id ? '已复制' : '复制'}
+                          className="p-1 rounded-md text-slate-500 hover:text-slate-800 hover:bg-slate-100 cursor-pointer transition-colors"
                         >
                           {copiedId === msg.id ? (
-                            <>
-                              <Check className="w-3.5 h-3.5 text-emerald-600" />
-                              <span>已复制</span>
-                            </>
+                            <Check className="w-3.5 h-3.5 text-emerald-600" />
                           ) : (
-                            <>
-                              <Copy className="w-3.5 h-3.5" />
-                              <span>复制</span>
-                            </>
+                            <Copy className="w-3.5 h-3.5" />
                           )}
+                        </button>
+                      )}
+                      {hasPrecedingUser && (
+                        <button
+                          type="button"
+                          onClick={() => void handleResend(msg)}
+                          disabled={isStreaming}
+                          title="重新发送"
+                          aria-label="重新发送"
+                          className="p-1 rounded-md text-slate-500 hover:text-slate-800 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                        >
+                          <RotateCw className="w-3.5 h-3.5" />
                         </button>
                       )}
                     </span>
                   </div>
-                )}
+                ) : null}
               </div>
             );
           })}

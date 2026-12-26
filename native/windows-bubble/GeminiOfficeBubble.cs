@@ -200,6 +200,20 @@ namespace GeminiOfficeBubble
             public uint dwFlags;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct GUITHREADINFO
+        {
+            public int cbSize;
+            public int flags;
+            public IntPtr hwndActive;
+            public IntPtr hwndFocus;
+            public IntPtr hwndCapture;
+            public IntPtr hwndMenuOwner;
+            public IntPtr hwndMoveSize;
+            public IntPtr hwndCaret;
+            public RECT rcCaret;
+        }
+
         [DllImport("user32.dll", SetLastError = true)]
         public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
 
@@ -222,6 +236,24 @@ namespace GeminiOfficeBubble
 
         [DllImport("user32.dll")]
         public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("kernel32.dll")]
+        public static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, [MarshalAs(UnmanagedType.Bool)] bool fAttach);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr SetFocus(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsWindowEnabled(IntPtr hWnd);
 
         [DllImport("user32.dll")]
         public static extern IntPtr WindowFromPoint(POINT point);
@@ -2312,8 +2344,8 @@ namespace GeminiOfficeBubble
                     Thread.Sleep(25);
                 }
                 PostBubbleAction("quote", host, null, snap);
-                Thread.Sleep(70);
-                TryFocusTaskpaneWebView(officeHwnd);
+                Thread.Sleep(50);
+                TryFocusTaskpaneWebView(officeHwnd, false);
             });
         }
 
@@ -3387,7 +3419,7 @@ namespace GeminiOfficeBubble
                     IntPtr targetHwnd = fgHwnd;
                     ThreadPool.QueueUserWorkItem(delegate
                     {
-                        TryFocusTaskpaneWebView(targetHwnd);
+                        TryFocusTaskpaneWebView(targetHwnd, true);
                     });
                 }));
             }
@@ -3442,85 +3474,270 @@ namespace GeminiOfficeBubble
             }
         }
 
-        private static void TryFocusTaskpaneWebView(IntPtr officeHwnd)
+        private static bool IsFocusInsideTaskpane(uint officeTid, IntPtr chromeHwnd, IntPtr renderHwnd, out IntPtr focusedHwnd)
+        {
+            focusedHwnd = IntPtr.Zero;
+            if (officeTid == 0) return false;
+            NativeMethods.GUITHREADINFO gti = new NativeMethods.GUITHREADINFO();
+            gti.cbSize = Marshal.SizeOf(typeof(NativeMethods.GUITHREADINFO));
+            if (!NativeMethods.GetGUIThreadInfo(officeTid, ref gti)) return false;
+            focusedHwnd = gti.hwndFocus;
+            if (focusedHwnd == IntPtr.Zero) return false;
+            if (focusedHwnd == chromeHwnd) return true;
+            if (renderHwnd != IntPtr.Zero && focusedHwnd == renderHwnd) return true;
+            IntPtr cur = focusedHwnd;
+            for (int depth = 0; depth < 8 && cur != IntPtr.Zero; depth++)
+            {
+                cur = NativeMethods.GetParent(cur);
+                if (cur == chromeHwnd) return true;
+            }
+            return false;
+        }
+
+        private static bool FindTaskpaneWebViewWindows(IntPtr officeHwnd, out IntPtr chromeHwnd, out IntPtr renderHwnd)
+        {
+            chromeHwnd = IntPtr.Zero;
+            renderHwnd = IntPtr.Zero;
+
+            IntPtr bestGemini = IntPtr.Zero;
+            long bestGeminiArea = -1;
+            IntPtr bestFallback = IntPtr.Zero;
+            long bestFallbackArea = -1;
+
+            NativeMethods.EnumChildWindows(officeHwnd, delegate(IntPtr h, IntPtr lp)
+            {
+                if (!NativeMethods.IsWindowVisible(h) || !NativeMethods.IsWindowEnabled(h)) return true;
+                string cls = NativeMethods.GetClassNameStr(h);
+                if (!string.Equals(cls, "Chrome_WidgetWin_1", StringComparison.Ordinal)) return true;
+
+                NativeMethods.RECT r;
+                if (!NativeMethods.GetWindowRect(h, out r)) return true;
+                if (r.Width < 120 || r.Height < 80) return true;
+
+                long area = (long)r.Width * r.Height;
+                string title = NativeMethods.GetWindowTextStr(h);
+                if (title.IndexOf("Gemini", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    if (area > bestGeminiArea)
+                    {
+                        bestGemini = h;
+                        bestGeminiArea = area;
+                    }
+                }
+                else if (r.Width >= 200 && area > bestFallbackArea)
+                {
+                    bestFallback = h;
+                    bestFallbackArea = area;
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            chromeHwnd = bestGemini != IntPtr.Zero ? bestGemini : bestFallback;
+            if (chromeHwnd == IntPtr.Zero) return false;
+
+            IntPtr foundRender = IntPtr.Zero;
+            NativeMethods.EnumChildWindows(chromeHwnd, delegate(IntPtr h, IntPtr lp)
+            {
+                if (!NativeMethods.IsWindowVisible(h)) return true;
+                string cls = NativeMethods.GetClassNameStr(h);
+                if (string.Equals(cls, "Chrome_RenderWidgetHostHWND", StringComparison.Ordinal))
+                {
+                    foundRender = h;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+            renderHwnd = foundRender;
+            return true;
+        }
+
+        private static AutomationElement FindComposerEditElement(AutomationElement container)
+        {
+            try
+            {
+                AutomationElement byId = container.FindFirst(
+                    TreeScope.Descendants,
+                    new AndCondition(
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+                        new PropertyCondition(AutomationElement.AutomationIdProperty, "gemini-office-composer")
+                    )
+                );
+                if (byId != null && byId.Current.IsKeyboardFocusable && !byId.Current.IsOffscreen)
+                {
+                    return byId;
+                }
+            }
+            catch
+            {
+                // Fall back to name/position scan below
+            }
+
+            AutomationElementCollection edits = container.FindAll(
+                TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit)
+            );
+            AutomationElement namedMatch = null;
+            AutomationElement bottomFallback = null;
+            double bottomY = double.MinValue;
+
+            foreach (AutomationElement ed in edits)
+            {
+                try
+                {
+                    if (!ed.Current.IsKeyboardFocusable || ed.Current.IsOffscreen) continue;
+                    string name = ed.Current.Name ?? "";
+                    if (name.IndexOf("输入指令", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        name.IndexOf("已引用", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        name.IndexOf("补充说明", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        namedMatch = ed;
+                        break;
+                    }
+                    Rect rect = ed.Current.BoundingRectangle;
+                    if (!rect.IsEmpty && rect.Bottom > bottomY)
+                    {
+                        bottomY = rect.Bottom;
+                        bottomFallback = ed;
+                    }
+                }
+                catch
+                {
+                    // skip detached elements
+                }
+            }
+
+            return namedMatch != null ? namedMatch : bottomFallback;
+        }
+
+        private static bool TryWin32FocusHwnd(IntPtr officeHwnd, IntPtr targetHwnd, uint officeTid, IntPtr chromeHwnd, IntPtr renderHwnd)
+        {
+            uint curTid = NativeMethods.GetCurrentThreadId();
+            uint targetPid;
+            uint targetTid = NativeMethods.GetWindowThreadProcessId(targetHwnd, out targetPid);
+            bool attachedOffice = false;
+            bool attachedTarget = false;
+            try
+            {
+                if (officeTid != 0 && officeTid != curTid)
+                {
+                    attachedOffice = NativeMethods.AttachThreadInput(curTid, officeTid, true);
+                }
+                if (targetTid != 0 && targetTid != curTid && targetTid != officeTid)
+                {
+                    attachedTarget = NativeMethods.AttachThreadInput(curTid, targetTid, true);
+                }
+                IntPtr prev = NativeMethods.SetFocus(targetHwnd);
+                int err = Marshal.GetLastWin32Error();
+                IntPtr afterFocus;
+                bool ok = IsFocusInsideTaskpane(officeTid, chromeHwnd, renderHwnd, out afterFocus);
+                if (!ok)
+                {
+                    Logger.Info(string.Format(
+                        "TryFocusTaskpaneWebView Win32 fallback miss: target=0x{0:X} prev=0x{1:X} err={2} attachedOffice={3} attachedTarget={4} after=0x{5:X}",
+                        targetHwnd.ToInt64(), prev.ToInt64(), err, attachedOffice, attachedTarget, afterFocus.ToInt64()
+                    ));
+                }
+                return ok;
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("TryWin32FocusHwnd failed: " + ex.Message);
+                return false;
+            }
+            finally
+            {
+                if (attachedTarget) NativeMethods.AttachThreadInput(curTid, targetTid, false);
+                if (attachedOffice) NativeMethods.AttachThreadInput(curTid, officeTid, false);
+            }
+        }
+
+        private static void TryFocusTaskpaneWebView(IntPtr officeHwnd, bool skipIfAlreadyFocused)
         {
             if (officeHwnd == IntPtr.Zero) return;
             try
             {
                 IntPtr fg = NativeMethods.GetForegroundWindow();
+                uint officePid;
+                uint officeTid = NativeMethods.GetWindowThreadProcessId(officeHwnd, out officePid);
                 if (fg != IntPtr.Zero && fg != officeHwnd)
                 {
                     IntPtr fgRoot = NativeMethods.GetAncestor(fg, NativeMethods.GA_ROOT);
-                    uint fgPid, officePid;
+                    uint fgPid;
                     NativeMethods.GetWindowThreadProcessId(fg, out fgPid);
-                    NativeMethods.GetWindowThreadProcessId(officeHwnd, out officePid);
                     if (fgRoot != officeHwnd && fgPid != officePid)
                     {
                         return;
                     }
                 }
 
-                AutomationElement root = AutomationElement.FromHandle(officeHwnd);
-                if (root == null) return;
-
-                PropertyCondition cond = new PropertyCondition(
-                    AutomationElement.ClassNameProperty,
-                    "Chrome_WidgetWin_1"
-                );
-                AutomationElementCollection hits = root.FindAll(TreeScope.Descendants, cond);
-                AutomationElement target = null;
-                foreach (AutomationElement el in hits)
+                IntPtr chromeHwnd;
+                IntPtr renderHwnd;
+                if (!FindTaskpaneWebViewWindows(officeHwnd, out chromeHwnd, out renderHwnd))
                 {
-                    try
+                    Logger.Info("TryFocusTaskpaneWebView: no visible Chrome_WidgetWin_1 found for officeHwnd=0x" + officeHwnd.ToInt64().ToString("X"));
+                    return;
+                }
+
+                IntPtr focusedHwnd;
+                if (skipIfAlreadyFocused && IsFocusInsideTaskpane(officeTid, chromeHwnd, renderHwnd, out focusedHwnd))
+                {
+                    return;
+                }
+
+                // Primary: focus the actual focusable composer Edit element via UIA.
+                // (Chrome_WidgetWin_1 and Chrome_RenderWidgetHostHWND are non-focusable panes in UIA
+                // and calling SetFocus() on them throws InvalidOperationException.)
+                try
+                {
+                    AutomationElement container = AutomationElement.FromHandle(chromeHwnd);
+                    if (container != null)
                     {
-                        string name = el.Current.Name ?? "";
-                        if (name.IndexOf("Gemini", StringComparison.OrdinalIgnoreCase) >= 0)
+                        AutomationElement composerEdit = FindComposerEditElement(container);
+                        if (composerEdit != null)
                         {
-                            target = el;
-                            break;
+                            composerEdit.SetFocus();
+                            if (!IsFocusInsideTaskpane(officeTid, chromeHwnd, renderHwnd, out focusedHwnd))
+                            {
+                                Thread.Sleep(25);
+                            }
+                            if (IsFocusInsideTaskpane(officeTid, chromeHwnd, renderHwnd, out focusedHwnd))
+                            {
+                                Logger.Info(string.Format(
+                                    "TryFocusTaskpaneWebView focused composer via UIA (chrome=0x{0:X}, focus=0x{1:X})",
+                                    chromeHwnd.ToInt64(), focusedHwnd.ToInt64()
+                                ));
+                                return;
+                            }
+                            Logger.Info(string.Format(
+                                "TryFocusTaskpaneWebView UIA Edit.SetFocus did not move Win32 focus (chrome=0x{0:X}, focus=0x{1:X})",
+                                chromeHwnd.ToInt64(), focusedHwnd.ToInt64()
+                            ));
                         }
-                        if (target == null && el.Current.BoundingRectangle.Width >= 200)
+                        else
                         {
-                            target = el;
+                            Logger.Info("TryFocusTaskpaneWebView: composer Edit not found under chrome=0x" + chromeHwnd.ToInt64().ToString("X"));
                         }
-                    }
-                    catch
-                    {
-                        // skip detached elements
                     }
                 }
-                if (target != null)
+                catch (Exception ex)
                 {
-                    AutomationElement inner = null;
-                    try
-                    {
-                        inner = target.FindFirst(
-                            TreeScope.Descendants,
-                            new PropertyCondition(AutomationElement.ClassNameProperty, "Chrome_RenderWidgetHostHWND")
-                        );
-                    }
-                    catch
-                    {
-                        inner = null;
-                    }
-                    if (inner != null)
-                    {
-                        try
-                        {
-                            inner.SetFocus();
-                            return;
-                        }
-                        catch
-                        {
-                            // Fall through to container SetFocus
-                        }
-                    }
-                    target.SetFocus();
+                    Logger.Error("TryFocusTaskpaneWebView UIA Edit.SetFocus failed: " + ex.Message);
+                }
+
+                // Fallback: Win32 AttachThreadInput + SetFocus on the WebView2 HWND directly.
+                if (TryWin32FocusHwnd(officeHwnd, chromeHwnd, officeTid, chromeHwnd, renderHwnd))
+                {
+                    Logger.Info("TryFocusTaskpaneWebView focused Chrome_WidgetWin_1 via Win32 fallback (0x" + chromeHwnd.ToInt64().ToString("X") + ")");
+                    return;
+                }
+                if (renderHwnd != IntPtr.Zero && TryWin32FocusHwnd(officeHwnd, renderHwnd, officeTid, chromeHwnd, renderHwnd))
+                {
+                    Logger.Info("TryFocusTaskpaneWebView focused Chrome_RenderWidgetHostHWND via Win32 fallback (0x" + renderHwnd.ToInt64().ToString("X") + ")");
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // Non-fatal: taskpane still receives SSE quote/focus event
+                Logger.Error("TryFocusTaskpaneWebView failed: " + ex.Message);
             }
         }
 

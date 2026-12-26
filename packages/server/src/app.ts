@@ -562,7 +562,9 @@ export function createApp(): Hono {
     if (servers.filter((s) => s.enabled).length === 0) {
       return c.json({ ok: true, tools: [], errors: [] });
     }
-    const result = await mcpManager.listAllTools(servers);
+    const refreshParam = c.req.query('refresh');
+    const forceRefresh = refreshParam === '1' || refreshParam === 'true';
+    const result = await mcpManager.listAllTools(servers, { forceRefresh });
     return c.json({ ok: true, ...result });
   });
 

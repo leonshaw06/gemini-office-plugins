@@ -1506,6 +1506,182 @@ test('P2 McpClientManager supports Streamable HTTP JSON and SSE responses', asyn
   }
 });
 
+test('McpClientManager caches discovery, deduplicates in-flight calls, and honors forceRefresh', async () => {
+  const http = await import('node:http');
+  const { mcpManager } = await import('./system/mcpClient.js');
+
+  let initCount = 0;
+  let listCount = 0;
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += String(chunk);
+    });
+    req.on('end', () => {
+      const msg = raw ? (JSON.parse(raw) as { id?: number; method?: string }) : {};
+      if (msg.method === 'notifications/initialized') {
+        res.statusCode = 202;
+        res.end();
+        return;
+      }
+      if (msg.method === 'initialize') {
+        initCount += 1;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { protocolVersion: '2024-11-05', capabilities: {}, serverInfo: { name: 'cache-mock', version: '1.0' } },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'tools/list') {
+        listCount += 1;
+        setTimeout(() => {
+          res.setHeader('Content-Type', 'application/json');
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { tools: [{ name: 'cached_tool', description: 'cached', inputSchema: { type: 'object', properties: {} } }] },
+            }),
+          );
+        }, 40);
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const servers = [
+    {
+      id: 'cache_http',
+      name: 'Cache HTTP',
+      transport: 'http' as const,
+      enabled: true,
+      url: `http://127.0.0.1:${addr.port}/mcp`,
+    },
+  ];
+
+  try {
+    // Concurrent cold calls deduplicate into a single initialize + tools/list
+    const [r1, r2] = await Promise.all([
+      mcpManager.listAllTools(servers),
+      mcpManager.listAllTools(servers),
+    ]);
+    assert.equal(r1.errors.length, 0);
+    assert.equal(r2.tools.length, 1);
+    assert.equal(initCount, 1);
+    assert.equal(listCount, 1);
+
+    // Subsequent call hits cache
+    const r3 = await mcpManager.listAllTools(servers);
+    assert.equal(r3.tools.length, 1);
+    assert.equal(listCount, 1);
+
+    // forceRefresh bypasses cache
+    const r4 = await mcpManager.listAllTools(servers, { forceRefresh: true });
+    assert.equal(r4.tools.length, 1);
+    assert.equal(listCount, 2);
+  } finally {
+    mcpManager.resetAll();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('McpClientManager caps discovery timeout despite timeoutSeconds=300 and caches error cooldown', async () => {
+  const http = await import('node:http');
+  const { mcpManager } = await import('./system/mcpClient.js');
+
+  const fastServer = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += String(chunk);
+    });
+    req.on('end', () => {
+      const msg = raw ? (JSON.parse(raw) as { id?: number; method?: string }) : {};
+      if (msg.method === 'notifications/initialized') {
+        res.statusCode = 202;
+        res.end();
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json');
+      if (msg.method === 'initialize') {
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { protocolVersion: '2024-11-05', capabilities: {}, serverInfo: { name: 'fast', version: '1.0' } },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'tools/list') {
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { tools: [{ name: 'fast_tool', description: 'fast', inputSchema: { type: 'object', properties: {} } }] },
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+  });
+
+  await new Promise<void>((resolve) => fastServer.listen(0, '127.0.0.1', resolve));
+  const addr = fastServer.address();
+  assert.ok(addr && typeof addr === 'object');
+
+  const servers = [
+    {
+      id: 'hung_stdio',
+      name: 'Hung STDIO',
+      transport: 'stdio' as const,
+      enabled: true,
+      command: process.execPath,
+      args: ['-e', 'setInterval(() => {}, 10000);'],
+      timeoutSeconds: 300,
+    },
+    {
+      id: 'fast_http',
+      name: 'Fast HTTP',
+      transport: 'http' as const,
+      enabled: true,
+      url: `http://127.0.0.1:${addr.port}/mcp`,
+    },
+  ];
+
+  try {
+    const t0 = Date.now();
+    const res1 = await mcpManager.listAllTools(servers, { discoveryTimeoutMs: 300 });
+    const elapsed1 = Date.now() - t0;
+    assert.ok(elapsed1 < 2_500, `Expected capped timeout, took ${elapsed1}ms`);
+    assert.equal(res1.tools.length, 1);
+    assert.equal(res1.tools[0]?.qualifiedName, 'mcp__fast_http__fast_tool');
+    assert.equal(res1.errors.length, 1);
+    assert.equal(res1.errors[0]?.serverId, 'hung_stdio');
+
+    // Cooldown cache ensures the next call returns immediately without waiting again
+    const t1 = Date.now();
+    const res2 = await mcpManager.listAllTools(servers, { discoveryTimeoutMs: 300 });
+    const elapsed2 = Date.now() - t1;
+    assert.ok(elapsed2 < 100, `Expected cached error cooldown, took ${elapsed2}ms`);
+    assert.equal(res2.tools.length, 1);
+    assert.equal(res2.errors.length, 1);
+  } finally {
+    mcpManager.resetAll();
+    await new Promise<void>((resolve) => fastServer.close(() => resolve()));
+  }
+});
+
 test('wordTableCom helpers resolve column widths, distribute single-line slack, and map merged cells', () => {
   // Percentage resolution scaled to pageUsableWidthPt
   const fromPct = resolveTargetColumnWidthsPt({

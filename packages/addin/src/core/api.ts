@@ -308,12 +308,37 @@ export async function runWebFetchTool(url: string): Promise<{
   }>(res);
 }
 
-export async function fetchMcpToolsApi(): Promise<{
+export async function fetchMcpToolsApi(options?: {
+  forceRefresh?: boolean;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<{
   tools: import('@gemini-office/shared').McpToolInfo[];
   errors: Array<{ serverId: string; serverName: string; error: string }>;
 }> {
-  const res = await fetch('/api/mcp/tools');
-  return jsonOrThrow(res);
+  const url = options?.forceRefresh ? '/api/mcp/tools?refresh=1' : '/api/mcp/tools';
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const onParentAbort = () => controller.abort();
+
+  if (options?.signal) {
+    if (options.signal.aborted) {
+      controller.abort();
+    } else {
+      options.signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  if (typeof options?.timeoutMs === 'number' && options.timeoutMs > 0) {
+    timer = setTimeout(() => controller.abort(), options.timeoutMs);
+  }
+
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    return await jsonOrThrow(res);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    options?.signal?.removeEventListener('abort', onParentAbort);
+  }
 }
 
 export async function callMcpToolApi(payload: {

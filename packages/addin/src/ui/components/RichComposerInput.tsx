@@ -531,6 +531,7 @@ export const RichComposerInput = forwardRef<RichComposerHandle, RichComposerInpu
           )}
           <div
             ref={editorRef}
+            id="gemini-office-composer"
             contentEditable
             suppressContentEditableWarning
             role="textbox"

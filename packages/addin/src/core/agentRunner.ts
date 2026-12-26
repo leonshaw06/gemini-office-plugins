@@ -305,7 +305,10 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
   let mcpToolDefs: ToolDefinition[] = [];
   if (opts.hasMcpServers) {
     try {
-      const mcpRes = await fetchMcpToolsApi();
+      const mcpRes = await fetchMcpToolsApi({
+        timeoutMs: 10_000,
+        signal: opts.signal,
+      });
       mcpToolDefs = (mcpRes.tools || []).map((t) => ({
         name: t.qualifiedName,
         description: t.description,
@@ -314,8 +317,9 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
         parameters: t.inputSchema,
       }));
     } catch {
-      // Keep running even if an external MCP server is unreachable
+      // Keep running even if an external MCP server is slow/unreachable
     }
+    if (opts.signal.aborted) return;
   }
   const combinedTools: ToolDefinition[] = [...allHostTools, ...allCommonTools, ...mcpToolDefs];
   const toolMap = new Map<string, ToolDefinition>(combinedTools.map((t) => [t.name, t]));

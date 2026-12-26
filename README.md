@@ -32,7 +32,7 @@
 - **原生 Windows 悬浮气泡伴侣（引用 / 评论 / 提问）**：
   - 在 **Word / Excel / PowerPoint** 中选中文本、单元格、图片、图表或形状后自动弹出轻量悬浮条（`native/windows-bubble/`，基于 Windows 内置 `.NET Framework` + WPF 编译，零额外运行时依赖）
   - **视觉对象双击 / 右键触发与智能避让**：针对图片、图表与图形支持左键双击或右键弹出悬浮条（右键仅对视觉对象触发，避免干扰普通文本原生菜单），基于 Office.js `boundsPt` 与 COM 坐标解析图形屏幕包围盒（含 Excel DPI/缩放修正与 PowerPoint 组合形状回退），严格约束在 Office 文档可视区内停靠（自动排除功能区 Ribbon、标尺、侧边栏与状态栏，对超高/裁切图形优先就近停靠）并避让原生右键菜单与迷你工具栏（Mini Toolbar）；对 Word 模态右键菜单阻塞提供短超时缓存兜底
-  - **引用（多处累积）**：将多处选区连同位置锚点（Word 段落 / 内联与浮动图形索引 / Excel 单元格与视觉对象 / PPT 页码与形状）暂存到侧边栏待引用托盘，支持点击直达原文（对 Word 内联/形状图形与 Excel 视觉对象自动隐藏不适用的文本定位按钮）、单独移除或清空，随对话一次性发送（单条直接展示，多条默认折叠）；右键点击「引用」自动关闭 Office 原生右键菜单，图片截图完成后通过 `/api/bubble/focus-taskpane` 与 WebView2 内层 `Chrome_RenderWidgetHostHWND` 精准聚焦输入框，避免图片保持选中时焦点回跳文档导致无法输入
+  - **引用（多处累积）**：将多处选区连同位置锚点（Word 段落 / 内联与浮动图形索引 / Excel 单元格与视觉对象 / PPT 页码与形状）暂存到侧边栏待引用托盘，支持点击直达原文（对 Word 内联/形状图形与 Excel 视觉对象自动隐藏不适用的文本定位按钮）、单独移除或清空，随对话一次性发送（单条直接展示，多条默认折叠）；点击「引用」后统一通过 `/api/bubble/focus-taskpane` 精准聚焦输入框（右键自动关闭 Office 原生菜单），Windows 端改为通过 UIA 定位可聚焦的输入框 `Edit` 元素（`AutomationId="gemini-office-composer"`，辅以名称/位置兜底）并在必要时回退至 Win32 `AttachThreadInput + SetFocus`，同时借由 `GetGUIThreadInfo` 在焦点已位于窗格内时跳过重复抢焦，避免图片保持选中时焦点回跳文档导致无法输入
   - **评论（批注式汇总）**：悬浮框内录入评论或修改意见（`Enter` 添加、`Shift+Enter` 换行），暂存至侧边栏待发送评论托盘；支持展开编辑、点击定位、逐条删除或清空，可搭配补充总指令汇总提交 AI 逐条处理
   - **提问（快捷追问）**：打开内联提问框（与评论框统一简洁提示头，去除冗余选区预览条），内置 **解释 / 润色 / 总结 / 翻译** 一键指令芯片，携带当前选区（含自动提取的视觉对象图片附件）直接发起对话
   - 侧边栏与本地 Hub 通过实时选区桥接（`/api/selection`、`/api/bubble/events` SSE + `selection_probe` + `/api/bubble/focus-taskpane`）协同，支持同一宿主多文档窗口活动探测；任务窗格 `focus` 不再被动调用 Office.js/COM 避免宿主回抢焦点；未发送的引用与评论草稿按宿主保存于 `sessionStorage`
@@ -46,7 +46,7 @@
   - 在独立临时目录中执行脚本（支持传入输入文件、超时控制与输出截断），生成的 `.png/.jpg` 图表自动回传展示并可直接插入文档
 - **外部 MCP 客户端（stdio / HTTP）**：
   - 支持在「设置 → 扩展能力」添加、编辑、启停多台外部 MCP 服务（支持 `stdio` 与 `http` 传输、自定义超时、环境变量与请求头密钥脱敏存储）
-  - 支持保存前/后测试连接与工具发现，自动注入 `mcp__<server>__<tool>` 工具并在配置变更后自动重置会话
+  - 支持保存前/后测试连接与工具发现，自动注入 `mcp__<server>__<tool>` 工具并在配置变更后自动重置会话；多台服务工具发现并行执行，单台发现超时封顶 8s（不受工具调用 `timeoutSeconds` 放大影响）并贯穿 `initialize` 与 `tools/list` 剩余时间预算，健康结果按配置指纹缓存 5 分钟、失败结果冷却 30 秒并合并并发请求；设置面板支持 `?refresh=1` 强制刷新，对话请求侧附加 10s 超时与中止信号，避免异常 MCP 拖慢首响应
 - **分宿主结构化品牌与文档规范 & 自定义技能**：
   - 品牌与文档规范升级为按宿主分类的结构化条目（`通用 / Word / Excel / PPT`），支持总开关、单条启停、分类筛选并自动兼容旧版 `brandMemory` 字段
   - 支持在「设置 → 自定义技能（/ 快捷命令）」新增自定义斜杠指令，按宿主过滤并持久化至本机配置
@@ -62,6 +62,7 @@
     - 输入框支持 **`/` 技能命令** 与 **`@` 共享工作区素材** 实时补全联想
     - 在聊天消息区划选文字并松开鼠标后弹出「引用」按钮，点击即可把原子引用芯片插入输入框当前光标处（支持在每个引用前、中、后自由输入文字，兼容中文输入法 `composition`）；点击芯片可展开/收起全文预览，支持 `Backspace` 或 `×` 移除，发送后在用户气泡和模型上下文中保留原有混排顺序
     - 工具调用卡片内置执行参数/细粒度词级红绿高亮变更差异预览（`ToolDiffPreview`），提供一键复制与 **整轮回滚（回滚本轮）** 检查点按钮
+    - **消息底部复制与重新发送图标按钮**：每条用户消息气泡正下方与助手消息卡片底部（含 `fetch failed` 等无正文报错卡片与已停止的空回复）统一配备常驻「复制 / 重新发送」图标按钮；复制时保留用户消息的内联引用（`「...」`）、独立文档引用及汇总评论（报错卡片复制错误信息，支持 `execCommand('copy')` 回退且仅在成功时提示对勾）；重新发送完整保留原文、引用、评论与附件且不清空草稿，最后一条用户轮次原位替换重试并清理检查点（避免重复消息或连续 `user` 角色请求错误），历史中间轮次追加至对话末尾以防误删后续记录
   - **分级设置面板**：分为「模型接口 / 网络 / 回答风格 / 品牌与文档规范 / 自定义技能（/ 快捷命令） / 扩展能力（Python 沙盒 & MCP 服务） / 会话存储」七组，冗长说明收敛到图标悬停提示；支持绿色对勾标识已配置接口、API Key 眼睛显隐切换（`GET /api/config/key`，仅限本机同源访问）、已配置 Key 后自动加载模型列表并支持模糊搜索（与顶栏共享缓存）、原生选文件夹按钮（`POST /api/system/pick-folder`，仅限本机同源访问）、无未保存更改时自动禁用保存按钮与自动增高输入框
   - **本地 Hub 连接稳定性与安全边界**：延长 HTTP/1.1 keep-alive 超时至 65s 并在 Windows 下自动镜像监听 `::1` 与 `127.0.0.1` 双回环地址；`saveConfig` 遇到瞬断时自动重试一次，任务窗格避免重复 `createRoot` 挂载；敏感配置、扩展能力与本机 COM 操作接口（`/api/config/key`、`/api/system/pick-folder`、`/api/conversations/compact-media`、`/api/mcp/*`、`/api/tools/python/*`、`/api/ppt/crop-image-com`、`/api/ppt/render-slide-com`、`/api/ppt/read-notes-com`、`/api/ppt/set-notes-com`、`/api/ppt/zorder-com`、`/api/office/visual-selection`、`/api/office/crop-image-com`、`/api/office/export-visual-com`、`/api/word/inspect-tables-com`、`/api/word/format-table-com`）均严格限定本机同源访问
   - 拖入或 `Ctrl+V` 粘贴图片 / 截图 / PDF / CSV / TXT 多模态附件提问（兼容剪贴板文件项、`data:image/*` 内联图与 Word `\uFFFC` 占位符，自动过滤 Office 复制文本/单元格时附带的合成位图预览图；输入框附件栏、已发送用户消息气泡、AI 生成图与工具返回预览图均支持缩略图及双击放大预览，`ImagePreviewModal` 支持滚轮定点缩放、拖拽平移、适应窗口 / 原尺寸切换与 `Esc` 关闭）、深度思考折叠展示、联网检索开关；所有配置与 API Key 仅保存于本机 `~/.gemini-office/config.json`，支持 HTTP/HTTPS 网络代理

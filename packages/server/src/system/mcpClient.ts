@@ -29,8 +29,10 @@ interface McpCallContentBlock {
   mimeType?: string;
 }
 
-const DEFAULT_LIST_TIMEOUT_MS = 12_000;
+const DEFAULT_LIST_TIMEOUT_MS = 8_000;
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
+const HEALTHY_CACHE_TTL_MS = 5 * 60_000;
+const ERROR_CACHE_TTL_MS = 30_000;
 const loopbackAgent = new Agent();
 
 function resolveServerTimeoutMs(server: McpServerConfig, fallbackMs: number): number {
@@ -39,6 +41,31 @@ function resolveServerTimeoutMs(server: McpServerConfig, fallbackMs: number): nu
     return Math.min(600, Math.max(5, Math.round(sec))) * 1000;
   }
   return fallbackMs;
+}
+
+function resolveDiscoveryTimeoutMs(
+  server: McpServerConfig,
+  maxDiscoveryTimeoutMs = DEFAULT_LIST_TIMEOUT_MS,
+): number {
+  const cap = Math.max(100, Math.min(DEFAULT_LIST_TIMEOUT_MS, maxDiscoveryTimeoutMs));
+  return Math.min(cap, resolveServerTimeoutMs(server, cap));
+}
+
+function computeServerFingerprint(server: McpServerConfig): string {
+  const sortMap = (map?: Record<string, string>) =>
+    map ? Object.entries(map).sort(([a], [b]) => a.localeCompare(b)) : [];
+  const payload = JSON.stringify({
+    id: server.id,
+    name: server.name,
+    transport: server.transport,
+    command: server.command || '',
+    args: server.args || [],
+    url: server.url || '',
+    env: sortMap(server.env),
+    headers: sortMap(server.headers),
+    timeoutSeconds: server.timeoutSeconds ?? null,
+  });
+  return crypto.createHash('sha256').update(payload).digest('hex');
 }
 
 function isLoopbackUrl(rawUrl: string): boolean {
@@ -171,8 +198,13 @@ class StdioMcpSession {
   }
 
   async request(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
+    const deadline = Date.now() + timeoutMs;
     if (method !== 'initialize' && !this.initialized) {
-      await this.initialize();
+      await this.initialize(timeoutMs);
+    }
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      throw new Error(`MCP 请求 ${method} 超时 (${timeoutMs}ms)`);
     }
     const child = this.ensureSpawned();
     const id = this.nextId++;
@@ -180,7 +212,7 @@ class StdioMcpSession {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`MCP 请求 ${method} 超时 (${timeoutMs}ms)`));
-      }, timeoutMs);
+      }, remainingMs);
       this.pending.set(id, { resolve, reject, timer });
       try {
         child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`, 'utf8');
@@ -192,7 +224,7 @@ class StdioMcpSession {
     });
   }
 
-  private async initialize(): Promise<void> {
+  private async initialize(timeoutMs = resolveDiscoveryTimeoutMs(this.config)): Promise<void> {
     await this.request(
       'initialize',
       {
@@ -200,7 +232,7 @@ class StdioMcpSession {
         capabilities: {},
         clientInfo: { name: 'gemini-office-hub', version: '0.1.0' },
       },
-      resolveServerTimeoutMs(this.config, DEFAULT_LIST_TIMEOUT_MS),
+      timeoutMs,
     );
     this.initialized = true;
     try {
@@ -302,12 +334,17 @@ class HttpMcpSession {
   }
 
   async request(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
+    const deadline = Date.now() + timeoutMs;
     if (method !== 'initialize' && !this.initialized) {
-      await this.initialize();
+      await this.initialize(timeoutMs);
+    }
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      throw new Error(`MCP HTTP 请求 ${method} 超时 (${timeoutMs}ms)`);
     }
     const msg = await this.postJsonRpc(
       { jsonrpc: '2.0', id: this.nextId++, method, params },
-      timeoutMs,
+      remainingMs,
     );
     if (!msg) {
       throw new Error(`MCP HTTP 未返回 ${method} 响应`);
@@ -318,7 +355,8 @@ class HttpMcpSession {
     return msg.result;
   }
 
-  private async initialize(): Promise<void> {
+  private async initialize(timeoutMs = resolveDiscoveryTimeoutMs(this.config)): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
     await this.request(
       'initialize',
       {
@@ -326,13 +364,16 @@ class HttpMcpSession {
         capabilities: {},
         clientInfo: { name: 'gemini-office-hub', version: '0.1.0' },
       },
-      resolveServerTimeoutMs(this.config, DEFAULT_LIST_TIMEOUT_MS),
+      timeoutMs,
     );
     this.initialized = true;
-    try {
-      await this.postJsonRpc({ jsonrpc: '2.0', method: 'notifications/initialized' }, 5_000);
-    } catch {
-      // Optional notification on stateless servers
+    const notifyBudgetMs = Math.min(1_500, deadline - Date.now());
+    if (notifyBudgetMs > 100) {
+      try {
+        await this.postJsonRpc({ jsonrpc: '2.0', method: 'notifications/initialized' }, notifyBudgetMs);
+      } catch {
+        // Optional notification on stateless servers
+      }
     }
   }
 
@@ -342,9 +383,27 @@ class HttpMcpSession {
   }
 }
 
+interface CachedServerDiscovery {
+  fingerprint: string;
+  expiresAt: number;
+  tools: McpRawTool[];
+  error?: string;
+}
+
+export interface ListAllToolsOptions {
+  forceRefresh?: boolean;
+  discoveryTimeoutMs?: number;
+}
+
 class McpClientManager {
   private sessions = new Map<string, StdioMcpSession | HttpMcpSession>();
   private toolIndex = new Map<string, { server: McpServerConfig; toolName: string }>();
+  private serverCache = new Map<string, CachedServerDiscovery>();
+  private serverInFlight = new Map<
+    string,
+    { fingerprint: string; promise: Promise<{ tools: McpRawTool[]; error?: string }> }
+  >();
+  private generation = 0;
 
   private getOrCreateSession(server: McpServerConfig): StdioMcpSession | HttpMcpSession {
     const existing = this.sessions.get(server.id);
@@ -355,56 +414,164 @@ class McpClientManager {
     return created;
   }
 
+  private disposeSession(serverId: string, expectedSession?: StdioMcpSession | HttpMcpSession): void {
+    const current = this.sessions.get(serverId);
+    if (!current || (expectedSession && current !== expectedSession)) return;
+    this.sessions.delete(serverId);
+    current.dispose('MCP 发现失败，重置会话');
+  }
+
   resetAll(): void {
+    this.generation += 1;
     for (const session of this.sessions.values()) {
       session.dispose();
     }
     this.sessions.clear();
     this.toolIndex.clear();
+    this.serverCache.clear();
+    this.serverInFlight.clear();
   }
 
-  async listAllTools(servers: McpServerConfig[]): Promise<{
-    tools: McpToolInfo[];
-    errors: Array<{ serverId: string; serverName: string; error: string }>;
-  }> {
-    const enabled = servers.filter((s) => s.enabled);
-    const tools: McpToolInfo[] = [];
-    const errors: Array<{ serverId: string; serverName: string; error: string }> = [];
-    const nextIndex = new Map<string, { server: McpServerConfig; toolName: string }>();
-    const usedSlugs = new Set<string>();
+  private async discoverServerTools(
+    server: McpServerConfig,
+    fingerprint: string,
+    options: ListAllToolsOptions,
+    startGeneration: number,
+  ): Promise<{ tools: McpRawTool[]; error?: string }> {
+    const now = Date.now();
+    if (!options.forceRefresh) {
+      const cached = this.serverCache.get(server.id);
+      if (cached && cached.fingerprint === fingerprint && cached.expiresAt > now) {
+        return { tools: cached.tools, error: cached.error };
+      }
+    }
 
-    for (const server of enabled) {
-      const serverSlug = resolveMcpServerToolSlug(server, usedSlugs);
+    const inFlight = this.serverInFlight.get(server.id);
+    if (inFlight && inFlight.fingerprint === fingerprint) {
+      return inFlight.promise;
+    }
+
+    let promise: Promise<{ tools: McpRawTool[]; error?: string }> | null = null;
+    promise = (async (): Promise<{ tools: McpRawTool[]; error?: string }> => {
+      const listTimeoutMs = resolveDiscoveryTimeoutMs(server, options.discoveryTimeoutMs);
+      let session: StdioMcpSession | HttpMcpSession | undefined;
       try {
-        const session = this.getOrCreateSession(server);
-        const listTimeoutMs = resolveServerTimeoutMs(server, DEFAULT_LIST_TIMEOUT_MS);
+        session = this.getOrCreateSession(server);
         const rawRes = (await session.request('tools/list', {}, listTimeoutMs)) as {
           tools?: McpRawTool[];
         };
-        const rawTools = Array.isArray(rawRes?.tools) ? rawRes.tools : [];
-        for (const rt of rawTools) {
-          if (!rt || typeof rt.name !== 'string' || !rt.name.trim()) continue;
-          const qualifiedName = buildMcpQualifiedName(serverSlug, rt.name);
-          nextIndex.set(qualifiedName, { server, toolName: rt.name });
-          tools.push({
-            serverId: server.id,
-            serverName: server.name,
-            name: rt.name,
-            qualifiedName,
-            description: `[MCP: ${server.name}] ${rt.description || rt.name}`,
-            inputSchema: normalizeInputSchema(rt.inputSchema),
+        const rawTools = Array.isArray(rawRes?.tools)
+          ? rawRes.tools.filter((rt): rt is McpRawTool => Boolean(rt && typeof rt.name === 'string' && rt.name.trim()))
+          : [];
+        if (this.generation === startGeneration) {
+          this.serverCache.set(server.id, {
+            fingerprint,
+            expiresAt: Date.now() + HEALTHY_CACHE_TTL_MS,
+            tools: rawTools,
           });
         }
+        return { tools: rawTools };
       } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (this.generation === startGeneration) {
+          this.disposeSession(server.id, session);
+          this.serverCache.set(server.id, {
+            fingerprint,
+            expiresAt: Date.now() + ERROR_CACHE_TTL_MS,
+            tools: [],
+            error: message,
+          });
+        }
+        return { tools: [], error: message };
+      } finally {
+        if (
+          promise &&
+          this.generation === startGeneration &&
+          this.serverInFlight.get(server.id)?.promise === promise
+        ) {
+          this.serverInFlight.delete(server.id);
+        }
+      }
+    })();
+
+    if (this.generation === startGeneration) {
+      this.serverInFlight.set(server.id, { fingerprint, promise });
+    }
+    return promise;
+  }
+
+  async listAllTools(
+    servers: McpServerConfig[],
+    options: ListAllToolsOptions = {},
+  ): Promise<{
+    tools: McpToolInfo[];
+    errors: Array<{ serverId: string; serverName: string; error: string }>;
+  }> {
+    const startGeneration = this.generation;
+    const enabled = servers.filter((s) => s.enabled);
+    const enabledIds = new Set(enabled.map((s) => s.id));
+    for (const cachedId of Array.from(this.serverCache.keys())) {
+      if (!enabledIds.has(cachedId)) {
+        this.serverCache.delete(cachedId);
+      }
+    }
+
+    const usedSlugs = new Set<string>();
+    const entries = enabled.map((server) => {
+      const fingerprint = computeServerFingerprint(server);
+      const cached = this.serverCache.get(server.id);
+      if (cached && cached.fingerprint !== fingerprint) {
+        this.serverCache.delete(server.id);
+        this.disposeSession(server.id);
+      }
+      return {
+        server,
+        fingerprint,
+        serverSlug: resolveMcpServerToolSlug(server, usedSlugs),
+      };
+    });
+
+    const settled = await Promise.all(
+      entries.map(async (entry) => ({
+        entry,
+        result: await this.discoverServerTools(
+          entry.server,
+          entry.fingerprint,
+          options,
+          startGeneration,
+        ),
+      })),
+    );
+
+    const tools: McpToolInfo[] = [];
+    const errors: Array<{ serverId: string; serverName: string; error: string }> = [];
+    const nextIndex = new Map<string, { server: McpServerConfig; toolName: string }>();
+
+    for (const { entry, result } of settled) {
+      if (result.error) {
         errors.push({
-          serverId: server.id,
-          serverName: server.name,
-          error: err instanceof Error ? err.message : String(err),
+          serverId: entry.server.id,
+          serverName: entry.server.name,
+          error: result.error,
+        });
+      }
+      for (const rt of result.tools) {
+        const qualifiedName = buildMcpQualifiedName(entry.serverSlug, rt.name);
+        nextIndex.set(qualifiedName, { server: entry.server, toolName: rt.name });
+        tools.push({
+          serverId: entry.server.id,
+          serverName: entry.server.name,
+          name: rt.name,
+          qualifiedName,
+          description: `[MCP: ${entry.server.name}] ${rt.description || rt.name}`,
+          inputSchema: normalizeInputSchema(rt.inputSchema),
         });
       }
     }
 
-    this.toolIndex = nextIndex;
+    if (this.generation === startGeneration) {
+      this.toolIndex = nextIndex;
+    }
     return { tools, errors };
   }
 
