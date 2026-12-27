@@ -7,17 +7,28 @@ import os from 'node:os';
 import path from 'node:path';
 import { createApp } from './app.js';
 import {
+  __setAcrobatReloadHooksForTests,
   acrobatDiPathToWindowsPath,
+  flushPendingReopens,
   windowsPathToAcrobatDiPath,
+  withAcrobatReloadLock,
 } from './system/acrobatCom.js';
 import {
   createPdfBackupSnapshot,
+  deletePdfBackupSnapshot,
+  listPdfBackupSnapshots,
+  pruneGlobalSnapshots,
   restorePdfBackupFile,
 } from './system/pdfBackupStore.js';
 import {
+  getPinnedPdf,
   probePdfEngine,
+  resolveActiveOrExplicitPdfPath,
   runPdfWorker,
+  setPinnedPdf,
 } from './system/pdfEngine.js';
+import { groupPagesIntoSections, runPdfOp } from './system/pdfAdvanced.js';
+import { isWindowsOcrAvailable } from './system/windowsOcr.js';
 
 test('acrobatDiPathToWindowsPath and windowsPathToAcrobatDiPath handle drive, Chinese, and UNC paths', () => {
   assert.equal(
@@ -62,6 +73,12 @@ test('/api/pdf/* routes strictly reject cross-origin and cross-site requests', a
     ['/api/pdf/insert-image', 'POST'],
     ['/api/pdf/manage-pages', 'POST'],
     ['/api/pdf/restore-snapshot', 'POST'],
+    ['/api/pdf/unlock', 'POST'],
+    ['/api/pdf/lock', 'POST'],
+    ['/api/pdf/pin', 'POST'],
+    ['/api/pdf/snapshots', 'POST'],
+    ['/api/pdf/op', 'POST'],
+    ['/api/system/pick-pdf-file', 'POST'],
   ];
 
   for (const [route, method] of routes) {
@@ -567,4 +584,1254 @@ doc.close()
   assert.equal(restored.ok, true);
   const restoredBytes = fs.readFileSync(pdfPath);
   assert.equal(Buffer.compare(originalBytes, restoredBytes), 0);
+});
+
+test('read_pages preserves two-column reading order (all LEFT before first RIGHT)', async (t) => {
+  const probe = await probePdfEngine();
+  if (!probe.ok) {
+    t.skip(`PyMuPDF not available: ${probe.error}`);
+    return;
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-pdf-cols-'));
+  const pdfPath = path.join(tmpDir, 'two_col.pdf');
+  const pythonExe = process.platform === 'win32' ? 'python' : 'python3';
+  t.after(() => {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  });
+
+  const createScript = `
+import fitz
+doc = fitz.open()
+p = doc.new_page(width=595, height=842)
+for i in range(6):
+    y = 100 + i * 24
+    p.insert_text((50, y), f"LEFT-{i} alpha content line", fontname="helv", fontsize=11)
+    p.insert_text((320, y), f"RIGHT-{i} beta content line", fontname="helv", fontsize=11)
+doc.save(r"${pdfPath.replace(/\\/g, '\\\\')}")
+doc.close()
+`;
+  execFileSync(pythonExe, ['-c', createScript], { windowsHide: true });
+
+  const res = await runPdfWorker<{ ok: boolean; pages: Array<{ text: string }> }>({
+    command: 'read_pages',
+    filePath: pdfPath,
+    startPage: 1,
+    endPage: 1,
+  });
+  assert.equal(res.ok, true);
+  const text = res.pages[0]!.text;
+  const firstRight = text.indexOf('RIGHT-');
+  assert.ok(firstRight > 0, `Expected RIGHT- in text: ${text}`);
+  for (let i = 0; i < 6; i++) {
+    const leftPos = text.indexOf(`LEFT-${i}`);
+    assert.ok(leftPos >= 0 && leftPos < firstRight, `Expected LEFT-${i} before first RIGHT- in:\n${text}`);
+  }
+});
+
+test('encrypted PDF returns needsPassword, unlocks with password, and preserves encryption on write', async (t) => {
+  const probe = await probePdfEngine();
+  if (!probe.ok) {
+    t.skip(`PyMuPDF not available: ${probe.error}`);
+    return;
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-pdf-enc-'));
+  const pdfPath = path.join(tmpDir, 'secret.pdf');
+  const pythonExe = process.platform === 'win32' ? 'python' : 'python3';
+  t.after(() => {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  });
+
+  const createScript = `
+import fitz
+doc = fitz.open()
+p = doc.new_page(width=595, height=842)
+p.insert_text((50, 100), "Secret clause token XYZ999", fontname="helv", fontsize=12)
+doc.save(r"${pdfPath.replace(/\\/g, '\\\\')}", encryption=fitz.PDF_ENCRYPT_AES_256, user_pw="u123", owner_pw="o123")
+doc.close()
+`;
+  execFileSync(pythonExe, ['-c', createScript], { windowsHide: true });
+
+  const noPw = await runPdfWorker<{ ok: boolean; needsPassword?: boolean }>({
+    command: 'outline',
+    filePath: pdfPath,
+  });
+  assert.equal(noPw.ok, false);
+  assert.equal(noPw.needsPassword, true);
+
+  const unlockBad = await runPdfWorker<{ ok: boolean; valid?: boolean }>({
+    command: 'unlock',
+    filePath: pdfPath,
+    password: 'wrong',
+  });
+  assert.equal(unlockBad.ok, true);
+  assert.equal(unlockBad.valid, false);
+
+  const unlockGood = await runPdfWorker<{ ok: boolean; valid?: boolean }>({
+    command: 'unlock',
+    filePath: pdfPath,
+    password: 'u123',
+  });
+  assert.equal(unlockGood.ok, true);
+  assert.equal(unlockGood.valid, true);
+
+  const withPw = await runPdfWorker<{ ok: boolean; pageCount?: number }>({
+    command: 'outline',
+    filePath: pdfPath,
+    passwords: { [pdfPath]: 'u123' },
+  });
+  assert.equal(withPw.ok, true);
+  assert.equal(withPw.pageCount, 1);
+
+  const addRes = await runPdfWorker<{ ok: boolean; addedCount?: number }>({
+    command: 'add_annotations',
+    filePath: pdfPath,
+    passwords: { [pdfPath]: 'u123' },
+    annotations: [
+      { kind: 'highlight', page: 1, searchText: 'XYZ999', comment: 'check secret' },
+    ],
+  });
+  assert.equal(addRes.ok, true);
+  assert.equal(addRes.addedCount, 1);
+
+  // Reopen without password -> must still be encrypted
+  const afterNoPw = await runPdfWorker<{ ok: boolean; needsPassword?: boolean }>({
+    command: 'outline',
+    filePath: pdfPath,
+  });
+  assert.equal(afterNoPw.ok, false);
+  assert.equal(afterNoPw.needsPassword, true);
+
+  // Reopen with password -> annotation persisted
+  const afterWithPw = await runPdfWorker<{ ok: boolean; total?: number }>({
+    command: 'read_annotations',
+    filePath: pdfPath,
+    passwords: { [pdfPath]: 'u123' },
+  });
+  assert.equal(afterWithPw.ok, true);
+  assert.equal(afterWithPw.total, 1);
+
+  // Server unlock/lock cache flow via HTTP routes
+  const app = createApp();
+  const unlockBadRes = await app.request('/api/pdf/unlock', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filePath: pdfPath, password: 'bad' }),
+  });
+  assert.equal(unlockBadRes.status, 200);
+  const unlockBadJson = (await unlockBadRes.json()) as { ok: boolean; valid?: boolean };
+  assert.equal(unlockBadJson.valid, false);
+
+  const unlockOkRes = await app.request('/api/pdf/unlock', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filePath: pdfPath, password: 'u123' }),
+  });
+  assert.equal(unlockOkRes.status, 200);
+  const unlockOkJson = (await unlockOkRes.json()) as { ok: boolean; valid?: boolean };
+  assert.equal(unlockOkJson.valid, true);
+
+  const outlineCached = await app.request('/api/pdf/outline', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filePath: pdfPath }),
+  });
+  assert.equal(outlineCached.status, 200);
+  const outlineCachedJson = (await outlineCached.json()) as { ok: boolean; pageCount?: number };
+  assert.equal(outlineCachedJson.ok, true);
+  assert.equal(outlineCachedJson.pageCount, 1);
+
+  const lockRes = await app.request('/api/pdf/lock', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filePath: pdfPath }),
+  });
+  assert.equal(lockRes.status, 200);
+
+  const afterLock = await app.request('/api/pdf/outline', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filePath: pdfPath }),
+  });
+  assert.equal(afterLock.status, 400);
+  const afterLockJson = (await afterLock.json()) as { ok: boolean; needsPassword?: boolean };
+  assert.equal(afterLockJson.needsPassword, true);
+});
+
+test('pruneGlobalSnapshots removes expired and over-quota snapshots while keeping protected IDs', () => {
+  const prevDir = process.env.GEMINI_OFFICE_PDF_BACKUP_DIR;
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-pdf-snaps-'));
+  process.env.GEMINI_OFFICE_PDF_BACKUP_DIR = path.join(tmpRoot, 'backups');
+  try {
+    const dummyPdf = path.join(tmpRoot, 'sample.pdf');
+    fs.writeFileSync(dummyPdf, Buffer.alloc(1024, 0x41));
+    const sOld = createPdfBackupSnapshot(dummyPdf, 'old');
+    const sMid = createPdfBackupSnapshot(dummyPdf, 'mid');
+    const sKeep = createPdfBackupSnapshot(dummyPdf, 'keep');
+
+    const bucketDir = path.dirname(sOld.backupPdfPath);
+    const oldMetaPath = path.join(bucketDir, `${sOld.snapshotId}.json`);
+    const midMetaPath = path.join(bucketDir, `${sMid.snapshotId}.json`);
+    const now = Date.now();
+    const oldMeta = JSON.parse(fs.readFileSync(oldMetaPath, 'utf8')) as { createdAt: number };
+    oldMeta.createdAt = now - 40 * 86_400_000;
+    fs.writeFileSync(oldMetaPath, JSON.stringify(oldMeta), 'utf8');
+
+    const midMeta = JSON.parse(fs.readFileSync(midMetaPath, 'utf8')) as { createdAt: number };
+    midMeta.createdAt = now - 2 * 86_400_000;
+    fs.writeFileSync(midMetaPath, JSON.stringify(midMeta), 'utf8');
+
+    const pruned = pruneGlobalSnapshots({
+      maxAgeMs: 30 * 86_400_000,
+      maxTotalBytes: 1500,
+      now,
+      force: true,
+      keepIds: [sKeep.snapshotId],
+    });
+    assert.equal(pruned.prunedCount, 2);
+    const list = listPdfBackupSnapshots(dummyPdf);
+    assert.equal(list.length, 1);
+    assert.equal(list[0]!.snapshotId, sKeep.snapshotId);
+  } finally {
+    if (prevDir === undefined) {
+      delete process.env.GEMINI_OFFICE_PDF_BACKUP_DIR;
+    } else {
+      process.env.GEMINI_OFFICE_PDF_BACKUP_DIR = prevDir;
+    }
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+});
+
+test('pin mode sets, retrieves, clears, and resolves when no Acrobat doc is active', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-pdf-pin-'));
+  const pdfPath = path.join(tmpDir, 'pinned.pdf');
+  fs.writeFileSync(pdfPath, '%PDF-1.4\n%%EOF\n');
+  t.after(() => {
+    setPinnedPdf(null);
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  });
+
+  const setRes = setPinnedPdf(pdfPath);
+  assert.equal(setRes.ok, true);
+  assert.equal(getPinnedPdf(), path.resolve(pdfPath));
+
+  const resolved = await resolveActiveOrExplicitPdfPath();
+  assert.equal(resolved.ok, true);
+  // If Acrobat happens to be running with another doc, still verify pin helpers worked.
+  if (resolved.ok && getPinnedPdf() === path.resolve(pdfPath)) {
+    assert.ok(resolved.filePath.endsWith('.pdf'));
+  }
+
+  const badRes = setPinnedPdf(path.join(tmpDir, 'not.txt'));
+  assert.equal(badRes.ok, false);
+
+  const clrRes = setPinnedPdf(null);
+  assert.equal(clrRes.ok, true);
+  assert.equal(getPinnedPdf(), null);
+});
+
+test('groupPagesIntoSections respects char cap and grows limit when exceeding maxSections', () => {
+  const pages = Array.from({ length: 10 }, (_, idx) => ({
+    page: idx + 1,
+    text: 'A'.repeat(2500),
+  }));
+  const secs = groupPagesIntoSections(pages, 6000, 3);
+  assert.ok(secs.length >= 1 && secs.length <= 3, `Expected <=3 sections, got ${secs.length}`);
+  assert.equal(secs[0]!.startPage, 1);
+  assert.equal(secs[secs.length - 1]!.endPage, 10);
+});
+
+test('pdf_index builds/caches BM25 index and ranks Chinese and English queries first', async (t) => {
+  const probe = await probePdfEngine();
+  if (!probe.ok) {
+    t.skip(`PyMuPDF not available: ${probe.error}`);
+    return;
+  }
+  const prevIdx = process.env.GEMINI_OFFICE_PDF_INDEX_DIR;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-pdf-idx-'));
+  const pdfPath = path.join(tmpDir, 'long.pdf');
+  const idxDir = path.join(tmpDir, 'idx');
+  process.env.GEMINI_OFFICE_PDF_INDEX_DIR = idxDir;
+  const pythonExe = process.platform === 'win32' ? 'python' : 'python3';
+
+  t.after(() => {
+    if (prevIdx === undefined) {
+      delete process.env.GEMINI_OFFICE_PDF_INDEX_DIR;
+    } else {
+      process.env.GEMINI_OFFICE_PDF_INDEX_DIR = prevIdx;
+    }
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  });
+
+  const createScript = `
+import fitz
+doc = fitz.open()
+font_path = r"C:\\Windows\\Fonts\\msyh.ttc"
+p1 = doc.new_page(width=595, height=842)
+p1.insert_text((50, 100), "Overview introduction and project scope.", fontname="helv", fontsize=12)
+p2 = doc.new_page(width=595, height=842)
+try:
+    p2.insert_font(fontname="zh", fontfile=font_path)
+    p2.insert_text((50, 100), "违约责任条款：违约金按合同总额百分之十计算。", fontname="zh", fontsize=12)
+except Exception:
+    p2.insert_text((50, 100), "Penalty clause: 违约金 10 percent.", fontname="china-ss", fontsize=12)
+p3 = doc.new_page(width=595, height=842)
+p3.insert_text((50, 100), "Architecture benchmark latency throughput metrics.", fontname="helv", fontsize=12)
+doc.save(r"${pdfPath.replace(/\\/g, '\\\\')}")
+doc.close()
+`;
+  execFileSync(pythonExe, ['-c', createScript], { windowsHide: true });
+
+  const build1 = await runPdfOp('index_status', { filePath: pdfPath });
+  assert.equal(build1.ok, true);
+  assert.equal(build1.cached, false);
+  assert.equal(build1.pageCount, 3);
+
+  const build2 = await runPdfOp('index_status', { filePath: pdfPath });
+  assert.equal(build2.ok, true);
+  assert.equal(build2.cached, true);
+
+  const qZh = await runPdfOp('query', { filePath: pdfPath, query: '违约金' });
+  assert.equal(qZh.ok, true);
+  const zhMatches = qZh.matches as Array<{ page: number; score: number }>;
+  assert.ok(zhMatches.length >= 1);
+  assert.equal(zhMatches[0]!.page, 2);
+
+  const qEn = await runPdfOp('query', { filePath: pdfPath, query: 'throughput latency' });
+  assert.equal(qEn.ok, true);
+  const enMatches = qEn.matches as Array<{ page: number; score: number }>;
+  assert.ok(enMatches.length >= 1);
+  assert.equal(enMatches[0]!.page, 3);
+});
+
+test('Windows OCR recognizes scanned PDF page and writes searchable invisible text layer', async (t) => {
+  if (process.platform !== 'win32') {
+    t.skip('Windows OCR only available on win32');
+    return;
+  }
+  const ocrAvail = await isWindowsOcrAvailable();
+  if (!ocrAvail.available) {
+    t.skip('Windows OCR language packs unavailable');
+    return;
+  }
+  const probe = await probePdfEngine();
+  if (!probe.ok) {
+    t.skip(`PyMuPDF not available: ${probe.error}`);
+    return;
+  }
+
+  const prevIdx = process.env.GEMINI_OFFICE_PDF_INDEX_DIR;
+  const prevBak = process.env.GEMINI_OFFICE_PDF_BACKUP_DIR;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-pdf-ocr-test-'));
+  const pdfPath = path.join(tmpDir, 'scan.pdf');
+  process.env.GEMINI_OFFICE_PDF_INDEX_DIR = path.join(tmpDir, 'idx');
+  process.env.GEMINI_OFFICE_PDF_BACKUP_DIR = path.join(tmpDir, 'bak');
+  const pythonExe = 'python';
+
+  t.after(() => {
+    if (prevIdx === undefined) delete process.env.GEMINI_OFFICE_PDF_INDEX_DIR;
+    else process.env.GEMINI_OFFICE_PDF_INDEX_DIR = prevIdx;
+    if (prevBak === undefined) delete process.env.GEMINI_OFFICE_PDF_BACKUP_DIR;
+    else process.env.GEMINI_OFFICE_PDF_BACKUP_DIR = prevBak;
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  });
+
+  const createScript = `
+import fitz
+src = fitz.open()
+sp = src.new_page(width=595, height=300)
+sp.insert_text((40, 120), "INVOICE TOTAL 12345", fontname="helv", fontsize=36, color=(0, 0, 0))
+pix = sp.get_pixmap(dpi=200, alpha=False)
+img_bytes = pix.tobytes("png")
+src.close()
+
+dst = fitz.open()
+dp = dst.new_page(width=595, height=300)
+dp.insert_image(dp.rect, stream=img_bytes)
+dst.save(r"${pdfPath.replace(/\\/g, '\\\\')}")
+dst.close()
+`;
+  execFileSync(pythonExe, ['-c', createScript], { windowsHide: true });
+
+  const beforeSearch = await runPdfWorker<{ ok: boolean; totalMatches: number }>({
+    command: 'search',
+    filePath: pdfPath,
+    query: 'INVOICE',
+  });
+  assert.equal(beforeSearch.ok, true);
+  assert.equal(beforeSearch.totalMatches, 0);
+
+  const ocrRes = await runPdfOp('ocr', {
+    filePath: pdfPath,
+    pages: [1],
+    writeTextLayer: true,
+    language: 'en-US',
+  });
+  assert.equal(ocrRes.ok, true, JSON.stringify(ocrRes));
+  assert.equal(ocrRes.textLayerWritten, true, JSON.stringify(ocrRes));
+
+  const afterSearch = await runPdfWorker<{ ok: boolean; totalMatches: number }>({
+    command: 'search',
+    filePath: pdfPath,
+    query: 'INVOICE',
+  });
+  assert.equal(afterSearch.ok, true);
+  assert.ok(afterSearch.totalMatches >= 1, 'Expected INVOICE after OCR text layer write');
+});
+
+test('Stage 4: locate_quote finds adjacent page, anchorRect picks second duplicate, and /api/selection attaches pdfAnchor', async (t) => {
+  const probe = await probePdfEngine();
+  if (!probe.ok) {
+    t.skip(`PyMuPDF not available: ${probe.error}`);
+    return;
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-pdf-s4-'));
+  const pdfPath = path.join(tmpDir, 'stage4.pdf');
+  const pythonExe = process.platform === 'win32' ? 'python' : 'python3';
+  t.after(() => {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  });
+
+  const createScript = `
+import fitz
+doc = fitz.open()
+p1 = doc.new_page(width=595, height=842)
+p1.insert_text((50, 120), "DupWord appears first here.", fontname="helv", fontsize=12)
+p1.insert_text((50, 320), "DupWord appears second here.", fontname="helv", fontsize=12)
+p2 = doc.new_page(width=595, height=842)
+p2.insert_text((50, 180), "UniquePhraseOnPageTwo clause text", fontname="helv", fontsize=12)
+doc.save(r"${pdfPath.replace(/\\/g, '\\\\')}")
+doc.close()
+`;
+  execFileSync(pythonExe, ['-c', createScript], { windowsHide: true });
+
+  // 1) locate_quote finds page 2 phrase when passed page 1
+  const loc = await runPdfWorker<{
+    ok: boolean;
+    found: boolean;
+    page: number;
+    firstLineText: string;
+    pdfPoint: { x: number; y: number };
+    rotation: number;
+  }>({
+    command: 'locate_quote',
+    filePath: pdfPath,
+    page: 1,
+    query: 'UniquePhraseOnPageTwo',
+  });
+  assert.equal(loc.ok, true);
+  assert.equal(loc.found, true);
+  assert.equal(loc.page, 2);
+  assert.ok(loc.firstLineText.includes('UniquePhraseOnPageTwo'));
+  assert.equal(typeof loc.pdfPoint.x, 'number');
+  assert.equal(typeof loc.pdfPoint.y, 'number');
+  assert.equal(loc.rotation, 0);
+
+  // 2) anchorRect selects second DupWord (around y=308..324)
+  const addRes = await runPdfWorker<{ ok: boolean; addedCount: number }>({
+    command: 'add_annotations',
+    filePath: pdfPath,
+    annotations: [
+      {
+        kind: 'highlight',
+        page: 1,
+        searchText: 'DupWord',
+        anchorRect: [48, 305, 110, 326],
+        comment: 'second dup',
+      },
+    ],
+  });
+  assert.equal(addRes.ok, true);
+  assert.equal(addRes.addedCount, 1);
+
+  const annots = await runPdfWorker<{
+    ok: boolean;
+    annotations: Array<{ rect: [number, number, number, number] }>;
+  }>({
+    command: 'read_annotations',
+    filePath: pdfPath,
+  });
+  assert.equal(annots.ok, true);
+  assert.equal(annots.annotations.length, 1);
+  assert.ok(
+    annots.annotations[0]!.rect[1] > 280,
+    `Expected second DupWord annotation y > 280, got ${JSON.stringify(annots.annotations[0]!.rect)}`,
+  );
+
+  // 3) /api/pdf/extract-selection followed by /api/selection attaches pdfAnchor
+  const app = createApp();
+  const extRes = await app.request('/api/pdf/extract-selection', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      filePath: pdfPath,
+      page: 1,
+      x0: 48,
+      y0: 306,
+      x1: 210,
+      y1: 325,
+    }),
+  });
+  assert.equal(extRes.status, 200);
+  const extJson = (await extRes.json()) as { ok: boolean; hasSelection?: boolean; text?: string };
+  assert.equal(extJson.ok, true);
+  assert.equal(extJson.hasSelection, true);
+
+  const selRes = await app.request('/api/selection', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      host: 'pdf',
+      hasSelection: true,
+      text: extJson.text,
+      source: 'pdf:page:1',
+      label: '第 1 页',
+    }),
+  });
+  assert.equal(selRes.status, 200);
+  const selJson = (await selRes.json()) as {
+    ok: boolean;
+    selection: { pdfAnchor?: { page: number; rect?: number[]; filePath?: string } };
+  };
+  assert.ok(selJson.selection.pdfAnchor, 'Expected pdfAnchor to be attached');
+  assert.equal(selJson.selection.pdfAnchor!.page, 1);
+  assert.ok(Array.isArray(selJson.selection.pdfAnchor!.rect));
+  assert.equal(selJson.selection.pdfAnchor!.rect!.length, 4);
+});
+
+test('Stage 5: forms, redact, compare, translate_apply, manage_pages extensions, stamp, structure, export, review, preview_edit', async (t) => {
+  const probe = await probePdfEngine();
+  if (!probe.ok) {
+    t.skip(`PyMuPDF not available: ${probe.error}`);
+    return;
+  }
+
+  const prevBak = process.env.GEMINI_OFFICE_PDF_BACKUP_DIR;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-pdf-s5-'));
+  process.env.GEMINI_OFFICE_PDF_BACKUP_DIR = path.join(tmpDir, 'bak');
+  const pythonExe = process.platform === 'win32' ? 'python' : 'python3';
+
+  t.after(() => {
+    if (prevBak === undefined) delete process.env.GEMINI_OFFICE_PDF_BACKUP_DIR;
+    else process.env.GEMINI_OFFICE_PDF_BACKUP_DIR = prevBak;
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  });
+
+  // 1) Forms: form_read / form_fill
+  const formPdf = path.join(tmpDir, 'form.pdf');
+  execFileSync(
+    pythonExe,
+    [
+      '-c',
+      `
+import fitz
+doc = fitz.open()
+p = doc.new_page(width=595, height=842)
+w_txt = fitz.Widget()
+w_txt.field_name = "FullName"
+w_txt.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+w_txt.rect = fitz.Rect(50, 50, 250, 75)
+w_txt.field_value = ""
+p.add_widget(w_txt)
+
+w_chk = fitz.Widget()
+w_chk.field_name = "Agree"
+w_chk.field_type = fitz.PDF_WIDGET_TYPE_CHECKBOX
+w_chk.rect = fitz.Rect(50, 90, 70, 110)
+w_chk.field_value = "Off"
+p.add_widget(w_chk)
+doc.save(r"${formPdf.replace(/\\/g, '\\\\')}")
+doc.close()
+`,
+    ],
+    { windowsHide: true },
+  );
+
+  const fRead1 = await runPdfOp('form_read', { filePath: formPdf });
+  assert.equal(fRead1.ok, true);
+  assert.equal(fRead1.total, 2);
+
+  const fFill = await runPdfOp('form_fill', {
+    filePath: formPdf,
+    values: { FullName: 'Alice Zhang', Agree: true },
+  });
+  assert.equal(fFill.ok, true);
+  assert.equal(fFill.updatedCount, 2);
+
+  const fRead2 = await runPdfOp('form_read', { filePath: formPdf });
+  const fields2 = fRead2.fields as Array<{ name: string; value: string }>;
+  assert.equal(fields2.find((f) => f.name === 'FullName')?.value, 'Alice Zhang');
+  assert.notEqual(fields2.find((f) => f.name === 'Agree')?.value, 'Off');
+
+  // 2) Redact: phone_cn dryRun + copy removes phone from text layer
+  const redactPdf = path.join(tmpDir, 'redact_src.pdf');
+  execFileSync(
+    pythonExe,
+    [
+      '-c',
+      `
+import fitz
+doc = fitz.open()
+p = doc.new_page(width=595, height=842)
+p.insert_text((50, 100), "Contact phone: 13812345678 and keep public info.", fontname="helv", fontsize=12)
+doc.save(r"${redactPdf.replace(/\\/g, '\\\\')}")
+doc.close()
+`,
+    ],
+    { windowsHide: true },
+  );
+  const redDry = await runPdfOp('redact', {
+    filePath: redactPdf,
+    targets: [{ preset: 'phone_cn' }],
+    dryRun: true,
+  });
+  assert.equal(redDry.ok, true);
+  assert.equal(redDry.dryRun, true);
+  assert.ok(Number(redDry.matchCount) >= 1);
+
+  const redExec = await runPdfOp('redact', {
+    filePath: redactPdf,
+    targets: [{ preset: 'phone_cn' }],
+    dryRun: false,
+    inPlace: false,
+    scrubMetadata: true,
+  });
+  assert.equal(redExec.ok, true);
+  const redOutPath = String(redExec.outputPath);
+  assert.equal(fs.existsSync(redOutPath), true);
+  const redPages = await runPdfWorker<{ ok: boolean; pages: Array<{ text: string }> }>({
+    command: 'read_pages',
+    filePath: redOutPath,
+    startPage: 1,
+    endPage: 1,
+  });
+  assert.ok(!redPages.pages[0]!.text.includes('13812345678'));
+  assert.ok(redPages.pages[0]!.text.includes('public info'));
+
+  // 3) Compare two versions + annotate
+  const oldPdf = path.join(tmpDir, 'v1.pdf');
+  const newPdf = path.join(tmpDir, 'v2.pdf');
+  execFileSync(
+    pythonExe,
+    [
+      '-c',
+      `
+import fitz
+d1 = fitz.open()
+p1 = d1.new_page(width=595, height=842)
+p1.insert_text((50, 100), "Payment due within 30 days. RemoveOldWord here.", fontname="helv", fontsize=12)
+d1.save(r"${oldPdf.replace(/\\/g, '\\\\')}")
+d1.close()
+
+d2 = fitz.open()
+p2 = d2.new_page(width=595, height=842)
+p2.insert_text((50, 100), "Payment due within 60 days. BrandNewClause here.", fontname="helv", fontsize=12)
+d2.save(r"${newPdf.replace(/\\/g, '\\\\')}")
+d2.close()
+`,
+    ],
+    { windowsHide: true },
+  );
+  const cmpRes = await runPdfOp('compare', {
+    filePath: newPdf,
+    otherFilePath: oldPdf,
+    annotate: true,
+  });
+  assert.equal(cmpRes.ok, true);
+  assert.ok(Number(cmpRes.totalChanges) >= 1);
+  assert.equal(cmpRes.annotated, true);
+
+  // 4) translate_apply (overlay & bilingual)
+  const trSrc = path.join(tmpDir, 'en.pdf');
+  execFileSync(
+    pythonExe,
+    [
+      '-c',
+      `
+import fitz
+d = fitz.open()
+p = d.new_page(width=595, height=842)
+p.insert_text((50, 100), "Hello world agreement clause.", fontname="helv", fontsize=12)
+d.save(r"${trSrc.replace(/\\/g, '\\\\')}")
+d.close()
+`,
+    ],
+    { windowsHide: true },
+  );
+  const trExt = await runPdfWorker<{ ok: boolean; blocks: Array<{ id: string; page: number; bbox: number[]; fontSize: number; color: string }> }>({
+    command: 'translate_extract',
+    filePath: trSrc,
+  });
+  assert.equal(trExt.ok, true);
+  assert.ok(trExt.blocks.length >= 1);
+  const trApply = await runPdfWorker<{ ok: boolean; outputPath: string; pageCount: number }>({
+    command: 'translate_apply',
+    filePath: trSrc,
+    mode: 'bilingual',
+    blocks: trExt.blocks,
+    translations: { [trExt.blocks[0]!.id]: '你好世界协议条款' },
+  });
+  assert.equal(trApply.ok, true);
+  assert.equal(trApply.pageCount, 2);
+  const trRead = await runPdfWorker<{ ok: boolean; pages: Array<{ text: string }> }>({
+    command: 'read_pages',
+    filePath: trApply.outputPath,
+    startPage: 2,
+    endPage: 2,
+  });
+  assert.ok(trRead.pages[0]!.text.includes('你好世界'));
+
+  // 5) manage_pages extensions + stamp + structure + export + review + preview_edit
+  const multiPdf = path.join(tmpDir, 'multi.pdf');
+  const mergeSrc = path.join(tmpDir, 'merge_src.pdf');
+  execFileSync(
+    pythonExe,
+    [
+      '-c',
+      `
+import fitz
+d = fitz.open()
+p1 = d.new_page(width=595, height=842)
+p1.insert_text((50, 80), "Header Alpha Title", fontname="helv", fontsize=18)
+p1.insert_text((50, 130), "OriginalBodyToken stays untouched on preview.", fontname="helv", fontsize=12)
+p1.insert_text((50, 170), "ClickHereLink", fontname="helv", fontsize=12)
+# Embed a 100x100 PNG image for extract_images test
+pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 100, 100), False)
+pix.clear_with(128)
+p1.insert_image(fitz.Rect(50, 220, 150, 320), stream=pix.tobytes("png"))
+p2 = d.new_page(width=595, height=842)
+p2.insert_text((50, 100), "Page Two Body", fontname="helv", fontsize=12)
+d.save(r"${multiPdf.replace(/\\/g, '\\\\')}")
+d.close()
+
+m = fitz.open()
+mp = m.new_page(width=595, height=842)
+mp.insert_text((50, 100), "Merged Extra Page", fontname="helv", fontsize=12)
+m.save(r"${mergeSrc.replace(/\\/g, '\\\\')}")
+m.close()
+`,
+    ],
+    { windowsHide: true },
+  );
+
+  // Stamp page numbers on 2-page PDF
+  const stampRes = await runPdfOp('stamp', {
+    filePath: multiPdf,
+    kind: 'page_number',
+    text: '第 {page} 页 / 共 {total} 页',
+  });
+  assert.equal(stampRes.ok, true);
+  const stampRead = await runPdfWorker<{ ok: boolean; pages: Array<{ text: string }> }>({
+    command: 'read_pages',
+    filePath: multiPdf,
+    startPage: 2,
+    endPage: 2,
+  });
+  assert.ok(stampRead.pages[0]!.text.includes('第 2 页'), `Got: ${stampRead.pages[0]!.text}`);
+
+  // preview_edit must NOT mutate bytes on disk
+  const bytesBeforePreview = fs.readFileSync(multiPdf);
+  const prevRes = await runPdfOp('preview_edit', {
+    filePath: multiPdf,
+    edits: [{ page: 1, operation: 'replace', searchText: 'OriginalBodyToken', newText: 'PreviewNewToken' }],
+  });
+  assert.equal(prevRes.ok, true);
+  assert.equal(prevRes.dryRun, true);
+  assert.ok((prevRes.previews as unknown[]).length >= 2);
+  assert.equal(Buffer.compare(bytesBeforePreview, fs.readFileSync(multiPdf)), 0);
+
+  // Structure: set_toc, add_link, read_links, set_metadata
+  const tocRes = await runPdfOp('structure', {
+    filePath: multiPdf,
+    action: 'set_toc',
+    toc: [[1, 'Chapter 1', 1], [1, 'Chapter 2', 2]],
+  });
+  assert.equal(tocRes.ok, true);
+  const linkAdd = await runPdfOp('structure', {
+    filePath: multiPdf,
+    action: 'add_link',
+    page: 1,
+    searchText: 'ClickHereLink',
+    uri: 'https://example.com',
+  });
+  assert.equal(linkAdd.ok, true);
+  const linkRead = await runPdfOp('structure', { filePath: multiPdf, action: 'read_links' });
+  assert.equal(linkRead.ok, true);
+  assert.equal(linkRead.total, 1);
+  const metaRes = await runPdfOp('structure', {
+    filePath: multiPdf,
+    action: 'set_metadata',
+    metadata: { title: 'Test Meta Title' },
+  });
+  assert.equal(metaRes.ok, true);
+
+  // Review: add annot -> reply -> set_status -> summary
+  const baseAnn = await runPdfWorker<{ ok: boolean; addedIds: string[] }>({
+    command: 'add_annotations',
+    filePath: multiPdf,
+    annotations: [{ kind: 'highlight', page: 1, searchText: 'Header Alpha', comment: 'check header' }],
+  });
+  assert.equal(baseAnn.ok, true);
+  const parentAnnotId = baseAnn.addedIds[0]!;
+  const repRes = await runPdfOp('review', {
+    filePath: multiPdf,
+    action: 'reply',
+    annotId: parentAnnotId,
+    text: 'Looks good to me',
+  });
+  assert.equal(repRes.ok, true);
+  const stRes = await runPdfOp('review', {
+    filePath: multiPdf,
+    action: 'set_status',
+    annotId: parentAnnotId,
+    status: 'Accepted',
+  });
+  assert.equal(stRes.ok, true);
+  const sumRes = await runPdfOp('review', { filePath: multiPdf, action: 'summary' });
+  assert.equal(sumRes.ok, true);
+  const rows = sumRes.rows as Array<{ id: string; status: string; isReply: boolean }>;
+  assert.equal(rows.find((r) => r.id === parentAnnotId)?.status, 'Accepted');
+  assert.ok(rows.some((r) => r.isReply));
+
+  // Export: extract_images, to_markdown, compress
+  const expImg = await runPdfOp('export', {
+    filePath: multiPdf,
+    action: 'extract_images',
+    outputDir: path.join(tmpDir, 'imgs'),
+  });
+  assert.equal(expImg.ok, true);
+  assert.ok(Number(expImg.imageCount) >= 1);
+  const expMd = await runPdfOp('export', { filePath: multiPdf, action: 'to_markdown' });
+  assert.equal(expMd.ok, true);
+  assert.equal(fs.existsSync(String(expMd.outputPath)), true);
+  const expCmp = await runPdfOp('export', { filePath: multiPdf, action: 'compress' });
+  assert.equal(expCmp.ok, true);
+  assert.equal(fs.existsSync(String(expCmp.outputPath)), true);
+
+  // manage_pages extensions: insert_blank, reorder, merge, split, crop, set_page_labels
+  const insBlank = await runPdfWorker<{ ok: boolean; pageCount: number }>({
+    command: 'manage_pages',
+    filePath: multiPdf,
+    action: 'insert_blank',
+    afterPage: 1,
+    count: 1,
+  });
+  assert.equal(insBlank.ok, true);
+  assert.equal(insBlank.pageCount, 3);
+
+  const reord = await runPdfWorker<{ ok: boolean; pageCount: number }>({
+    command: 'manage_pages',
+    filePath: multiPdf,
+    action: 'reorder',
+    newOrder: [3, 1, 2],
+  });
+  assert.equal(reord.ok, true);
+
+  const merged = await runPdfWorker<{ ok: boolean; pageCount: number }>({
+    command: 'manage_pages',
+    filePath: multiPdf,
+    action: 'merge',
+    sourcePath: mergeSrc,
+    afterPage: 3,
+  });
+  assert.equal(merged.ok, true);
+  assert.equal(merged.pageCount, 4);
+
+  const splitDir = path.join(tmpDir, 'splits');
+  fs.mkdirSync(splitDir, { recursive: true });
+  const splitRes = await runPdfWorker<{ ok: boolean; outputs: Array<{ outputPath: string }> }>({
+    command: 'manage_pages',
+    filePath: multiPdf,
+    action: 'split',
+    ranges: [[1, 2], [3, 4]],
+    outputDir: splitDir,
+  });
+  assert.equal(splitRes.ok, true);
+  assert.equal(splitRes.outputs.length, 2);
+  assert.equal(fs.existsSync(splitRes.outputs[0]!.outputPath), true);
+
+  const cropRes = await runPdfWorker<{ ok: boolean }>({
+    command: 'manage_pages',
+    filePath: multiPdf,
+    action: 'crop',
+    pages: [1],
+    margins: { top: 20, right: 20, bottom: 20, left: 20 },
+  });
+  assert.equal(cropRes.ok, true);
+
+  const labelRes = await runPdfWorker<{ ok: boolean }>({
+    command: 'manage_pages',
+    filePath: multiPdf,
+    action: 'set_page_labels',
+    labels: [{ startpage: 0, prefix: 'A-', style: 'D', firstpagenum: 1 }],
+  });
+  assert.equal(labelRes.ok, true);
+});
+
+test('Stage 7: deferred Acrobat reopen coalesces consecutive writes, flushes cleanly, and honors linger=0', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-pdf-linger-'));
+  const fp = path.join(tmpDir, 'linger.pdf');
+  fs.writeFileSync(fp, '%PDF-1.4\n%%EOF\n');
+  const prevEnv = process.env.GEMINI_OFFICE_PDF_REOPEN_LINGER_MS;
+
+  const reset = () => {
+    __setAcrobatReloadHooksForTests(null);
+    if (prevEnv === undefined) delete process.env.GEMINI_OFFICE_PDF_REOPEN_LINGER_MS;
+    else process.env.GEMINI_OFFICE_PDF_REOPEN_LINGER_MS = prevEnv;
+  };
+
+  try {
+    // Case (a): consecutive writes coalesce saveAndClose=1 and reopen=1 after linger
+    let closeCalls = 0;
+    let reopenCalls = 0;
+    process.env.GEMINI_OFFICE_PDF_REOPEN_LINGER_MS = '150';
+    __setAcrobatReloadHooksForTests({
+      saveAndClose: async () => {
+        closeCalls += 1;
+        return { ok: true, wasOpen: true, savedPage: 3 };
+      },
+      reopen: async (_p, page) => {
+        reopenCalls += 1;
+        return { ok: true, page };
+      },
+    });
+
+    const r1 = await withAcrobatReloadLock(fp, async () => ({ ok: true }));
+    assert.equal(r1.reopenScheduled, true);
+    const r2 = await withAcrobatReloadLock(fp, async () => ({ ok: true }));
+    assert.equal(r2.reopenScheduled, true);
+    assert.equal(closeCalls, 1);
+    assert.equal(reopenCalls, 0);
+
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(reopenCalls, 1);
+
+    // Case (b): explicit flush reopens synchronously once and timer does not double-fire
+    closeCalls = 0;
+    reopenCalls = 0;
+    await withAcrobatReloadLock(fp, async () => ({ ok: true }));
+    assert.equal(reopenCalls, 0);
+    await flushPendingReopens(fp);
+    assert.equal(reopenCalls, 1);
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(reopenCalls, 1);
+
+    // Case (c): linger=0 reopens immediately without reopenScheduled
+    closeCalls = 0;
+    reopenCalls = 0;
+    process.env.GEMINI_OFFICE_PDF_REOPEN_LINGER_MS = '0';
+    const r3 = await withAcrobatReloadLock(fp, async () => ({ ok: true }));
+    assert.equal(r3.reopenScheduled, undefined);
+    assert.equal(r3.reloaded, true);
+    assert.equal(reopenCalls, 1);
+
+    // Case (d): immediateReopen=true overrides positive linger
+    closeCalls = 0;
+    reopenCalls = 0;
+    process.env.GEMINI_OFFICE_PDF_REOPEN_LINGER_MS = '5000';
+    const r4 = await withAcrobatReloadLock(fp, async () => ({ ok: true }), {
+      immediateReopen: true,
+    });
+    assert.equal(r4.reopenScheduled, undefined);
+    assert.equal(r4.reloaded, true);
+    assert.equal(reopenCalls, 1);
+  } finally {
+    await flushPendingReopens(fp).catch(() => {});
+    reset();
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+});
+
+test('Stage 8 audit fixes: deletePdfBackupSnapshot, encrypted outline flag, booktabs table fallback, clean search clip, markdown pages', async (t) => {
+  const probe = await probePdfEngine();
+  if (!probe.ok) {
+    t.skip(`PyMuPDF not available: ${probe.error}`);
+    return;
+  }
+  const prevBackupDir = process.env.GEMINI_OFFICE_PDF_BACKUP_DIR;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-pdf-audit-'));
+  process.env.GEMINI_OFFICE_PDF_BACKUP_DIR = path.join(tmpDir, 'backups');
+  const pythonExe = process.platform === 'win32' ? 'python' : 'python3';
+
+  t.after(() => {
+    if (prevBackupDir === undefined) delete process.env.GEMINI_OFFICE_PDF_BACKUP_DIR;
+    else process.env.GEMINI_OFFICE_PDF_BACKUP_DIR = prevBackupDir;
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  });
+
+  // 1. deletePdfBackupSnapshot removes files and empty bucket dir
+  const dummyPdf = path.join(tmpDir, 'dummy.pdf');
+  fs.writeFileSync(dummyPdf, Buffer.alloc(256, 0x25));
+  const snap = createPdfBackupSnapshot(dummyPdf, 'temp');
+  assert.equal(listPdfBackupSnapshots(dummyPdf).length, 1);
+  assert.equal(deletePdfBackupSnapshot(snap.snapshotId), true);
+  assert.equal(listPdfBackupSnapshots(dummyPdf).length, 0);
+  assert.equal(deletePdfBackupSnapshot(snap.snapshotId), false);
+
+  // 2. Create encrypted PDF, booktabs table PDF, and tight-line search PDF
+  const encPdf = path.join(tmpDir, 'enc.pdf');
+  const booktabsPdf = path.join(tmpDir, 'booktabs.pdf');
+  const mdOut = path.join(tmpDir, 'p2.md');
+  const pyScript = `
+import fitz
+
+# Encrypted PDF
+d1 = fitz.open()
+p1 = d1.new_page(width=595, height=842)
+p1.insert_text((50, 100), "Encrypted Audit Doc", fontname="helv", fontsize=12)
+d1.save(r"${encPdf.replace(/\\/g, '\\\\')}", encryption=fitz.PDF_ENCRYPT_AES_256, user_pw="pw1", owner_pw="ow1")
+d1.close()
+
+# Booktabs (three-line) academic table + tight vertical lines for descender clipping check
+d2 = fitz.open()
+pa = d2.new_page(width=595, height=842)
+pa.insert_text((50, 100), "PageOneMarker Alpha", fontname="helv", fontsize=12)
+pb = d2.new_page(width=595, height=842)
+pb.insert_text((50, 90), "PageTwoMarker typography jumping", fontname="helv", fontsize=11)
+pb.insert_text((50, 101.5), "Table 2 Performance Comparison", fontname="helv", fontsize=11)
+# Three-line academic table (horizontal rules only, no vertical rules)
+pb.draw_line((50, 140), (420, 140), width=1.2)
+pb.draw_line((50, 162), (420, 162), width=0.8)
+pb.draw_line((50, 215), (420, 215), width=1.2)
+headers = [(60, "Model"), (180, "IoU"), (270, "Dice"), (350, "Acc")]
+for x, txt in headers:
+    pb.insert_text((x, 155), txt, fontname="helv", fontsize=10)
+rows = [
+    ["UNet++", "81.2", "89.6", "94.1"],
+    ["FSS-UNet++", "86.5", "92.8", "96.4"],
+]
+for ri, row in enumerate(rows):
+    y = 180 + ri * 20
+    for (x, _), val in zip(headers, row):
+        pb.insert_text((x, y), val, fontname="helv", fontsize=10)
+d2.save(r"${booktabsPdf.replace(/\\/g, '\\\\')}")
+d2.close()
+`;
+  execFileSync(pythonExe, ['-c', pyScript], { windowsHide: true });
+
+  // Verify outline reports isEncrypted: true
+  const encOutline = await runPdfWorker<{ ok: boolean; isEncrypted?: boolean }>({
+    command: 'outline',
+    filePath: encPdf,
+    passwords: { [encPdf]: 'pw1' },
+  });
+  assert.equal(encOutline.ok, true);
+  assert.equal(encOutline.isEncrypted, true);
+
+  // Verify search matchedText is clean (no descender bleed like "yp g")
+  const srch = await runPdfWorker<{ ok: boolean; matches: Array<{ matchedText: string }> }>({
+    command: 'search',
+    filePath: booktabsPdf,
+    query: 'Table 2',
+  });
+  assert.equal(srch.ok, true);
+  assert.ok(srch.matches.length >= 1);
+  assert.equal(srch.matches[0]!.matchedText, 'Table 2');
+
+  // Verify three-line booktabs table fallback detects table cleanly
+  const tbl = await runPdfWorker<{
+    ok: boolean;
+    tableCount: number;
+    tables: Array<{ rowCount: number; colCount: number; rows: string[][] }>;
+  }>({
+    command: 'extract_tables',
+    filePath: booktabsPdf,
+    startPage: 2,
+    endPage: 2,
+  });
+  assert.equal(tbl.ok, true);
+  assert.ok(tbl.tableCount >= 1, `Expected >=1 booktabs table, got ${tbl.tableCount}`);
+  assert.ok(tbl.tables[0]!.colCount >= 3);
+  assert.ok(tbl.tables[0]!.rowCount >= 2);
+
+  // Verify to_markdown honors pages filter
+  const md = await runPdfWorker<{ ok: boolean; outputPath: string }>({
+    command: 'export',
+    filePath: booktabsPdf,
+    action: 'to_markdown',
+    pages: [2],
+    outputPath: mdOut,
+  });
+  assert.equal(md.ok, true);
+  const mdText = fs.readFileSync(md.outputPath, 'utf8');
+  assert.equal(mdText.includes('PageTwoMarker'), true);
+  assert.equal(mdText.includes('PageOneMarker'), false);
+});
+
+test('Stage 9 UX polish: redact id_cn vs bank_card deduplication, translate skips rotated watermarks and merges inline-split lines', async (t) => {
+  const probe = await probePdfEngine();
+  if (!probe.ok) {
+    t.skip(`PyMuPDF not available: ${probe.error}`);
+    return;
+  }
+  const prevBak = process.env.GEMINI_OFFICE_PDF_BACKUP_DIR;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-pdf-polish-'));
+  process.env.GEMINI_OFFICE_PDF_BACKUP_DIR = path.join(tmpDir, 'bak');
+  const polishPdf = path.join(tmpDir, 'polish.pdf');
+  const xOnlyPdf = path.join(tmpDir, 'x_only.pdf');
+  const pythonExe = process.platform === 'win32' ? 'python' : 'python3';
+
+  t.after(() => {
+    if (prevBak === undefined) delete process.env.GEMINI_OFFICE_PDF_BACKUP_DIR;
+    else process.env.GEMINI_OFFICE_PDF_BACKUP_DIR = prevBak;
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  });
+
+  const pyScript = `
+import fitz
+
+d = fitz.open()
+p1 = d.new_page(width=595, height=842)
+p1.insert_text((50, 80), "Phone: 13812345678", fontname="helv", fontsize=11)
+p1.insert_text((50, 105), "ID1: 110101199003071234", fontname="helv", fontsize=11)
+p1.insert_text((50, 130), "ID2: 11010119900307123X", fontname="helv", fontsize=11)
+p1.insert_text((50, 155), "Email: alice@example.com", fontname="helv", fontsize=11)
+p1.insert_text((50, 180), "Card: 6222021234567890123", fontname="helv", fontsize=11)
+
+p2 = d.new_page(width=595, height=842)
+# ORCID-style split author block: left chunk separated by ~9pt gap from right chunk,
+# followed by a full-width second line
+p2.insert_text((38, 215), "Changjiang Xiao a,b,*", fontname="helv", fontsize=9.5)
+p2.insert_text((143, 215), ", Jialu Tang a,b, Yongjiu Feng a,b,", fontname="helv", fontsize=9.5)
+p2.insert_text((38, 228), "Xinyue Tan a,b, Yanmin Jin a,b", fontname="helv", fontsize=9.5)
+# Two distinct two-column body paragraphs
+p2.insert_text((38, 360), "Left column line one about lunar landing.", fontname="helv", fontsize=10)
+p2.insert_text((38, 374), "Left column line two continues here cleanly.", fontname="helv", fontsize=10)
+p2.insert_text((310, 360), "Right column line one about LiDAR sensing.", fontname="helv", fontsize=10)
+p2.insert_text((310, 374), "Right column line two stays completely separate.", fontname="helv", fontsize=10)
+d.save(r"${polishPdf.replace(/\\/g, '\\\\')}")
+d.close()
+
+dx = fitz.open()
+px = dx.new_page(width=595, height=842)
+px.insert_text((50, 100), "Only X ID: 11010119900307123X", fontname="helv", fontsize=11)
+dx.save(r"${xOnlyPdf.replace(/\\/g, '\\\\')}")
+dx.close()
+`;
+  execFileSync(pythonExe, ['-c', pyScript], { windowsHide: true });
+
+  // 1) bank_card intentionally placed BEFORE id_cn -> must still yield 5 unique hits with 2 id_cn & 1 bank_card
+  const dryAll = await runPdfOp('redact', {
+    filePath: polishPdf,
+    dryRun: true,
+    targets: [
+      { page: 1, preset: 'bank_card' },
+      { page: 1, preset: 'phone_cn' },
+      { page: 1, preset: 'id_cn' },
+      { page: 1, preset: 'email' },
+    ],
+  });
+  assert.equal(dryAll.ok, true, JSON.stringify(dryAll));
+  assert.equal(dryAll.matchCount, 5, JSON.stringify(dryAll));
+  assert.equal(dryAll.regionCount, 5, JSON.stringify(dryAll));
+  const matches = dryAll.matches as Array<{ kind: string }>;
+  assert.equal(matches.filter((m) => m.kind === 'id_cn').length, 2, JSON.stringify(matches));
+  assert.equal(matches.filter((m) => m.kind === 'bank_card').length, 1, JSON.stringify(matches));
+  assert.equal(matches.filter((m) => m.kind === 'phone_cn').length, 1, JSON.stringify(matches));
+  assert.equal(matches.filter((m) => m.kind === 'email').length, 1, JSON.stringify(matches));
+
+  // 2) bank_card alone must NOT match the 17-digit prefix of an X-ending ID
+  const dryX = await runPdfOp('redact', {
+    filePath: xOnlyPdf,
+    dryRun: true,
+    targets: [{ preset: 'bank_card' }],
+  });
+  assert.equal(dryX.ok, true, JSON.stringify(dryX));
+  assert.equal(dryX.matchCount, 0, JSON.stringify(dryX));
+
+  // 3) Overlapping searchText + preset must deduplicate to 1 match / 1 region
+  const dryDup = await runPdfOp('redact', {
+    filePath: polishPdf,
+    dryRun: true,
+    targets: [
+      { page: 1, searchText: '13812345678' },
+      { page: 1, preset: 'phone_cn' },
+    ],
+  });
+  assert.equal(dryDup.ok, true, JSON.stringify(dryDup));
+  assert.equal(dryDup.matchCount, 1, JSON.stringify(dryDup));
+  assert.equal(dryDup.regionCount, 1, JSON.stringify(dryDup));
+
+  // 4) Stamp diagonal -35° watermark on page 2 and extract translation blocks
+  const stampRes = await runPdfOp('stamp', {
+    filePath: polishPdf,
+    kind: 'watermark',
+    text: '内部审阅样稿',
+    pages: [2],
+  });
+  assert.equal(stampRes.ok, true, JSON.stringify(stampRes));
+
+  const ext = await runPdfWorker<{
+    ok: boolean;
+    blocks: Array<{ id: string; text: string; bbox: number[]; lineRects?: number[][] }>;
+  }>({
+    command: 'translate_extract',
+    filePath: polishPdf,
+    pages: [2],
+  });
+  assert.equal(ext.ok, true, JSON.stringify(ext));
+  assert.equal(
+    ext.blocks.some((b) => b.text.includes('内部审阅样稿')),
+    false,
+    `Watermark should be skipped: ${JSON.stringify(ext.blocks)}`,
+  );
+
+  // Author line split around ORCID gap should be merged into a single block
+  const authorBlocks = ext.blocks.filter(
+    (b) => b.text.includes('Changjiang Xiao') || b.text.includes('Jialu Tang'),
+  );
+  assert.equal(authorBlocks.length, 1, `Expected 1 merged author block: ${JSON.stringify(authorBlocks)}`);
+  assert.equal(authorBlocks[0]!.text.includes('Changjiang Xiao'), true);
+  assert.equal(authorBlocks[0]!.text.includes('Jialu Tang'), true);
+  assert.ok(Array.isArray(authorBlocks[0]!.lineRects) && authorBlocks[0]!.lineRects.length >= 1);
+
+  // Two-column paragraphs must remain 2 distinct blocks
+  const leftCols = ext.blocks.filter((b) => b.text.includes('Left column line one'));
+  const rightCols = ext.blocks.filter((b) => b.text.includes('Right column line one'));
+  assert.equal(leftCols.length, 1, JSON.stringify(ext.blocks));
+  assert.equal(rightCols.length, 1, JSON.stringify(ext.blocks));
+  assert.notEqual(leftCols[0]!.id, rightCols[0]!.id, 'Two-column paragraphs must not merge');
 });

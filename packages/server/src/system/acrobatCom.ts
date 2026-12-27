@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { loadConfig } from '../config/store.js';
 
 export interface AcrobatActiveDocResult {
   ok: boolean;
@@ -23,6 +24,7 @@ export interface AcrobatNavigateRequest {
   filePath?: string;
   page: number;
   searchText?: string;
+  scrollTo?: { x: number; y: number };
 }
 
 export interface AcrobatNavigateResult {
@@ -158,7 +160,7 @@ function normalizeWinKey(filePath: string): string {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
-function runPowerShellJson<T>(
+export function runPowerShellJson<T>(
   script: string,
   payload: unknown,
   timeoutMs = 15_000,
@@ -541,6 +543,7 @@ export async function navigateAcrobatPage(
       error: 'Acrobat COM 页面跳转仅支持 Windows 桌面版',
     };
   }
+  await flushPendingReopens(req.filePath);
 
   const targetPage = Math.max(1, Math.floor(Number(req.page) || 1));
   const script = `${PS_COMMON_HELPERS}
@@ -562,11 +565,16 @@ try {
       $av = $found.av
       $pd = $found.pd
       $js = $found.js
+    } else {
+      Write-Output (@{ ok = $false; error = '目标 PDF 当前未在 Adobe Acrobat 中打开，无法直接跳转定位' } | ConvertTo-Json -Compress)
+      exit 0
     }
-  }
-  if ($null -eq $av) {
+  } else {
     $av = Resolve-ActiveOrVisibleAvDoc $acroApp
     if ($null -ne $av) { $pd = $av.GetPDDoc() }
+  }
+  if ($null -eq $js -and $null -ne $pd) {
+    try { $js = $pd.GetJSObject() } catch { $js = $null }
   }
   if ($null -eq $av) {
     Write-Output (@{ ok = $false; error = 'Adobe Acrobat 当前没有打开的 PDF 文档' } | ConvertTo-Json -Compress)
@@ -604,6 +612,17 @@ try {
       if ($null -ne $pv) { $pv.GoTo($page0) | Out-Null }
     }
   }
+  if ($null -ne $req.scrollTo -and $null -ne $js) {
+    try {
+      [Microsoft.VisualBasic.Interaction]::CallByName(
+        $js,
+        'scroll',
+        [Microsoft.VisualBasic.CallType]::Method,
+        [double]$req.scrollTo.x,
+        [double]$req.scrollTo.y
+      ) | Out-Null
+    } catch {}
+  }
   Write-Output (@{
     ok = $true
     page = ($page0 + 1)
@@ -627,6 +646,7 @@ try {
       filePath: req.filePath || '',
       page: targetPage,
       searchText: req.searchText || '',
+      scrollTo: req.scrollTo ?? null,
     },
     10_000,
   );
@@ -856,6 +876,8 @@ try {
 
   $aform = New-Object -ComObject AFormAut.App
   $res = [string]$aform.Fields.ExecuteThisJavascript([string]$req.code)
+  Release-ComObj $aform
+  $aform = $null
   if ($res -and $res.StartsWith('OK:')) {
     $rawPayload = $res.Substring(3)
     $saved = $false
@@ -865,6 +887,14 @@ try {
         $saved = [bool]$pd.Save(1, $resolvedPath)
       } catch {
         $saved = $false
+      }
+      if (-not $saved) {
+        try {
+          # Fallback: PDSaveIncremental = 0
+          $saved = [bool]$pd.Save(0, $resolvedPath)
+        } catch {
+          $saved = $false
+        }
       }
     }
     Write-Output (@{
@@ -1000,15 +1030,27 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function waitForFileWritable(filePath: string, maxWaitMs = 2500): Promise<boolean> {
+async function waitForFileWritable(filePath: string, maxWaitMs = 4500): Promise<boolean> {
   const deadline = Date.now() + maxWaitMs;
+  const probePath = `${filePath}.__gem_lockprobe_${process.pid}`;
   while (Date.now() <= deadline) {
+    let renamed = false;
     try {
       const fd = fs.openSync(filePath, 'r+');
       fs.closeSync(fd);
+      fs.renameSync(filePath, probePath);
+      renamed = true;
       return true;
     } catch {
-      await sleep(100);
+      await sleep(120);
+    } finally {
+      if (renamed) {
+        try {
+          fs.renameSync(probePath, filePath);
+        } catch {
+          // best effort restore
+        }
+      }
     }
   }
   return false;
@@ -1097,41 +1139,192 @@ export async function withAcrobatFileMutex<T>(
  * Safely closes/reopens the file inside Adobe Acrobat around mutateFn.
  * Caller must already hold withAcrobatFileMutex(filePath, ...).
  */
+const DEFAULT_REOPEN_LINGER_MS = 900;
+
+interface PendingReopenEntry {
+  filePath: string;
+  closedState: AcrobatReloadCloseResult;
+  timer: NodeJS.Timeout;
+  registeredAt: number;
+}
+
+const pendingReopens = new Map<string, PendingReopenEntry>();
+
+let reloadHooks = {
+  saveAndClose: saveAndCloseAcrobatDoc,
+  reopen: reopenAcrobatDoc,
+};
+
+export function __setAcrobatReloadHooksForTests(
+  partial: Partial<typeof reloadHooks> | null,
+): void {
+  if (!partial) {
+    reloadHooks = {
+      saveAndClose: saveAndCloseAcrobatDoc,
+      reopen: reopenAcrobatDoc,
+    };
+    return;
+  }
+  reloadHooks = {
+    ...reloadHooks,
+    ...partial,
+  };
+}
+
+function getReopenLingerMs(): number {
+  const envRaw = process.env.GEMINI_OFFICE_PDF_REOPEN_LINGER_MS?.trim();
+  if (envRaw !== undefined && envRaw !== '') {
+    const parsed = Number(envRaw);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return Math.floor(parsed);
+    }
+  }
+  try {
+    const cfg = loadConfig();
+    if (
+      typeof cfg.pdfReopenLingerMs === 'number' &&
+      Number.isFinite(cfg.pdfReopenLingerMs) &&
+      cfg.pdfReopenLingerMs >= 0
+    ) {
+      return Math.floor(cfg.pdfReopenLingerMs);
+    }
+  } catch {
+    // ignore early config read failures
+  }
+  return DEFAULT_REOPEN_LINGER_MS;
+}
+
+async function flushOnePendingReopen(key: string): Promise<AcrobatReloadOpenResult | null> {
+  const entry = pendingReopens.get(key);
+  if (!entry) return null;
+  pendingReopens.delete(key);
+  clearTimeout(entry.timer);
+  const targetPath = entry.closedState.filePath || entry.filePath;
+  return reloadHooks.reopen(
+    targetPath,
+    entry.closedState.savedPage || 0,
+    entry.closedState.savedZoomType,
+    entry.closedState.savedZoom,
+  );
+}
+
+export async function flushPendingReopens(filePath?: string): Promise<void> {
+  if (filePath && filePath.trim()) {
+    const key = normalizeWinKey(filePath);
+    if (!pendingReopens.has(key)) return;
+    await withAcrobatFileMutex(filePath, async () => {
+      await flushOnePendingReopen(key);
+    });
+    return;
+  }
+
+  const keys = Array.from(pendingReopens.keys());
+  for (const key of keys) {
+    const entry = pendingReopens.get(key);
+    if (!entry) continue;
+    await withAcrobatFileMutex(entry.filePath, async () => {
+      await flushOnePendingReopen(key);
+    });
+  }
+}
+
+export function getMostRecentPendingReopen(): {
+  filePath: string;
+  closedState: AcrobatReloadCloseResult;
+} | null {
+  let latest: PendingReopenEntry | null = null;
+  for (const entry of pendingReopens.values()) {
+    if (!latest || entry.registeredAt > latest.registeredAt) {
+      latest = entry;
+    }
+  }
+  return latest ? { filePath: latest.filePath, closedState: latest.closedState } : null;
+}
+
+export function getMostRecentPendingReopenPath(): string | null {
+  const latest = getMostRecentPendingReopen();
+  return latest ? latest.filePath : null;
+}
+
+/**
+ * Safely closes/reopens the file inside Adobe Acrobat around mutateFn.
+ * Supports coalescing consecutive mutations within `pdfReopenLingerMs` (default 900ms).
+ * Caller must already hold withAcrobatFileMutex(filePath, ...).
+ */
 export async function withAcrobatReloadUnlocked<T extends object>(
   filePath: string,
   mutateFn: () => Promise<T>,
-): Promise<T & { reloaded: boolean; reopenedPage?: number }> {
+  opts?: { immediateReopen?: boolean },
+): Promise<T & { reloaded: boolean; reopenedPage?: number; reopenScheduled?: boolean }> {
+  const key = normalizeWinKey(filePath);
   let closedState: AcrobatReloadCloseResult = { ok: true, wasOpen: false };
+  const existingPending = pendingReopens.get(key);
+
   try {
-    closedState = await saveAndCloseAcrobatDoc(filePath);
-    if (!closedState.ok) {
-      throw new Error(closedState.error || '无法安全关闭 Acrobat 中打开的文档');
-    }
-    if (closedState.wasOpen) {
-      await waitForFileWritable(filePath, 2500);
+    if (existingPending) {
+      clearTimeout(existingPending.timer);
+      pendingReopens.delete(key);
+      closedState = { ...existingPending.closedState, ok: true, wasOpen: true };
+    } else {
+      closedState = await reloadHooks.saveAndClose(filePath);
+      if (!closedState.ok) {
+        throw new Error(closedState.error || '无法安全关闭 Acrobat 中打开的文档');
+      }
+      if (closedState.wasOpen) {
+        await waitForFileWritable(filePath, 4500);
+      }
     }
 
     const result = await mutateFn();
     let reloaded = false;
     let reopenedPage: number | undefined;
+    let reopenScheduled: boolean | undefined;
+
     if (closedState.wasOpen) {
-      const targetPath = closedState.filePath || filePath;
-      const openRes = await reopenAcrobatDoc(
-        targetPath,
-        closedState.savedPage || 0,
-        closedState.savedZoomType,
-        closedState.savedZoom,
-      );
-      if (openRes.ok) {
+      const lingerMs = opts?.immediateReopen ? 0 : getReopenLingerMs();
+      if (lingerMs > 0) {
+        const timer = setTimeout(() => {
+          void withAcrobatFileMutex(filePath, async () => {
+            try {
+              await flushOnePendingReopen(key);
+            } catch {
+              // ignore background timer reopen error
+            }
+          });
+        }, lingerMs);
+        timer.unref();
+        pendingReopens.set(key, {
+          filePath,
+          closedState,
+          timer,
+          registeredAt: Date.now(),
+        });
         reloaded = true;
-        reopenedPage = openRes.page;
+        reopenScheduled = true;
+      } else {
+        const targetPath = closedState.filePath || filePath;
+        const openRes = await reloadHooks.reopen(
+          targetPath,
+          closedState.savedPage || 0,
+          closedState.savedZoomType,
+          closedState.savedZoom,
+        );
+        if (openRes.ok) {
+          reloaded = true;
+          reopenedPage = openRes.page;
+        }
       }
     }
-    return { ...result, reloaded, reopenedPage };
+    return {
+      ...result,
+      reloaded,
+      reopenedPage,
+      ...(reopenScheduled ? { reopenScheduled: true } : {}),
+    };
   } catch (err) {
     if (closedState.wasOpen) {
       try {
-        await reopenAcrobatDoc(
+        await reloadHooks.reopen(
           closedState.filePath || filePath,
           closedState.savedPage || 0,
           closedState.savedZoomType,
@@ -1152,8 +1345,9 @@ export async function withAcrobatReloadUnlocked<T extends object>(
 export async function withAcrobatReloadLock<T extends object>(
   filePath: string,
   mutateFn: () => Promise<T>,
-): Promise<T & { reloaded: boolean; reopenedPage?: number }> {
+  opts?: { immediateReopen?: boolean },
+): Promise<T & { reloaded: boolean; reopenedPage?: number; reopenScheduled?: boolean }> {
   return withAcrobatFileMutex(filePath, () =>
-    withAcrobatReloadUnlocked(filePath, mutateFn),
+    withAcrobatReloadUnlocked(filePath, mutateFn, opts),
   );
 }

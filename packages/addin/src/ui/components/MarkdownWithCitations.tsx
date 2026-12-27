@@ -11,8 +11,21 @@ interface MarkdownWithCitationsProps {
 
 const CITATION_HREF_PREFIX = '#gemini-cite:';
 
+function unwrapBacktickedCitations(markdown: string): string {
+  const parts = markdown.split(/(```[\s\S]*?```)/g);
+  return parts
+    .map((part, idx) => {
+      if (idx % 2 === 1) return part;
+      return part.replace(
+        /`(\[\[(?:word|excel|ppt|pdf):[^\]|`]+(?:\|[^\]`]+)?\]\])`/g,
+        '$1',
+      );
+    })
+    .join('');
+}
+
 function injectCitationLinks(markdown: string): string {
-  const segments = parseCitations(markdown);
+  const segments = parseCitations(unwrapBacktickedCitations(markdown));
   return segments
     .map((seg) => {
       if (seg.type === 'text') return seg.text;

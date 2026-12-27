@@ -1082,6 +1082,8 @@ export interface PdfActiveDocResponse {
   unsupported?: boolean;
   acrobatRunning: boolean;
   hasActiveDoc: boolean;
+  pinned?: boolean;
+  needsPassword?: boolean;
   title?: string;
   fileName?: string;
   filePath?: string;
@@ -1090,6 +1092,13 @@ export interface PdfActiveDocResponse {
   dirty?: boolean;
   openDocCount?: number;
   error?: string;
+}
+
+export interface PdfSnapshotSummary {
+  snapshotId: string;
+  description: string;
+  createdAt: number;
+  sizeBytes: number;
 }
 
 export interface PdfStatusResponse {
@@ -1112,6 +1121,7 @@ export interface PdfAnnotationInput {
   subject?: string;
   occurrence?: number;
   rect?: [number, number, number, number];
+  anchorRect?: [number, number, number, number];
   fontSize?: number;
 }
 
@@ -1123,6 +1133,7 @@ export interface PdfBodyTextEditInput {
   occurrence?: number;
   allOccurrences?: boolean;
   rect?: [number, number, number, number];
+  anchorRect?: [number, number, number, number];
   position?: 'above' | 'below' | 'right';
   mode?: 'auto' | 'inline' | 'block';
   fontSize?: number;
@@ -1255,13 +1266,104 @@ export const insertPdfImageApi = (payload: {
   rect?: [number, number, number, number];
 }) => postPdfJson('/api/pdf/insert-image', payload);
 
+export type PdfManagePagesAction =
+  | 'rotate'
+  | 'delete_pages'
+  | 'extract_pages'
+  | 'save_copy'
+  | 'insert_blank'
+  | 'reorder'
+  | 'merge'
+  | 'split'
+  | 'crop'
+  | 'set_page_labels';
+
 export const managePdfPagesApi = (payload: {
   filePath?: string;
-  action: 'rotate' | 'delete_pages' | 'extract_pages' | 'save_copy';
+  action: PdfManagePagesAction;
   pages?: number[];
   angle?: number;
   outputPath?: string;
+  afterPage?: number;
+  count?: number;
+  newOrder?: number[];
+  sourcePath?: string;
+  sourcePages?: number[];
+  ranges?: Array<[number, number]>;
+  outputDir?: string;
+  margins?: { top?: number; right?: number; bottom?: number; left?: number };
+  labels?: Array<{ startpage: number; prefix?: string; style?: string; firstpagenum?: number }>;
 }) => postPdfJson('/api/pdf/manage-pages', payload);
+
+export const runPdfOpApi = (
+  op: string,
+  args: Record<string, unknown>,
+  opts?: { providerId?: string; model?: string },
+): Promise<Record<string, unknown>> =>
+  postPdfJson('/api/pdf/op', {
+    op,
+    args,
+    providerId: opts?.providerId,
+    model: opts?.model,
+  });
+
+export const unlockPdfApi = async (payload: {
+  filePath?: string;
+  password: string;
+}): Promise<{ ok: boolean; valid?: boolean; encrypted?: boolean; error?: string }> => {
+  const res = await fetch('/api/pdf/unlock', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return (await res.json()) as { ok: boolean; valid?: boolean; encrypted?: boolean; error?: string };
+};
+
+export const pinPdfApi = async (
+  filePath: string | null,
+): Promise<{ ok: boolean; filePath?: string | null; error?: string }> => {
+  const res = await fetch('/api/pdf/pin', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filePath }),
+  });
+  return (await res.json()) as { ok: boolean; filePath?: string | null; error?: string };
+};
+
+export const pickPdfFileApi = async (): Promise<{
+  ok: boolean;
+  canceled?: boolean;
+  path?: string | null;
+  error?: string;
+}> => {
+  const res = await fetch('/api/system/pick-pdf-file', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  return (await res.json()) as {
+    ok: boolean;
+    canceled?: boolean;
+    path?: string | null;
+    error?: string;
+  };
+};
+
+export const listPdfSnapshotsApi = async (
+  filePath?: string,
+): Promise<{ ok: boolean; filePath?: string; snapshots?: PdfSnapshotSummary[]; error?: string }> => {
+  const res = await fetch('/api/pdf/snapshots', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filePath }),
+  });
+  return (await res.json()) as {
+    ok: boolean;
+    filePath?: string;
+    snapshots?: PdfSnapshotSummary[];
+    error?: string;
+  };
+};
 
 export async function undoPdfAnnotationsApi(payload: {
   snapshotId: string;
@@ -1289,8 +1391,14 @@ export async function undoPdfAnnotationsApi(payload: {
   };
 }
 
-export async function restorePdfSnapshotApi(snapshotId: string): Promise<{
+export async function restorePdfSnapshotApi(
+  snapshotId: string,
+  backupCurrent = false,
+): Promise<{
   ok: boolean;
+  backupSnapshotId?: string;
+  filePath?: string;
+  description?: string;
   reloaded?: boolean;
   reopenedPage?: number;
   error?: string;
@@ -1298,10 +1406,13 @@ export async function restorePdfSnapshotApi(snapshotId: string): Promise<{
   const res = await fetch('/api/pdf/restore-snapshot', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ snapshotId }),
+    body: JSON.stringify({ snapshotId, backupCurrent }),
   });
   return (await res.json()) as {
     ok: boolean;
+    backupSnapshotId?: string;
+    filePath?: string;
+    description?: string;
     reloaded?: boolean;
     reopenedPage?: number;
     error?: string;

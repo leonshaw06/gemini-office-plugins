@@ -535,12 +535,231 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
 
   if (request.name === 'pdf_manage_pages') {
     const pages = Array.isArray(a.pages) ? a.pages.join(', ') : '';
+    const newOrder = Array.isArray(a.newOrder) ? a.newOrder.join(', ') : '';
+    const ranges = Array.isArray(a.ranges)
+      ? (a.ranges as unknown[]).map((r) => (Array.isArray(r) ? r.join('-') : String(r))).join(', ')
+      : '';
+    const margins =
+      a.margins && typeof a.margins === 'object'
+        ? (a.margins as { top?: number; right?: number; bottom?: number; left?: number })
+        : null;
+    const labels = Array.isArray(a.labels) ? a.labels.length : 0;
+    return (
+      <div className="space-y-1 text-[12px]">
+        <div className="flex flex-wrap items-center gap-1">
+          <Badge tone="blue">PDF 页面管理</Badge>
+          <Badge tone="amber">{String(a.action || '')}</Badge>
+          {pages && <Badge tone="slate">页码：{pages}</Badge>}
+          {typeof a.angle === 'number' && <Badge tone="slate">{a.angle}°</Badge>}
+          {typeof a.afterPage === 'number' && <Badge tone="slate">位置：第 {a.afterPage} 页后</Badge>}
+          {typeof a.count === 'number' && <Badge tone="emerald">数量：{a.count}</Badge>}
+          {labels > 0 && <Badge tone="blue">标签：{labels} 条</Badge>}
+          {ranges && <Badge tone="slate">拆分：{ranges}</Badge>}
+        </div>
+        {newOrder && (
+          <div className="rounded bg-slate-50 border border-slate-200 px-2 py-0.5 text-[11.5px] font-mono text-slate-800 break-all">
+            新页序：{newOrder}
+          </div>
+        )}
+        {typeof a.sourcePath === 'string' && a.sourcePath && (
+          <div className="rounded bg-slate-50 border border-slate-200 px-2 py-0.5 text-[11.5px] text-slate-700 truncate" title={a.sourcePath}>
+            源文档：{a.sourcePath.split(/[/\\]/).pop()}
+          </div>
+        )}
+        {margins && (
+          <div className="rounded bg-slate-50 border border-slate-200 px-2 py-0.5 text-[11.5px] font-mono text-slate-800">
+            裁边(pt)：上 {margins.top ?? 0} / 右 {margins.right ?? 0} / 下 {margins.bottom ?? 0} / 左 {margins.left ?? 0}
+          </div>
+        )}
+        {typeof a.outputPath === 'string' && a.outputPath && (
+          <div className="rounded bg-emerald-50/70 border border-emerald-200 px-2 py-0.5 text-[11.5px] text-emerald-950 truncate" title={a.outputPath}>
+            输出：{a.outputPath.split(/[/\\]/).pop()}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (request.name === 'pdf_ocr_pages') {
+    const pages = Array.isArray(a.pages) ? a.pages.join(', ') : '';
     return (
       <div className="flex flex-wrap items-center gap-1 text-[12px]">
-        <Badge tone="blue">PDF 页面管理</Badge>
-        <Badge tone="amber">{String(a.action || '')}</Badge>
+        <Badge tone="blue">本地 Windows OCR</Badge>
+        <Badge tone={a.writeTextLayer === true ? 'amber' : 'emerald'}>
+          {a.writeTextLayer === true ? '写入隐藏文字层' : '仅缓存文本'}
+        </Badge>
         {pages && <Badge tone="slate">页码：{pages}</Badge>}
-        {typeof a.angle === 'number' && <Badge tone="slate">{a.angle}°</Badge>}
+        {typeof a.language === 'string' && a.language && <Badge tone="slate">{a.language}</Badge>}
+        {typeof a.dpi === 'number' && <Badge tone="slate">{a.dpi} DPI</Badge>}
+      </div>
+    );
+  }
+
+  if (request.name === 'pdf_form_fill') {
+    const entries =
+      a.values && typeof a.values === 'object'
+        ? Object.entries(a.values as Record<string, unknown>).slice(0, 10)
+        : [];
+    return (
+      <div className="space-y-1 text-[12px]">
+        <div className="flex flex-wrap items-center gap-1">
+          <Badge tone="amber">填写 PDF 表单</Badge>
+          <Badge tone="blue">{entries.length} 项</Badge>
+        </div>
+        {entries.length > 0 && (
+          <div className="rounded border border-slate-200 bg-white overflow-hidden">
+            <table className="w-full text-[11.5px] border-collapse">
+              <tbody>
+                {entries.map(([k, v]) => (
+                  <tr key={k} className="border-b border-slate-100 last:border-b-0">
+                    <td className="px-2 py-0.5 font-mono text-slate-600 bg-slate-50 whitespace-nowrap">{k}</td>
+                    <td className="px-2 py-0.5 text-emerald-950 break-all">{String(v ?? '')}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (request.name === 'pdf_redact') {
+    const targets = Array.isArray(a.targets)
+      ? (a.targets as Array<{ preset?: string; searchText?: string; regex?: string; page?: number }>).slice(0, 8)
+      : [];
+    const dryRun = a.dryRun !== false;
+    return (
+      <div className="space-y-1 text-[12px]">
+        <div className="flex flex-wrap items-center gap-1">
+          <Badge tone={dryRun ? 'blue' : a.inPlace === true ? 'rose' : 'amber'}>
+            {dryRun ? '脱敏预览 (dryRun)' : a.inPlace === true ? '原地真脱敏（高危）' : '另存脱敏副本'}
+          </Badge>
+          <Badge tone="slate">{targets.length} 条规则</Badge>
+          {a.scrubMetadata === true && <Badge tone="rose">清除元数据</Badge>}
+        </div>
+        <div className="flex flex-wrap gap-1">
+          {targets.map((t, idx) => (
+            <Badge key={idx} tone="slate">
+              {t.preset ? `预置:${t.preset}` : t.searchText ? `关键词:${t.searchText.slice(0, 20)}` : t.regex ? `正则:${t.regex.slice(0, 16)}` : '矩形区域'}
+              {t.page ? ` (P${t.page})` : ''}
+            </Badge>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  if (request.name === 'pdf_compare') {
+    const otherName =
+      typeof a.otherFilePath === 'string' && a.otherFilePath
+        ? a.otherFilePath.split(/[/\\]/).pop()
+        : '';
+    return (
+      <div className="space-y-1 text-[12px]">
+        <div className="flex flex-wrap items-center gap-1">
+          <Badge tone="blue">PDF 版本对比</Badge>
+          <Badge tone={a.annotate === true ? 'amber' : 'emerald'}>
+            {a.annotate === true ? '对比并写入批注' : '仅分析差异'}
+          </Badge>
+          {(a.startPage !== undefined || a.endPage !== undefined) && (
+            <Badge tone="slate">第 {Number(a.startPage ?? 1)}–{a.endPage !== undefined ? String(a.endPage) : '末'} 页</Badge>
+          )}
+        </div>
+        {otherName && (
+          <div className="rounded bg-slate-50 border border-slate-200 px-2 py-0.5 text-[11.5px] text-slate-700 truncate" title={String(a.otherFilePath)}>
+            旧版：{otherName}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (request.name === 'pdf_translate') {
+    return (
+      <div className="flex flex-wrap items-center gap-1 text-[12px]">
+        <Badge tone="blue">PDF 翻译副本</Badge>
+        <Badge tone="emerald">{a.mode === 'bilingual' ? '双语对照' : '译文覆盖'}</Badge>
+        <Badge tone="slate">→ {String(a.targetLang || 'zh-CN')}</Badge>
+        {(a.startPage !== undefined || a.endPage !== undefined) && (
+          <Badge tone="slate">第 {Number(a.startPage ?? 1)}–{a.endPage !== undefined ? String(a.endPage) : '末'} 页</Badge>
+        )}
+      </div>
+    );
+  }
+
+  if (request.name === 'pdf_stamp') {
+    const kindMap: Record<string, string> = {
+      header: '页眉',
+      footer: '页脚',
+      page_number: '页码',
+      watermark: '水印',
+      bates: 'Bates 编号',
+    };
+    return (
+      <div className="space-y-1 text-[12px]">
+        <div className="flex flex-wrap items-center gap-1">
+          <Badge tone="amber">PDF 加盖{kindMap[String(a.kind || '')] || String(a.kind || '')}</Badge>
+          {typeof a.position === 'string' && a.position && <Badge tone="slate">{a.position}</Badge>}
+          {typeof a.opacity === 'number' && <Badge tone="slate">透明 {a.opacity}</Badge>}
+        </div>
+        {typeof a.text === 'string' && a.text && (
+          <div className="rounded bg-slate-50 border border-slate-200 px-2 py-0.5 text-[11.5px] text-slate-800 break-words">
+            {a.text}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (request.name === 'pdf_structure') {
+    return (
+      <div className="flex flex-wrap items-center gap-1 text-[12px]">
+        <Badge tone="blue">PDF 结构管理</Badge>
+        <Badge tone={a.action === 'read_links' ? 'emerald' : 'amber'}>{String(a.action || '')}</Badge>
+        {Array.isArray(a.toc) && <Badge tone="slate">目录 {a.toc.length} 项</Badge>}
+        {typeof a.uri === 'string' && a.uri && <Badge tone="slate">{a.uri.slice(0, 32)}</Badge>}
+        {typeof a.targetPage === 'number' && <Badge tone="slate">跳转 P{a.targetPage}</Badge>}
+      </div>
+    );
+  }
+
+  if (request.name === 'pdf_export') {
+    return (
+      <div className="flex flex-wrap items-center gap-1 text-[12px]">
+        <Badge tone="emerald">PDF 导出/压缩</Badge>
+        <Badge tone="blue">{String(a.action || '')}</Badge>
+        {Array.isArray(a.pages) && <Badge tone="slate">页码：{a.pages.join(', ')}</Badge>}
+        {typeof a.imageDpi === 'number' && <Badge tone="slate">{a.imageDpi} DPI</Badge>}
+      </div>
+    );
+  }
+
+  if (request.name === 'pdf_review_annotations') {
+    return (
+      <div className="space-y-1 text-[12px]">
+        <div className="flex flex-wrap items-center gap-1">
+          <Badge tone="blue">PDF 审阅流</Badge>
+          <Badge tone={!a.action || a.action === 'summary' ? 'emerald' : 'amber'}>
+            {String(a.action || 'summary')}
+          </Badge>
+          {typeof a.status === 'string' && a.status && <Badge tone="slate">状态：{a.status}</Badge>}
+          {typeof a.annotId === 'string' && a.annotId && <Badge tone="slate">ID：{a.annotId}</Badge>}
+        </div>
+        {typeof a.text === 'string' && a.text && (
+          <div className="rounded bg-slate-50 border border-slate-200 px-2 py-0.5 text-[11.5px] text-slate-800 break-words">
+            {a.text}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (request.name === 'pdf_restore_snapshot') {
+    return (
+      <div className="flex flex-wrap items-center gap-1 text-[12px]">
+        <Badge tone="rose">恢复历史快照</Badge>
+        <Badge tone="slate">{String(a.snapshotId || '')}</Badge>
       </div>
     );
   }

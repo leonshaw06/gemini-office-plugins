@@ -125,6 +125,78 @@ export const BUILTIN_SKILLS: PromptSkill[] = [
     prompt:
       '请调用 pdf_extract_tables 提取指定页（默认当前页或前几页）中的结构化表格，以清晰 Markdown 表格展示并说明页码来源；如需进一步在 Excel 分析或生成 PPT 图表，可调用 workspace_push_artifact 将表格推送至跨应用共享工作区。',
   },
+  {
+    id: 'pdf-quick-summary',
+    host: 'pdf',
+    name: '总结全文',
+    description: '分段并发总结整份长 PDF 并汇总核心结论与页码引用',
+    recommendedMode: 'auto',
+    prompt:
+      '请调用 pdf_summarize_doc 对当前 PDF 进行分段摘要与汇总（默认 standard 详略度），保留并输出可点击原文引用 [[pdf:page:N:原文精确短语|第N页]]；若发现扫描页无文本，请提示我调用 pdf_ocr_pages。',
+  },
+  {
+    id: 'pdf-translate',
+    host: 'pdf',
+    name: '翻译 / 双语对照',
+    description: '自动跳过旋转水印，将 PDF 指定页翻译并另存为译文版或双语对照版',
+    recommendedMode: 'review',
+    prompt:
+      '请先用 pdf_get_outline 确认页数与语言，再调用 pdf_translate（默认 mode: "bilingual" 双语对照，targetLang: "zh-CN"；会自动跳过旋转斜向水印）生成新 PDF 文件，不要覆盖原文件；若我还要求加盖新水印，请在翻译完成后再对输出文件调用 pdf_stamp。完成后报告输出文件路径与页数。',
+  },
+  {
+    id: 'pdf-contract-review',
+    host: 'pdf',
+    name: '合同审阅',
+    description: '定位付款、违约责任、保密、争议解决等关键条款并批量批注',
+    recommendedMode: 'review',
+    prompt:
+      '请先调用 pdf_get_outline 和 pdf_query_doc 重点检索付款、交付、违约金、保密、知识产权、解除与争议解决等条款，并用 pdf_read_pages 精读关键页。使用 pdf_add_annotations 批量添加高亮、风险说明便签和 redline 替换建议（replace），最后给出带 [[pdf:page:N:原文精确短语|标签]] 引用的风险清单。',
+  },
+  {
+    id: 'pdf-paper-reading',
+    host: 'pdf',
+    name: '论文精读',
+    description: '梳理研究问题、方法、实验结果、局限性与关键图表',
+    recommendedMode: 'auto',
+    prompt:
+      '请调用 pdf_get_outline 与 pdf_summarize_doc 掌握全文结构，并用 pdf_query_doc / pdf_render_page 查看关键公式与实验图表。按「核心贡献 / 方法架构 / 实验设置与结论 / 局限性 / 可复用启发」输出精读笔记，每条要点附带 [[pdf:page:N:原文精确短语|标签]]。',
+  },
+  {
+    id: 'pdf-ocr-scan',
+    host: 'pdf',
+    name: '扫描件识别',
+    description: '调用本地 Windows OCR 识别扫描页并可选写入可搜索文字层',
+    recommendedMode: 'review',
+    prompt:
+      '请先用 pdf_get_outline 检查哪些页面缺少文字层，再调用 pdf_ocr_pages 识别目标扫描页；如我希望后续能直接检索和批注，请设置 writeTextLayer: true（写入前会自动备份快照）。完成后汇报识别摘要与跳过/警告信息。',
+  },
+  {
+    id: 'pdf-redact',
+    host: 'pdf',
+    name: '隐私脱敏',
+    description: '先预览手机号/身份证/邮箱/银行卡等敏感信息，再另存真脱敏副本',
+    recommendedMode: 'review',
+    prompt:
+      '请先调用 pdf_redact（dryRun: true）扫描当前 PDF 中的敏感信息（phone_cn / id_cn / email / bank_card 或我指定的关键词），展示脱敏前掩码清单供我确认；经我确认后再以 dryRun: false、inPlace: false 另存脱敏副本并提醒原文件与快照仍含敏感内容。',
+  },
+  {
+    id: 'pdf-compare',
+    host: 'pdf',
+    name: '版本对比',
+    description: '对比新旧两版 PDF 文本差异，并可选将差异写入批注',
+    recommendedMode: 'review',
+    prompt:
+      '请向我确认旧版 PDF 文件路径后，调用 pdf_compare 对比当前文档与旧版差异；按修改/新增/删除整理清单并标注页码。若我同意写入批注，可设 annotate: true 将差异高亮和删除便签自动写入当前文档。',
+  },
+  {
+    id: 'pdf-form-fill',
+    host: 'pdf',
+    name: '表单填写',
+    description: '读取 PDF 可填表单字段并按提供信息批量填写',
+    recommendedMode: 'review',
+    prompt:
+      '请先调用 pdf_form_read 读取当前 PDF 的全部可填表单字段（名称、类型、当前值、可选项与是否只读），向我展示需要填写的字段；确认数值后再调用 pdf_form_fill 批量填写并核查写入结果。',
+  },
 
   // Common skill
   {

@@ -157,8 +157,8 @@ export function getCitationInstructionForHost(host: OfficeHostType): string {
     case 'pdf':
       return [
         '引用 PDF 具体页码或原文位置时，请使用可点击引用格式：',
-        '- 按页码定位：`[[pdf:page:3|第3页]]`（页码从 1 开始）',
-        '- 按页码 + 关键词定位：`[[pdf:page:3:原文精确短语|第3页·关键词]]`',
+        '- 优先按页码 + 原文短语定位：`[[pdf:page:3:原文精确短语|第3页·关键词]]`（从原文逐字摘取 6–30 字，且不要跨行）',
+        '- 仅按页码定位：`[[pdf:page:3|第3页]]`（页码从 1 开始）',
       ].join('\n');
     default:
       return '';

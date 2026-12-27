@@ -120,6 +120,12 @@ export interface HostContextSnapshot {
   badge: string;
   promptContext: string;
   selectionText?: string;
+  pdfState?: {
+    hasDoc: boolean;
+    pinned: boolean;
+    filePath?: string;
+    needsPassword?: boolean;
+  };
 }
 
 export interface UndoCapability {
@@ -146,6 +152,7 @@ export interface HostAdapter {
   subscribeSelectionChanged?(onChange: () => void): () => void;
   getSystemPromptAddon(): string;
   getTools(): ToolDefinition[];
+  classifyToolCall?(call: ToolCallRequest): 'read' | 'write';
   describeActionPreview(call: ToolCallRequest): string;
   executeTool(call: ToolCallRequest, execContext?: ToolExecutionContext): Promise<ToolCallResult>;
   navigateToCitation(target: CitationTarget): Promise<void>;
@@ -153,6 +160,7 @@ export interface HostAdapter {
   getUndoDepth?(): number;
   undoLastMutation?(): Promise<{ ok: boolean; message: string }>;
   undoToDepth?(targetDepth: number): Promise<{ ok: boolean; undoneCount: number; message: string }>;
+  recordExternalSnapshot?(snapshotId: string, label: string, filePath?: string): void;
   insertGeneratedImage?(image: GeneratedImageItem): Promise<{ ok: boolean; message: string }>;
 }
 

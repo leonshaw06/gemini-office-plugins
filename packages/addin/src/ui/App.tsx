@@ -2,8 +2,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
   ChevronDown,
+  Clock,
   Copy,
   Download,
+  FolderOpen,
   Globe,
   HelpCircle,
   History,
@@ -13,6 +15,7 @@ import {
   Lock,
   MessageSquareText,
   Paperclip,
+  Pin,
   Plus,
   Quote,
   RotateCcw,
@@ -52,6 +55,8 @@ import {
   saveConfig,
   saveConversation,
   subscribeBubbleActions,
+  pickPdfFileApi,
+  pinPdfApi,
 } from '../core/api';
 import {
   runAgentConversationTurn,
@@ -80,6 +85,8 @@ import {
   type TriggerState,
 } from './components/RichComposerInput';
 import { HistoryDrawer } from './components/HistoryDrawer';
+import { PdfPasswordModal } from './components/PdfPasswordModal';
+import { PdfSnapshotsDrawer } from './components/PdfSnapshotsDrawer';
 import { SettingsModal } from './components/SettingsModal';
 import { WorkspaceDrawer } from './components/WorkspaceDrawer';
 
@@ -180,6 +187,17 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   const [showSettings, setShowSettings] = useState(false);
   const [showWorkspace, setShowWorkspace] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
+  const [showPdfSnapshots, setShowPdfSnapshots] = useState(false);
+  const [pdfPasswordTarget, setPdfPasswordTarget] = useState<{
+    open: boolean;
+    filePath?: string;
+  }>({ open: false });
+  const [needsPasswordPath, setNeedsPasswordPath] = useState<string | null>(null);
+  const [pdfPinBusy, setPdfPinBusy] = useState(false);
+  const [statusToast, setStatusToast] = useState<{
+    tone: 'info' | 'error';
+    message: string;
+  } | null>(null);
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
   const [historyItems, setHistoryItems] = useState<ConversationSummary[]>([]);
   const [historyDir, setHistoryDir] = useState('');
@@ -200,7 +218,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   const [undoVersion, setUndoVersion] = useState(0);
   const [undoBusy, setUndoBusy] = useState(false);
   const [turnCheckpoints, setTurnCheckpoints] = useState<
-    Record<string, { startDepth: number; count: number }>
+    Record<string, { startDepth: number; count: number; filePath?: string }>
   >({});
   const [triggerState, setTriggerState] = useState<TriggerState>({ trigger: null, query: '' });
   const [autocompleteIdx, setAutocompleteIdx] = useState(0);
@@ -220,6 +238,8 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerRef = useRef<RichComposerHandle | null>(null);
   const permissionMenuRef = useRef<HTMLDivElement | null>(null);
+  const skillsMenuRef = useRef<HTMLDivElement | null>(null);
+  const skillsTriggerRef = useRef<HTMLButtonElement | null>(null);
   const flushCommentEditRef = useRef<(() => PendingCommentItem[]) | null>(null);
   const lastReportedSelectionKeyRef = useRef<string | null>(null);
   const selectionInFlightRef = useRef(false);
@@ -231,6 +251,8 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   const selectionFollowupTimerRef = useRef<number | null>(null);
   const selectionDebounceRef = useRef<number | null>(null);
   const selectionSyncEpochRef = useRef(0);
+  const lastPdfFocusRefreshRef = useRef(0);
+  const toastTimerRef = useRef<number | null>(null);
   const clientIdRef = useRef<string>(
     `tp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
   );
@@ -245,10 +267,36 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     ) => Promise<void>
   >(async () => {});
 
+  const showToast = useCallback((tone: 'info' | 'error', message: string) => {
+    setStatusToast({ tone, message });
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setStatusToast(null);
+    }, 3500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
   const refreshContext = useCallback(async () => {
     try {
       const snap = await adapter.getContextSnapshot();
       setContextSnap(snap);
+      if (adapter.host === 'pdf' && snap.pdfState?.filePath) {
+        setNeedsPasswordPath((prev) => {
+          if (!prev) return null;
+          const norm = (p: string) => p.trim().replace(/\//g, '\\').toLowerCase();
+          return norm(prev) === norm(snap.pdfState!.filePath!) ? prev : null;
+        });
+      }
     } catch (err) {
       setContextSnap({
         badge: '未能读取选区',
@@ -589,6 +637,13 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       // while a picture/shape is selected causes Office to reclaim Win32 focus
       // back to the selected object right as the user clicks into the composer.
       void refreshWorkspace();
+      if (adapter.host === 'pdf') {
+        const now = Date.now();
+        if (now - lastPdfFocusRefreshRef.current >= 800) {
+          lastPdfFocusRefreshRef.current = now;
+          void refreshContext();
+        }
+      }
     };
     window.addEventListener('focus', handleFocusSync);
     return () => {
@@ -636,6 +691,44 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       document.removeEventListener('keydown', handleKeyDown);
     };
   }, [showPermissionMenu]);
+
+  useEffect(() => {
+    if (!showSkillsMenu) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        skillsMenuRef.current &&
+        !skillsMenuRef.current.contains(target) &&
+        !(skillsTriggerRef.current && skillsTriggerRef.current.contains(target))
+      ) {
+        setShowSkillsMenu(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowSkillsMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showSkillsMenu]);
+
+  useEffect(() => {
+    if (adapter.host !== 'pdf' || !showPdfSnapshots) return;
+    let polling = false;
+    const timer = window.setInterval(() => {
+      if (polling || isStreamingRef.current) return;
+      polling = true;
+      void refreshContext().finally(() => {
+        polling = false;
+      });
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [adapter.host, showPdfSnapshots, refreshContext]);
 
   const activePermissionOption = useMemo(
     () =>
@@ -835,7 +928,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             s.name.toLowerCase().includes(q) ||
             (s.description || '').toLowerCase().includes(q),
         )
-        .slice(0, 8)
+        .slice(0, 15)
         .map((s) => ({
           id: `sk_${s.id}`,
           kind: 'skill' as const,
@@ -911,24 +1004,30 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
 
   const undoState = useMemo(() => {
     void undoVersion;
+    void contextSnap.pdfState?.filePath;
     return adapter.getUndoState ? adapter.getUndoState() : { canUndo: false };
-  }, [adapter, undoVersion]);
+  }, [adapter, undoVersion, contextSnap.pdfState?.filePath]);
 
   const undoDepth = useMemo(() => {
     void undoVersion;
+    void contextSnap.pdfState?.filePath;
     return adapter.getUndoDepth ? adapter.getUndoDepth() : 0;
-  }, [adapter, undoVersion]);
+  }, [adapter, undoVersion, contextSnap.pdfState?.filePath]);
 
   const latestTurnCheckpoint = useMemo(() => {
+    const norm = (p: string) => p.trim().replace(/\//g, '\\').toLowerCase();
+    const activeFp = contextSnap.pdfState?.filePath ? norm(contextSnap.pdfState.filePath) : '';
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       const m = messages[i]!;
       const cp = turnCheckpoints[m.id];
-      if (cp && undoDepth > cp.startDepth) {
-        return { msgId: m.id, startDepth: cp.startDepth, remaining: undoDepth - cp.startDepth };
+      if (!cp || undoDepth <= cp.startDepth) continue;
+      if (adapter.host === 'pdf' && cp.filePath && activeFp && norm(cp.filePath) !== activeFp) {
+        continue;
       }
+      return { msgId: m.id, startDepth: cp.startDepth, remaining: undoDepth - cp.startDepth };
     }
     return null;
-  }, [messages, turnCheckpoints, undoDepth]);
+  }, [adapter.host, contextSnap.pdfState?.filePath, messages, turnCheckpoints, undoDepth]);
 
   const handleToggleWebSearch = async () => {
     if (!config) return;
@@ -1028,11 +1127,13 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             label: anchor.label,
           });
         }
-      } catch {
-        // ignore if anchor text or target was already modified or deleted
+      } catch (err) {
+        if (anchor.host === 'pdf') {
+          showToast('error', err instanceof Error ? err.message : 'PDF 定位失败');
+        }
       }
     },
-    [adapter],
+    [adapter, showToast],
   );
 
   const handleLocateComment = useCallback(
@@ -1062,8 +1163,10 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   const handleCitationClick = async (target: CitationTarget) => {
     try {
       await adapter.navigateToCitation(target);
-    } catch {
-      // ignore if citation target is no longer present
+    } catch (err) {
+      if (target.host === 'pdf') {
+        showToast('error', err instanceof Error ? err.message : 'PDF 定位失败');
+      }
     }
   };
 
@@ -1072,9 +1175,12 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     undoBusyRef.current = true;
     setUndoBusy(true);
     try {
-      await adapter.undoLastMutation();
+      const res = await adapter.undoLastMutation();
+      showToast(res.ok ? 'info' : 'error', res.message);
       setUndoVersion((v) => v + 1);
       await refreshContext();
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : '撤销失败');
     } finally {
       undoBusyRef.current = false;
       setUndoBusy(false);
@@ -1086,16 +1192,21 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     undoBusyRef.current = true;
     setUndoBusy(true);
     try {
-      await adapter.undoToDepth(startDepth);
-      setTurnCheckpoints((prev) => {
-        const next: Record<string, { startDepth: number; count: number }> = {};
-        for (const [k, v] of Object.entries(prev)) {
-          if (v.startDepth < startDepth) next[k] = v;
-        }
-        return next;
-      });
+      const res = await adapter.undoToDepth(startDepth);
+      showToast(res.ok ? 'info' : 'error', res.message);
+      if (res.ok) {
+        setTurnCheckpoints((prev) => {
+          const next: Record<string, { startDepth: number; count: number; filePath?: string }> = {};
+          for (const [k, v] of Object.entries(prev)) {
+            if (v.startDepth < startDepth) next[k] = v;
+          }
+          return next;
+        });
+      }
       setUndoVersion((v) => v + 1);
       await refreshContext();
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : '回滚失败');
     } finally {
       undoBusyRef.current = false;
       setUndoBusy(false);
@@ -1194,7 +1305,11 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       if (endDepth > turnStartDepth) {
         setTurnCheckpoints((prev) => ({
           ...prev,
-          [assistantId]: { startDepth: turnStartDepth, count: endDepth - turnStartDepth },
+          [assistantId]: {
+            startDepth: turnStartDepth,
+            count: endDepth - turnStartDepth,
+            filePath: contextSnap.pdfState?.filePath,
+          },
         }));
       }
       setUndoVersion((v) => v + 1);
@@ -1348,7 +1463,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       const removedIds = new Set(messages.slice(userIndex).map((m) => m.id));
       setTurnCheckpoints((prev) => {
         let changed = false;
-        const next: Record<string, { startDepth: number; count: number }> = {};
+        const next: Record<string, { startDepth: number; count: number; filePath?: string }> = {};
         for (const [k, v] of Object.entries(prev)) {
           if (removedIds.has(k)) {
             changed = true;
@@ -1502,12 +1617,61 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     void handleFilesSelected(e.dataTransfer.files);
   };
 
+  useEffect(() => {
+    if (adapter.host !== 'pdf') return;
+    const onNeedPw = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ filePath?: string }>).detail;
+      if (detail?.filePath) {
+        setNeedsPasswordPath(detail.filePath);
+      }
+      setPdfPasswordTarget({ open: true, filePath: detail?.filePath });
+    };
+    window.addEventListener('gemini-office:pdf-password-required', onNeedPw);
+    return () => window.removeEventListener('gemini-office:pdf-password-required', onNeedPw);
+  }, [adapter.host]);
+
+  const handlePickAndPinPdf = async () => {
+    if (pdfPinBusy) return;
+    setPdfPinBusy(true);
+    try {
+      const picked = await pickPdfFileApi();
+      if (picked.ok && !picked.canceled && picked.path) {
+        const pinned = await pinPdfApi(picked.path);
+        if (pinned.ok) {
+          const snap = await adapter.getContextSnapshot();
+          setContextSnap(snap);
+          if (snap.pdfState?.needsPassword) {
+            setPdfPasswordTarget({
+              open: true,
+              filePath: snap.pdfState.filePath || picked.path,
+            });
+          }
+        }
+      }
+    } finally {
+      setPdfPinBusy(false);
+    }
+  };
+
+  const handleUnpinPdf = async () => {
+    if (pdfPinBusy) return;
+    setPdfPinBusy(true);
+    try {
+      await pinPdfApi(null);
+      await refreshContext();
+    } finally {
+      setPdfPinBusy(false);
+    }
+  };
+
   const handleContainerPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
     if (
       e.defaultPrevented ||
       showSettings ||
       showHistory ||
       showWorkspace ||
+      showPdfSnapshots ||
+      pdfPasswordTarget.open ||
       showHelp ||
       previewImage
     ) {
@@ -1547,6 +1711,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
               setPendingQuotes([]);
               setQuotesTrayExpanded(false);
               composerRef.current?.clear();
+              void refreshContext();
             }}
             title="开启新对话"
             className="p-1 rounded-md text-black hover:bg-slate-100 cursor-pointer"
@@ -1583,6 +1748,35 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
               </span>
             )}
           </button>
+
+          {adapter.host === 'pdf' && (
+            <>
+              <button
+                type="button"
+                disabled={pdfPinBusy}
+                onClick={() => void handlePickAndPinPdf()}
+                title="固定本地 PDF 文件"
+                className={`p-1 rounded-md hover:bg-slate-100 cursor-pointer disabled:opacity-50 ${
+                  contextSnap.pdfState?.pinned ? 'bg-violet-50 text-violet-700' : 'text-black'
+                }`}
+              >
+                <Pin className={`w-4 h-4 ${contextSnap.pdfState?.pinned ? 'text-violet-700' : 'text-violet-600'}`} />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void (async () => {
+                    await refreshContext();
+                    setShowPdfSnapshots(true);
+                  })();
+                }}
+                title="PDF 历史快照"
+                className="p-1 rounded-md text-black hover:bg-slate-100 cursor-pointer"
+              >
+                <Clock className="w-4 h-4 text-violet-600" />
+              </button>
+            </>
+          )}
 
           <span
             className="mx-0.5 h-3.5 w-px bg-slate-200 shrink-0"
@@ -1621,6 +1815,116 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
           )}
         </div>
       </header>
+
+      {/* PDF Direct File Pin / Password Bar (works with or without Adobe Acrobat open) */}
+      {adapter.host === 'pdf' &&
+        contextSnap.pdfState &&
+        (() => {
+          const norm = (p: string) => p.trim().replace(/\//g, '\\').toLowerCase();
+          const activeFp = contextSnap.pdfState.filePath || '';
+          const pwMatchesActive = Boolean(
+            contextSnap.pdfState.needsPassword ||
+              (needsPasswordPath && activeFp && norm(needsPasswordPath) === norm(activeFp)),
+          );
+          if (contextSnap.pdfState.hasDoc && !contextSnap.pdfState.pinned && !pwMatchesActive) {
+            return null;
+          }
+          return (
+            <div className="shrink-0 bg-violet-50/80 border-b border-violet-200 px-3 py-1.5 flex items-center justify-between gap-2 text-[12.5px] text-slate-900">
+              {contextSnap.pdfState.pinned ? (
+                <>
+                  <span className="inline-flex items-center gap-1 min-w-0 truncate font-medium">
+                    <Pin className="w-3.5 h-3.5 text-violet-600 shrink-0" />
+                    <span className="truncate">
+                      {contextSnap.pdfState.filePath?.split(/[/\\]/).pop() || '已固定 PDF'}
+                    </span>
+                  </span>
+                  <span className="flex items-center gap-1.5 shrink-0">
+                    {pwMatchesActive && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPdfPasswordTarget({
+                            open: true,
+                            filePath: contextSnap.pdfState?.filePath,
+                          })
+                        }
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-violet-600 text-white hover:bg-violet-700 text-[12px] font-medium cursor-pointer"
+                      >
+                        <Lock className="w-3 h-3" />
+                        输入密码
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={pdfPinBusy}
+                      onClick={() => void handleUnpinPdf()}
+                      className="shrink-0 px-2 py-0.5 rounded border border-violet-300 bg-white hover:bg-violet-100 text-[12px] cursor-pointer disabled:opacity-50"
+                    >
+                      取消固定
+                    </button>
+                  </span>
+                </>
+              ) : pwMatchesActive ? (
+                <>
+                  <span className="inline-flex items-center gap-1 min-w-0 truncate font-medium text-violet-950">
+                    <Lock className="w-3.5 h-3.5 text-violet-600 shrink-0" />
+                    <span className="truncate">
+                      {activeFp.split(/[/\\]/).pop() || '当前 PDF'} 已加密
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPdfPasswordTarget({
+                        open: true,
+                        filePath: activeFp || needsPasswordPath || undefined,
+                      })
+                    }
+                    className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-violet-600 text-white hover:bg-violet-700 text-[12px] font-medium cursor-pointer"
+                  >
+                    <Lock className="w-3 h-3" />
+                    输入密码
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span className="truncate text-slate-700">未检测到 Acrobat 活动文档</span>
+                  <button
+                    type="button"
+                    disabled={pdfPinBusy}
+                    onClick={() => void handlePickAndPinPdf()}
+                    className="shrink-0 inline-flex items-center gap-1 px-2.5 py-0.5 rounded bg-violet-600 text-white hover:bg-violet-700 text-[12px] font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    选择 PDF 文件…
+                  </button>
+                </>
+              )}
+            </div>
+          );
+        })()}
+
+      {/* Auto-dismissing Status Toast */}
+      {statusToast && (
+        <div
+          className={`shrink-0 px-3 py-1.5 border-b flex items-center justify-between gap-2 text-[12.5px] ${
+            statusToast.tone === 'error'
+              ? 'bg-rose-50 border-rose-200 text-rose-900'
+              : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+          }`}
+        >
+          <span className="truncate">{statusToast.message}</span>
+          <button
+            type="button"
+            onClick={() => setStatusToast(null)}
+            title="关闭提示"
+            className="p-0.5 rounded hover:bg-black/5 cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Conditional Undo Bar */}
       {undoState.canUndo && (
@@ -2005,28 +2309,40 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       <footer className="shrink-0 bg-white border-t border-slate-200 p-2.5 space-y-2 relative">
         {/* Quick Skills Popover */}
         {showSkillsMenu && (
-          <div className="absolute bottom-full left-2.5 right-2.5 mb-2 bg-white rounded-xl border border-slate-300 shadow-xl p-2 max-h-64 overflow-y-auto z-20 space-y-1">
-            <div className="flex items-center justify-between px-2 py-1 text-[13px] font-semibold text-black">
-              <span>办公技能预设</span>
+          <div
+            ref={skillsMenuRef}
+            className="absolute bottom-full left-2.5 right-2.5 mb-2 bg-white rounded-xl border border-slate-300 shadow-xl z-20 flex flex-col max-h-[min(480px,calc(100vh-140px))] overflow-hidden"
+          >
+            <div className="shrink-0 flex items-center justify-between px-3 py-2 border-b border-slate-100 bg-slate-50/80 text-[13px] font-semibold text-black">
+              <span>
+                办公技能预设
+                <span className="ml-1 text-[11.5px] font-normal text-slate-500">
+                  ({hostSkills.length})
+                </span>
+              </span>
               <button
                 type="button"
                 onClick={() => setShowSkillsMenu(false)}
-                className="text-black hover:bg-slate-100 p-0.5 rounded cursor-pointer"
+                title="关闭"
+                aria-label="关闭"
+                className="text-black hover:bg-slate-200 p-0.5 rounded cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            {hostSkills.map((s) => (
-              <button
-                key={s.id}
-                type="button"
-                onClick={() => handleRunSkill(s)}
-                className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-blue-50 text-[13.5px] cursor-pointer"
-              >
-                <div className="font-semibold text-black">{s.name}</div>
-                <div className="text-[12.5px] text-black truncate">{s.description}</div>
-              </button>
-            ))}
+            <div className="overflow-y-auto p-1.5 space-y-0.5">
+              {hostSkills.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => handleRunSkill(s)}
+                  className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-blue-50 text-[13px] cursor-pointer transition-colors"
+                >
+                  <div className="font-semibold text-black leading-snug">{s.name}</div>
+                  <div className="text-[12px] text-slate-600 truncate mt-0.5">{s.description}</div>
+                </button>
+              ))}
+            </div>
           </div>
         )}
 
@@ -2122,7 +2438,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
 
         {/* Slash (/) Skills & At (@) Workspace Autocomplete */}
         {triggerState.trigger && autocompleteItems.length > 0 && (
-          <div className="absolute bottom-full left-2.5 right-2.5 mb-2 bg-white rounded-xl border border-slate-300 shadow-xl p-1.5 max-h-56 overflow-y-auto z-30 space-y-0.5">
+          <div className="absolute bottom-full left-2.5 right-2.5 mb-2 bg-white rounded-xl border border-slate-300 shadow-xl p-1.5 max-h-[min(360px,calc(100vh-140px))] overflow-y-auto z-30 space-y-0.5">
             <div className="px-2 py-1 text-[11.5px] font-semibold text-slate-500">
               {triggerState.trigger === '/' ? '技能命令（/）' : '共享工作区素材（@）'}
             </div>
@@ -2197,6 +2513,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
               </button>
 
               <button
+                ref={skillsTriggerRef}
                 type="button"
                 onClick={() => setShowSkillsMenu((v) => !v)}
                 title="快捷技能模板"
@@ -2363,7 +2680,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                   <strong>PowerPoint</strong>：自动提取母版主题色与字体，支持就地改字及原生可编辑图表页合成。
                 </li>
                 <li>
-                  <strong>PDF（Acrobat）</strong>：支持批注与替换建议、原位正文编辑、表格提取、页面渲染核查及引用直达页码，修改自动快照撤销。
+                  <strong>PDF（Acrobat）</strong>：支持批注/替换建议、原位正文编辑与修改前预览、长文档 BM25 检索与分段总结、本地 Windows OCR、表格提取、表单读写、真脱敏、版本对比、双语翻译、页眉页脚/水印、历史快照抽屉、固定本地 PDF 与加密解锁。
                 </li>
                 <li>
                   <strong>跨应用协同</strong>：点击顶部工作区图标，可在 Word / Excel / PPT / PDF 间无缝传递表格与摘要。
@@ -2467,6 +2784,40 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             );
           }}
           onClose={() => setShowWorkspace(false)}
+        />
+      )}
+
+      {adapter.host === 'pdf' && showPdfSnapshots && (
+        <PdfSnapshotsDrawer
+          filePath={contextSnap.pdfState?.filePath}
+          hasDoc={contextSnap.pdfState?.hasDoc}
+          onRestored={async (info) => {
+            if (info?.backupSnapshotId) {
+              adapter.recordExternalSnapshot?.(
+                info.backupSnapshotId,
+                '恢复历史快照前版本',
+                info.filePath,
+              );
+            }
+            setUndoVersion((v) => v + 1);
+            await refreshContext();
+          }}
+          onClose={() => setShowPdfSnapshots(false)}
+          onAutoClose={(msg) => {
+            setShowPdfSnapshots(false);
+            showToast('info', msg);
+          }}
+        />
+      )}
+
+      {adapter.host === 'pdf' && pdfPasswordTarget.open && (
+        <PdfPasswordModal
+          filePath={pdfPasswordTarget.filePath || contextSnap.pdfState?.filePath}
+          onUnlocked={() => {
+            setNeedsPasswordPath(null);
+            void refreshContext();
+          }}
+          onClose={() => setPdfPasswordTarget({ open: false })}
         />
       )}
     </div>

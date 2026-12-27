@@ -74,6 +74,7 @@ export interface AppConfig {
   pythonPath?: string;
   mcpServers?: McpServerConfig[];
   chatHistoryDir?: string;
+  pdfReopenLingerMs?: number;
 }
 
 export interface AppConfigPublic extends Omit<AppConfig, 'providers' | 'webSearchApiKey'> {
@@ -312,6 +313,11 @@ export interface SelectionStateSnapshot {
   hasSelection: boolean;
   kind?: SelectionKind;
   boundsPt?: SelectionBoundsPt;
+  pdfAnchor?: {
+    filePath?: string;
+    page: number;
+    rect?: [number, number, number, number];
+  };
   source?: string;
   label?: string;
   text?: string;

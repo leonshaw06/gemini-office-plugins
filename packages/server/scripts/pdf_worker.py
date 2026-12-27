@@ -1,6 +1,5 @@
 import base64
 import getpass
-import html as html_lib
 import io
 import json
 import os
@@ -8,361 +7,100 @@ import re
 import statistics
 import sys
 import time
-import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
 
 import fitz  # PyMuPDF
 
-try:
-    from PIL import Image
-    HAS_PIL = True
-except Exception:
-    HAS_PIL = False
-
-WINDOWS_FONTS_DIR = r"C:\Windows\Fonts"
-
-FONT_CANDIDATES = {
-    "cjk_sans": ["msyh.ttc", "simhei.ttf", "simsun.ttc"],
-    "cjk_sans_bold": ["msyhbd.ttc", "simhei.ttf", "msyh.ttc"],
-    "cjk_serif": ["simsun.ttc", "msyh.ttc", "simhei.ttf"],
-    "cjk_serif_bold": ["simhei.ttf", "msyhbd.ttc", "simsun.ttc"],
-    "latin_sans": ["arial.ttf", "calibri.ttf", "msyh.ttc"],
-    "latin_sans_bold": ["arialbd.ttf", "calibrib.ttf", "msyhbd.ttc"],
-    "latin_sans_italic": ["ariali.ttf", "calibrii.ttf", "arial.ttf"],
-    "latin_sans_bolditalic": ["arialbi.ttf", "calibriz.ttf", "arialbd.ttf"],
-    "latin_serif": ["times.ttf", "simsun.ttc"],
-    "latin_serif_bold": ["timesbd.ttf", "times.ttf"],
-    "latin_serif_italic": ["timesi.ttf", "times.ttf"],
-    "latin_serif_bolditalic": ["timesbi.ttf", "timesbd.ttf"],
-    "mono": ["cour.ttf", "consola.ttf", "arial.ttf"],
-    "mono_bold": ["courbd.ttf", "consolab.ttf", "cour.ttf"],
-}
-
-FONT_STYLE_MAP = {
-    "cjk_sans": "msyh.ttc",
-    "msyh": "msyh.ttc",
-    "simsun": "simsun.ttc",
-    "simhei": "simhei.ttf",
-    "arial": "arial.ttf",
-    "times": "times.ttf",
-    "calibri": "calibri.ttf",
-}
-
-
-def has_cjk(text: str) -> bool:
-    for ch in text:
-        code = ord(ch)
-        if (
-            0x4E00 <= code <= 0x9FFF
-            or 0x3400 <= code <= 0x4DBF
-            or 0x3000 <= code <= 0x303F
-            or 0xFF00 <= code <= 0xFFEF
-            or 0x20000 <= code <= 0x2A6DF
-        ):
-            return True
-    return False
-
-
-def list_available_fonts() -> Dict[str, str]:
-    found: Dict[str, str] = {}
-    if os.path.isdir(WINDOWS_FONTS_DIR):
-        for name in [
-            "msyh.ttc",
-            "msyhbd.ttc",
-            "simsun.ttc",
-            "simhei.ttf",
-            "arial.ttf",
-            "arialbd.ttf",
-            "ariali.ttf",
-            "arialbi.ttf",
-            "times.ttf",
-            "timesbd.ttf",
-            "timesi.ttf",
-            "timesbi.ttf",
-            "calibri.ttf",
-            "calibrib.ttf",
-            "cour.ttf",
-            "courbd.ttf",
-        ]:
-            full = os.path.join(WINDOWS_FONTS_DIR, name)
-            if os.path.isfile(full):
-                found[name] = full
-    return found
+from pdf_common import (
+    FONT_CANDIDATES,
+    FONT_STYLE_MAP,
+    HAS_PIL,
+    Image,
+    PdfPasswordRequired,
+    WINDOWS_FONTS_DIR,
+    _cluster_blocks_reading_order,
+    clear_request_passwords,
+    ensure_unique_output_path,
+    finalize_atomic_replace,
+    find_quad_groups_by_words,
+    find_text_quad_groups_on_page,
+    has_cjk,
+    insert_htmlbox_with_font,
+    int_color_to_rgb,
+    list_available_fonts,
+    merge_rects_by_line,
+    normalize_for_match,
+    open_pdf_or_raise,
+    page_text_reading_order,
+    parse_hex_color,
+    pick_font_file,
+    pick_group_by_anchor,
+    quads_to_bounding_rect,
+    rect_area,
+    rect_to_list,
+    rgb_to_hex,
+    sample_background_color,
+    save_doc_atomic,
+    set_request_passwords,
+)
+from pdf_index import (
+    cmd_build_index,
+    cmd_index_pages_text,
+    cmd_ocr_apply,
+    cmd_ocr_render,
+    cmd_query_index,
+    get_cached_ocr_text,
+)
+from pdf_ops import (
+    cmd_compare,
+    cmd_export,
+    cmd_form_fill,
+    cmd_form_read,
+    cmd_redact,
+    cmd_review,
+    cmd_stamp,
+    cmd_structure,
+    cmd_translate_apply,
+    cmd_translate_extract,
+)
 
 
-def pick_font_file(
-    text: str,
-    orig_font_name: str = "",
-    orig_flags: int = 0,
-    requested_family: str = "",
-) -> Tuple[Optional[str], str]:
-    """Select the best matching local font file and a stable font alias."""
-    avail = list_available_fonts()
-    req_low = (requested_family or "").strip().lower()
-    if req_low:
-        for key, filename in FONT_STYLE_MAP.items():
-            if req_low == key or key in req_low:
-                if filename in avail:
-                    return avail[filename], f"gem_{filename.replace('.', '_')}"
-        if req_low in avail:
-            return avail[req_low], f"gem_{req_low.replace('.', '_')}"
-
-    is_bold = bool(orig_flags & 16) or bool(re.search(r"bold|black|heavy|demi|semi|\bbd\b", orig_font_name, re.I))
-    is_italic = bool(orig_flags & 2) or bool(re.search(r"italic|oblique|\bit\b", orig_font_name, re.I))
-    is_mono = bool(orig_flags & 8) or bool(re.search(r"mono|courier|consolas|menlo", orig_font_name, re.I))
-    is_serif = bool(orig_flags & 4) or bool(re.search(r"times|serif|song|simsun|mincho|georgia|garamond|cambria|roman", orig_font_name, re.I))
-
-    if has_cjk(text):
-        if is_serif:
-            bucket = "cjk_serif_bold" if is_bold else "cjk_serif"
-        else:
-            bucket = "cjk_sans_bold" if is_bold else "cjk_sans"
-    elif is_mono:
-        bucket = "mono_bold" if is_bold else "mono"
-    elif is_serif:
-        if is_bold and is_italic:
-            bucket = "latin_serif_bolditalic"
-        elif is_bold:
-            bucket = "latin_serif_bold"
-        elif is_italic:
-            bucket = "latin_serif_italic"
-        else:
-            bucket = "latin_serif"
-    else:
-        if is_bold and is_italic:
-            bucket = "latin_sans_bolditalic"
-        elif is_bold:
-            bucket = "latin_sans_bold"
-        elif is_italic:
-            bucket = "latin_sans_italic"
-        else:
-            bucket = "latin_sans"
-
-    for fname in FONT_CANDIDATES.get(bucket, []):
-        if fname in avail:
-            return avail[fname], f"gem_{fname.replace('.', '_')}"
-
-    for fname in avail:
-        return avail[fname], f"gem_{fname.replace('.', '_')}"
-
-    return None, "helv"
-
-
-def normalize_for_match(s: str) -> str:
-    """Normalize text for resilient PDF search across whitespace, hyphens, and fullwidth forms."""
-    s = unicodedata.normalize("NFKC", s or "")
-    s = s.replace("\u00ad", "")  # soft hyphen
-    s = s.replace("\u2010", "-").replace("\u2011", "-").replace("\u2012", "-").replace("\u2013", "-").replace("\u2014", "-")
-    s = s.replace("\u2018", "'").replace("\u2019", "'").replace("\u201c", '"').replace("\u201d", '"')
-    s = re.sub(r"\s+", "", s)
-    return s.lower()
-
-
-def int_color_to_rgb(color_int: int) -> Tuple[float, float, float]:
-    r = ((color_int >> 16) & 0xFF) / 255.0
-    g = ((color_int >> 8) & 0xFF) / 255.0
-    b = (color_int & 0xFF) / 255.0
-    return (round(r, 4), round(g, 4), round(b, 4))
-
-
-def parse_hex_color(hex_str: str) -> Optional[Tuple[float, float, float]]:
-    if not hex_str:
-        return None
-    s = hex_str.strip().lstrip("#")
-    if len(s) == 3:
-        s = "".join(ch * 2 for ch in s)
-    if len(s) != 6:
-        return None
-    try:
-        return (
-            round(int(s[0:2], 16) / 255.0, 4),
-            round(int(s[2:4], 16) / 255.0, 4),
-            round(int(s[4:6], 16) / 255.0, 4),
-        )
-    except Exception:
-        return None
-
-
-def rgb_to_hex(rgb: Tuple[float, float, float]) -> str:
-    r = max(0, min(255, int(round(rgb[0] * 255))))
-    g = max(0, min(255, int(round(rgb[1] * 255))))
-    b = max(0, min(255, int(round(rgb[2] * 255))))
-    return f"#{r:02x}{g:02x}{b:02x}"
-
-
-def rect_to_list(r: fitz.Rect) -> List[float]:
-    return [round(float(r.x0), 2), round(float(r.y0), 2), round(float(r.x1), 2), round(float(r.y1), 2)]
-
-
-def quads_to_bounding_rect(quads: List[fitz.Quad]) -> fitz.Rect:
-    rect = fitz.Rect()
-    for q in quads:
-        rect |= q.rect
-    return rect
-
-
-def merge_rects_by_line(rects: List[fitz.Rect], y_tol: float = 3.0) -> List[fitz.Rect]:
-    if not rects:
-        return []
-    sorted_rects = sorted(rects, key=lambda r: (round(r.y0, 1), r.x0))
-    lines: List[fitz.Rect] = []
-    for r in sorted_rects:
-        merged = False
-        for i, cur in enumerate(lines):
-            cy_cur = (cur.y0 + cur.y1) / 2.0
-            cy_r = (r.y0 + r.y1) / 2.0
-            if abs(cy_cur - cy_r) <= max(y_tol, min(cur.height, r.height) * 0.45):
-                lines[i] = cur | r
-                merged = True
-                break
-        if not merged:
-            lines.append(fitz.Rect(r))
-    return lines
-
-
-def find_text_quad_groups_on_page(page: fitz.Page, query: str) -> List[List[fitz.Quad]]:
-    """
-    Find all occurrence quad groups for `query` on `page`.
-    Each element in the returned list represents one occurrence, itself a list of per-line fitz.Quad.
-    """
-    raw = (query or "").strip()
-    if not raw:
-        return []
-
-    # Primary: PyMuPDF search_for with quads=True
-    try:
-        quads = page.search_for(raw, quads=True)
-    except Exception:
-        quads = []
-
-    if quads:
-        # Group consecutive quads that correspond to a single occurrence if multi-line
-        line_count = max(1, len([ln for ln in raw.splitlines() if ln.strip()]))
-        if line_count == 1:
-            # Check if a single phrase wrapped across lines inside search_for
-            # Heuristic: build groups where words match normalized query length
-            if len(quads) == 1:
-                return [[quads[0]]]
-            # Try splitting into individual occurrences via word sliding-window first for multi-line safety
-            word_groups = find_quad_groups_by_words(page, raw)
-            if word_groups:
-                return word_groups
-            return [[q] for q in quads]
-        word_groups = find_quad_groups_by_words(page, raw)
-        if word_groups:
-            return word_groups
-        return [quads]
-
-    # Fallback: normalized sliding window across page words (handles line breaks, soft hyphens, fullwidth spaces)
-    return find_quad_groups_by_words(page, raw)
-
-
-def find_quad_groups_by_words(page: fitz.Page, query: str) -> List[List[fitz.Quad]]:
-    norm_q = normalize_for_match(query)
-    if not norm_q:
-        return []
-
-    words = page.get_text("words") or []
-    if not words:
-        return []
-
-    # Build character-to-word index stream from raw text chunks
-    stream_chars: List[str] = []
-    word_spans: List[Tuple[int, int, fitz.Rect]] = []
-    for w in words:
-        wx0, wy0, wx1, wy1, wtext = w[0], w[1], w[2], w[3], w[4]
-        nw = normalize_for_match(wtext)
-        if not nw:
-            continue
-        start = len(stream_chars)
-        stream_chars.extend(list(nw))
-        end = len(stream_chars)
-        word_spans.append((start, end, fitz.Rect(wx0, wy0, wx1, wy1)))
-
-    stream = "".join(stream_chars)
-    if not stream or norm_q not in stream:
-        return []
-
-    groups: List[List[fitz.Quad]] = []
-    pos = 0
-    while True:
-        idx = stream.find(norm_q, pos)
-        if idx < 0:
-            break
-        match_end = idx + len(norm_q)
-        matched_rects: List[fitz.Rect] = []
-        for ws, we, wr in word_spans:
-            if we <= idx:
-                continue
-            if ws >= match_end:
-                break
-            # Compute sub-word horizontal clip if match starts or ends mid-word (important for CJK lines!)
-            wlen = max(1, we - ws)
-            ov_s = max(0, idx - ws)
-            ov_e = min(wlen, match_end - ws)
-            if ov_s > 0 or ov_e < wlen:
-                frac_s = ov_s / wlen
-                frac_e = ov_e / wlen
-                nx0 = wr.x0 + wr.width * frac_s
-                nx1 = wr.x0 + wr.width * frac_e
-                matched_rects.append(fitz.Rect(nx0, wr.y0, nx1, wr.y1))
-            else:
-                matched_rects.append(wr)
-
-        merged_lines = merge_rects_by_line(matched_lines_rects := matched_rects)
-        if merged_lines:
-            groups.append([r.quad for r in merged_lines])
-        pos = match_end
-
-    return groups
-
-
-def save_doc_atomic(doc: fitz.Document, target_path: str) -> str:
-    """Save PDF to a temp file in the same directory and return the temp file path."""
-    target_dir = os.path.dirname(os.path.abspath(target_path))
-    os.makedirs(target_dir, exist_ok=True)
-    tmp_path = os.path.join(
-        target_dir,
-        f".gemini_pdf_tmp_{os.getpid()}_{int(time.time() * 1000)}.pdf",
-    )
-    doc.save(tmp_path, garbage=3, deflate=True)
-    return tmp_path
-
-
-def finalize_atomic_replace(tmp_path: str, target_path: str, max_retries: int = 6) -> None:
-    last_err: Optional[Exception] = None
-    for attempt in range(max_retries + 1):
-        try:
-            os.replace(tmp_path, target_path)
-            return
-        except OSError as exc:
-            last_err = exc
-            if attempt < max_retries:
-                time.sleep(0.12)
-                continue
-    try:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-    except Exception:
-        pass
-    if last_err:
-        raise last_err
-
-
-def open_pdf_or_raise(file_path: str) -> fitz.Document:
+def cmd_unlock(req: Dict[str, Any]) -> Dict[str, Any]:
+    file_path = str(req.get("filePath") or "")
+    password = str(req.get("password") or "")
     if not file_path or not os.path.isfile(file_path):
         raise FileNotFoundError(f"找不到 PDF 文件：{file_path}")
     doc = fitz.open(file_path)
-    if doc.is_encrypted:
-        # Attempt empty password unlock (owner-password restricted PDFs)
+    try:
+        if not doc.is_encrypted:
+            return {"ok": True, "valid": True, "encrypted": False}
         try:
             doc.authenticate("")
         except Exception:
             pass
-    if doc.is_encrypted:
+        if not doc.is_encrypted:
+            return {"ok": True, "valid": True, "encrypted": False}
+        try:
+            auth_res = doc.authenticate(password)
+        except Exception:
+            auth_res = 0
+        valid = bool(auth_res) and not doc.is_encrypted
+        return {"ok": True, "valid": valid, "encrypted": True}
+    finally:
         doc.close()
-        raise PermissionError("该 PDF 已加密且需要密码，暂无法直接读取或修改")
-    return doc
+
+
+def cmd_page_count(req: Dict[str, Any]) -> Dict[str, Any]:
+    file_path = str(req.get("filePath") or "")
+    doc = open_pdf_or_raise(file_path)
+    try:
+        return {
+            "ok": True,
+            "filePath": os.path.abspath(file_path),
+            "pageCount": len(doc),
+        }
+    finally:
+        doc.close()
 
 
 def cmd_probe(_req: Dict[str, Any]) -> Dict[str, Any]:
@@ -451,7 +189,7 @@ def cmd_outline(req: Dict[str, Any]) -> Dict[str, Any]:
             "filePath": os.path.abspath(file_path),
             "fileName": os.path.basename(file_path),
             "pageCount": len(doc),
-            "isEncrypted": False,
+            "isEncrypted": bool(getattr(doc, "_gemini_was_encrypted", False)),
             "hasTextLayer": has_text_layer,
             "annotationCount": annot_count,
             "metadata": {
@@ -491,7 +229,18 @@ def cmd_read_pages(req: Dict[str, Any]) -> Dict[str, Any]:
         pages_out: List[Dict[str, Any]] = []
         for pno1 in range(sp, ep + 1):
             page = doc[pno1 - 1]
-            text = (page.get_text("text", sort=True) or "").replace("\u00a0", " ").strip()
+            text = page_text_reading_order(page)
+            text_source = "text"
+            if not text:
+                ocr_txt = get_cached_ocr_text(
+                    file_path,
+                    pno1,
+                    page,
+                    str(req.get("indexDir") or ""),
+                )
+                if ocr_txt:
+                    text = ocr_txt
+                    text_source = "ocr"
             if len(text) > 16000:
                 text = text[:16000] + "\n...(本页文本过长已截断)"
             annot_count = 0
@@ -516,6 +265,8 @@ def cmd_read_pages(req: Dict[str, Any]) -> Dict[str, Any]:
                 "annotationCount": annot_count,
                 "text": text,
             }
+            if text_source == "ocr":
+                item["textSource"] = "ocr"
             if include_blocks:
                 blocks_out: List[Dict[str, Any]] = []
                 d = page.get_text("dict")
@@ -603,7 +354,34 @@ def cmd_search(req: Dict[str, Any]) -> Dict[str, Any]:
                         s0 = max(0, pos - 40)
                         s1 = min(len(page_text), pos + len(query) + 60)
                         snippet = re.sub(r"\s+", " ", page_text[s0:s1]).strip()
-                matched_text = re.sub(r"\s+", " ", (page.get_text("text", clip=brect) or "").replace("\u00a0", " ")).strip() or query
+                matched_parts: List[str] = []
+                for q in qgroup:
+                    qr = q.rect
+                    q_cy = (qr.y0 + qr.y1) * 0.5
+                    pad_y = max(2.0, qr.height * 0.5)
+                    q_clip = fitz.Rect(qr.x0 - 0.5, qr.y0 - pad_y, qr.x1 + 0.5, qr.y1 + pad_y)
+                    raw_q = page.get_text("rawdict", clip=q_clip) or {}
+                    q_chars: List[str] = []
+                    for blk in raw_q.get("blocks") or []:
+                        if blk.get("type") != 0:
+                            continue
+                        for ln in blk.get("lines") or []:
+                            l_txt = []
+                            for sp in ln.get("spans") or []:
+                                for ch in sp.get("chars") or []:
+                                    cb = ch.get("bbox")
+                                    if not cb or len(cb) < 4:
+                                        continue
+                                    c_cx = (float(cb[0]) + float(cb[2])) * 0.5
+                                    c_cy = (float(cb[1]) + float(cb[3])) * 0.5
+                                    if (qr.x0 - 0.8) <= c_cx <= (qr.x1 + 0.8) and abs(c_cy - q_cy) <= max(2.0, qr.height * 0.42):
+                                        l_txt.append(str(ch.get("c") or ""))
+                            if l_txt:
+                                q_chars.append("".join(l_txt))
+                    piece = re.sub(r"\s+", " ", " ".join(q_chars).replace("\u00a0", " ")).strip()
+                    if piece:
+                        matched_parts.append(piece)
+                matched_text = " ".join(matched_parts).strip() or query
                 matches.append(
                     {
                         "page": pno1,
@@ -834,7 +612,11 @@ def cmd_add_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
                         }
                     )
                     continue
-                chosen = groups[min(max(0, occurrence), len(groups) - 1)]
+                chosen = (
+                    pick_group_by_anchor(groups, item.get("anchorRect"))
+                    if isinstance(item.get("anchorRect"), list) and len(item.get("anchorRect")) == 4
+                    else groups[min(max(0, occurrence), len(groups) - 1)]
+                )
                 quads = chosen
             elif isinstance(raw_rect, list) and len(raw_rect) == 4:
                 quads = [fitz.Rect([float(x) for x in raw_rect]).quad]
@@ -1112,50 +894,6 @@ def cmd_delete_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
         raise
 
 
-def sample_background_color(page: fitz.Page, rect: fitz.Rect) -> Tuple[float, float, float]:
-    """Sample median pixel color just outside `rect` to blend redacted fills naturally."""
-    try:
-        outer = fitz.Rect(
-            max(0, rect.x0 - 2.0),
-            max(0, rect.y0 - 2.0),
-            min(page.rect.width, rect.x1 + 2.0),
-            min(page.rect.height, rect.y1 + 2.0),
-        )
-        if outer.width < 2 or outer.height < 2:
-            return (1.0, 1.0, 1.0)
-        pix = page.get_pixmap(clip=outer, dpi=72, alpha=False)
-        w, h, n = pix.width, pix.height, pix.n
-        data = pix.samples
-        rs: List[int] = []
-        gs: List[int] = []
-        bs: List[int] = []
-        for x in range(w):
-            for y in (0, h - 1):
-                off = (y * w + x) * n
-                rs.append(data[off])
-                gs.append(data[off + 1])
-                bs.append(data[off + 2])
-        for y in range(1, max(1, h - 1)):
-            for x in (0, w - 1):
-                off = (y * w + x) * n
-                rs.append(data[off])
-                gs.append(data[off + 1])
-                bs.append(data[off + 2])
-        if not rs:
-            return (1.0, 1.0, 1.0)
-        med = (statistics.median(rs) / 255.0, statistics.median(gs) / 255.0, statistics.median(bs) / 255.0)
-        # Snap near-white to pure white so PDF stays clean
-        if med[0] > 0.96 and med[1] > 0.96 and med[2] > 0.96:
-            return (1.0, 1.0, 1.0)
-        return (round(med[0], 4), round(med[1], 4), round(med[2], 4))
-    except Exception:
-        return (1.0, 1.0, 1.0)
-
-
-def rect_area(r: fitz.Rect) -> float:
-    return max(0.0, float(r.width)) * max(0.0, float(r.height)) if not r.is_empty else 0.0
-
-
 def inspect_target_style(page: fitz.Page, target_rect: fitz.Rect) -> Dict[str, Any]:
     """Extract dominant span font size, color, flags, baseline, and right neighbor x0."""
     sizes: List[float] = []
@@ -1246,6 +984,7 @@ def render_region_png_base64(
 def cmd_edit_body_text(req: Dict[str, Any]) -> Dict[str, Any]:
     file_path = str(req.get("filePath") or "")
     edits = req.get("edits") or []
+    dry_run = bool(req.get("dryRun", False))
     if not isinstance(edits, list) or len(edits) == 0:
         return {"ok": False, "error": "edits 必须是非空数组"}
 
@@ -1298,7 +1037,13 @@ def cmd_edit_body_text(req: Dict[str, Any]) -> Dict[str, Any]:
                         if not groups:
                             results.append({"index": idx, "ok": False, "page": page_num, "operation": op, "error": f"未在锚点页找到「{search_text[:40]}」"})
                             continue
-                        anchor = quads_to_bounding_rect(groups[min(max(0, occurrence), len(groups) - 1)])
+                        raw_anchor = ed.get("anchorRect")
+                        anchor_group = (
+                            pick_group_by_anchor(groups, raw_anchor)
+                            if isinstance(raw_anchor, list) and len(raw_anchor) == 4
+                            else groups[min(max(0, occurrence), len(groups) - 1)]
+                        )
+                        anchor = quads_to_bounding_rect(anchor_group)
                         pos = str(ed.get("position") or "below").strip().lower()
                         if pos == "above":
                             ins_rect = fitz.Rect(anchor.x0, max(12, anchor.y0 - 24), min(page.rect.width - 24, max(anchor.x1, anchor.x0 + 180)), max(30, anchor.y0 - 2))
@@ -1323,7 +1068,12 @@ def cmd_edit_body_text(req: Dict[str, Any]) -> Dict[str, Any]:
                             for g in groups:
                                 targets.append((quads_to_bounding_rect(g), g))
                         else:
-                            chosen = groups[min(max(0, occurrence), len(groups) - 1)]
+                            raw_anchor = ed.get("anchorRect")
+                            chosen = (
+                                pick_group_by_anchor(groups, raw_anchor)
+                                if isinstance(raw_anchor, list) and len(raw_anchor) == 4
+                                else groups[min(max(0, occurrence), len(groups) - 1)]
+                            )
                             targets.append((quads_to_bounding_rect(chosen), chosen))
                     else:
                         results.append({"index": idx, "ok": False, "page": page_num, "operation": op, "error": "replace/delete 需要提供 searchText 或 rect"})
@@ -1457,24 +1207,16 @@ def cmd_edit_body_text(req: Dict[str, Any]) -> Dict[str, Any]:
                             )
                             box_bottom = min(page.rect.height - 14.0, max(trect.y1 + fs * 1.6, trect.y0 + fs * 2.2))
                             box_rect = fitz.Rect(trect.x0, max(0, trect.y0 - 1.0), box_right, box_bottom)
-                            safe_align = align if align in ("left", "center", "right", "justify") else "left"
-                            hex_color = rgb_to_hex(color_rgb)
-                            escaped_html = html_lib.escape(new_text).replace("\r\n", "\n").replace("\n", "<br/>")
-                            font_fname = os.path.basename(font_path) if font_path else ""
-                            if font_fname and os.path.isdir(WINDOWS_FONTS_DIR):
-                                css = (
-                                    f"@font-face {{ font-family: GemEditFont; src: url({font_fname}); }} "
-                                    f"body {{ margin: 0; padding: 0; font-family: GemEditFont, sans-serif; "
-                                    f"font-size: {fs}pt; line-height: 1.25; color: {hex_color}; text-align: {safe_align}; }}"
-                                )
-                                arch = fitz.Archive(WINDOWS_FONTS_DIR)
-                                spare_h, scale = page.insert_htmlbox(box_rect, f"<body>{escaped_html}</body>", css=css, archive=arch)
-                            else:
-                                css = (
-                                    f"body {{ margin: 0; padding: 0; font-family: sans-serif; "
-                                    f"font-size: {fs}pt; line-height: 1.25; color: {hex_color}; text-align: {safe_align}; }}"
-                                )
-                                spare_h, scale = page.insert_htmlbox(box_rect, f"<body>{escaped_html}</body>", css=css)
+                            spare_h, scale = insert_htmlbox_with_font(
+                                page,
+                                box_rect,
+                                new_text,
+                                font_path=font_path,
+                                font_size=fs,
+                                color_rgb=color_rgb,
+                                align=align,
+                                line_height=1.25,
+                            )
                             if scale is not None and scale < 0.88:
                                 warnings.append(
                                     f"第 {page_num} 页多行替换文本自动缩放至 {int(round(scale * 100))}% 以适配文本框，建议查看预览图确认可读性。"
@@ -1519,32 +1261,53 @@ def cmd_edit_body_text(req: Dict[str, Any]) -> Dict[str, Any]:
         # Render local visual previews BEFORE closing doc
         previews: List[Dict[str, Any]] = []
         if applied_count > 0:
-            for pno1, trect, label in preview_targets:
-                page = doc[pno1 - 1]
-                pad_x = max(48.0, trect.width * 0.35)
-                pad_y = max(36.0, trect.height * 1.4)
-                clip = fitz.Rect(
-                    max(0, trect.x0 - pad_x),
-                    max(0, trect.y0 - pad_y),
-                    min(page.rect.width, trect.x1 + pad_x),
-                    min(page.rect.height, trect.y1 + pad_y),
-                )
-                img = render_region_png_base64(page, clip_rect=clip, dpi=150)
-                img["label"] = label
-                previews.append(img)
+            orig_doc: Optional[fitz.Document] = None
+            if dry_run:
+                try:
+                    orig_doc = open_pdf_or_raise(file_path)
+                except Exception:
+                    orig_doc = None
+            try:
+                for pno1, trect, label in preview_targets:
+                    page = doc[pno1 - 1]
+                    pad_x = max(48.0, trect.width * 0.35)
+                    pad_y = max(36.0, trect.height * 1.4)
+                    clip = fitz.Rect(
+                        max(0, trect.x0 - pad_x),
+                        max(0, trect.y0 - pad_y),
+                        min(page.rect.width, trect.x1 + pad_x),
+                        min(page.rect.height, trect.y1 + pad_y),
+                    )
+                    if dry_run and orig_doc is not None and pno1 - 1 < len(orig_doc):
+                        before_img = render_region_png_base64(orig_doc[pno1 - 1], clip_rect=clip, dpi=150)
+                        before_img["label"] = f"第 {pno1} 页修改前"
+                        previews.append(before_img)
+                    after_img = render_region_png_base64(page, clip_rect=clip, dpi=150)
+                    after_img["label"] = f"第 {pno1} 页修改后（预览）" if dry_run else label
+                    previews.append(after_img)
+            finally:
+                if orig_doc is not None:
+                    try:
+                        orig_doc.close()
+                    except Exception:
+                        pass
 
-            tmp_path = save_doc_atomic(doc, file_path)
-            doc.close()
-            finalize_atomic_replace(tmp_path, file_path)
+            if not dry_run:
+                tmp_path = save_doc_atomic(doc, file_path)
+                doc.close()
+                finalize_atomic_replace(tmp_path, file_path)
+            else:
+                doc.close()
         else:
             doc.close()
 
         return {
             "ok": applied_count > 0,
+            "dryRun": dry_run,
             "appliedCount": applied_count,
             "results": results,
             "warnings": warnings,
-            "previews": previews,
+            "previews": previews[:4],
             "error": None if applied_count > 0 else "未能执行任何正文修改（请检查页码与 searchText）",
         }
     except Exception:
@@ -1593,6 +1356,141 @@ def cmd_render_page(req: Dict[str, Any]) -> Dict[str, Any]:
         doc.close()
 
 
+def _extract_booktabs_tables(page: fitz.Page) -> List[Tuple[fitz.Rect, List[List[str]]]]:
+    """Detect three-line academic (booktabs) tables using horizontal drawing rules + vertical whitespace gutters."""
+    segs: List[Tuple[float, float, float]] = []
+    page_h = float(page.rect.height)
+    for dr in page.get_drawings() or []:
+        r = dr.get("rect")
+        if r is None:
+            continue
+        w, h = float(r.width), float(r.height)
+        if w >= 12.0 and h <= 2.5 and float(r.y0) > 36.0 and float(r.y1) < page_h - 28.0:
+            segs.append((float(r.x0), float(r.x1), (float(r.y0) + float(r.y1)) * 0.5))
+    if not segs:
+        return []
+    segs.sort(key=lambda s: (round(s[2], 1), s[0]))
+    merged_rules: List[Tuple[float, float, float]] = []
+    for x0, x1, y in segs:
+        placed = False
+        for i, (mx0, mx1, my) in enumerate(merged_rules):
+            if abs(y - my) <= 2.0 and x0 <= mx1 + 12.0 and x1 >= mx0 - 12.0:
+                merged_rules[i] = (min(mx0, x0), max(mx1, x1), (my + y) * 0.5)
+                placed = True
+                break
+        if not placed:
+            merged_rules.append((x0, x1, y))
+    wide_rules = [r for r in merged_rules if (r[1] - r[0]) >= 80.0]
+    if len(wide_rules) < 3:
+        return []
+    wide_rules.sort(key=lambda r: (r[2], r[0]))
+    dedup: List[Tuple[float, float, float]] = []
+    for r in wide_rules:
+        if any(abs(r[2] - d[2]) <= 3.0 and abs(r[0] - d[0]) <= 6.0 and abs(r[1] - d[1]) <= 6.0 for d in dedup):
+            continue
+        dedup.append(r)
+
+    clusters: List[Dict[str, Any]] = []
+    for rx0, rx1, ry in dedup:
+        placed = False
+        for cl in clusters:
+            if (
+                abs(rx0 - cl["x0"]) <= 10.0
+                and abs(rx1 - cl["x1"]) <= 10.0
+                and 6.0 <= (ry - cl["ys"][-1]) <= 360.0
+            ):
+                cl["ys"].append(ry)
+                cl["x0"] = min(cl["x0"], rx0)
+                cl["x1"] = max(cl["x1"], rx1)
+                placed = True
+                break
+        if not placed:
+            clusters.append({"x0": rx0, "x1": rx1, "ys": [ry]})
+
+    tables: List[Tuple[fitz.Rect, List[List[str]]]] = []
+    for cl in clusters:
+        if len(cl["ys"]) < 3:
+            continue
+        tx0, tx1, ty0, ty1 = cl["x0"] - 2.0, cl["x1"] + 2.0, cl["ys"][0] - 1.0, cl["ys"][-1] + 1.0
+        words = [
+            w for w in (page.get_text("words") or [])
+            if float(w[0]) >= tx0 - 2.0
+            and float(w[2]) <= tx1 + 2.0
+            and float(w[1]) >= ty0 - 2.0
+            and float(w[3]) <= ty1 + 2.0
+        ]
+        if len(words) < 4:
+            continue
+        med_h = statistics.median([float(w[3]) - float(w[1]) for w in words]) if words else 9.0
+        words.sort(key=lambda w: ((float(w[1]) + float(w[3])) * 0.5, float(w[0])))
+        rows_w: List[Dict[str, Any]] = []
+        for w in words:
+            wcy = (float(w[1]) + float(w[3])) * 0.5
+            if rows_w and abs(wcy - rows_w[-1]["cy"]) <= max(3.5, med_h * 0.55):
+                rows_w[-1]["words"].append(w)
+                rows_w[-1]["cy"] = statistics.mean([(float(x[1]) + float(x[3])) * 0.5 for x in rows_w[-1]["words"]])
+            else:
+                rows_w.append({"cy": wcy, "words": [w]})
+        if len(rows_w) < 2:
+            continue
+        hdr_y = cl["ys"][1]
+        data_rows = [r for r in rows_w if r["cy"] >= hdr_y] or rows_w[1:]
+        span = int(tx1 - tx0) + 1
+        if span <= 4:
+            continue
+        occ = [0] * span
+        for r in data_rows:
+            for w in r["words"]:
+                a = max(0, int(float(w[0]) - tx0))
+                b = min(span - 1, int(float(w[2]) - tx0))
+                for x in range(a, b + 1):
+                    occ[x] += 1
+        col_ranges: List[Tuple[float, float]] = []
+        in_col = False
+        c_start = 0
+        gap = 0
+        for x, v in enumerate(occ):
+            if v > 0:
+                if not in_col:
+                    c_start = x
+                    in_col = True
+                gap = 0
+            elif in_col:
+                gap += 1
+                if gap >= 3:
+                    col_ranges.append((tx0 + c_start, tx0 + x - gap + 1))
+                    in_col = False
+        if in_col:
+            col_ranges.append((tx0 + c_start, tx0 + span - 1))
+        if len(col_ranges) < 2:
+            continue
+        splits = [tx0] + [(col_ranges[i][1] + col_ranges[i + 1][0]) * 0.5 for i in range(len(col_ranges) - 1)] + [tx1]
+
+        def assign_row(wlist: List[Any]) -> List[str]:
+            cells: List[List[str]] = [[] for _ in range(len(col_ranges))]
+            for w in sorted(wlist, key=lambda item: float(item[0])):
+                wcx = (float(w[0]) + float(w[2])) * 0.5
+                ci = 0
+                for k in range(len(splits) - 1):
+                    if wcx >= splits[k]:
+                        ci = k
+                cells[ci].append(str(w[4]))
+            return [" ".join(c).strip() for c in cells]
+
+        hdr_words = [w for r in rows_w if r["cy"] < hdr_y for w in r["words"]]
+        grid: List[List[str]] = []
+        if hdr_words:
+            grid.append(assign_row(hdr_words))
+        for r in data_rows:
+            grid.append(assign_row(r["words"]))
+        total_cells = len(grid) * len(col_ranges)
+        non_empty = sum(1 for row in grid for c in row if c)
+        if total_cells == 0 or (non_empty / float(total_cells)) < 0.35:
+            continue
+        tables.append((fitz.Rect(tx0, ty0, tx1, ty1), grid))
+    return tables
+
+
 def cmd_extract_tables(req: Dict[str, Any]) -> Dict[str, Any]:
     file_path = str(req.get("filePath") or "")
     doc = open_pdf_or_raise(file_path)
@@ -1609,19 +1507,75 @@ def cmd_extract_tables(req: Dict[str, Any]) -> Dict[str, Any]:
             if not hasattr(page, "find_tables"):
                 return {"ok": False, "error": "当前 PyMuPDF 版本不支持 find_tables()"}
             tf = page.find_tables()
-            for t_idx, tbl in enumerate(tf.tables or []):
+            raw_tables = list(tf.tables or [])
+            if raw_tables:
+                for tbl in raw_tables:
+                    raw_rows = tbl.extract() or []
+                    clean_rows = [
+                        [re.sub(r"\s+", " ", (str(cell) if cell is not None else "").replace("\u00a0", " ")).strip() for cell in row]
+                        for row in raw_rows
+                    ]
+                    tables_out.append(
+                        {
+                            "page": pno1,
+                            "tableIndex": len([t for t in tables_out if t["page"] == pno1]),
+                            "rowCount": len(clean_rows),
+                            "colCount": max((len(r) for r in clean_rows), default=0),
+                            "bbox": rect_to_list(fitz.Rect(tbl.bbox)),
+                            "rows": clean_rows,
+                        }
+                    )
+                continue
+
+            # Fallback 1: academic three-line (booktabs) tables via horizontal drawing rules + column gutters
+            bt_tables = _extract_booktabs_tables(page)
+            if bt_tables:
+                for t_bbox, clean_rows in bt_tables:
+                    tables_out.append(
+                        {
+                            "page": pno1,
+                            "tableIndex": len([t for t in tables_out if t["page"] == pno1]),
+                            "rowCount": len(clean_rows),
+                            "colCount": max((len(r) for r in clean_rows), default=0),
+                            "bbox": rect_to_list(t_bbox),
+                            "rows": clean_rows,
+                        }
+                    )
+                continue
+
+            # Fallback 2: PyMuPDF lines_strict + text strategy
+            try:
+                tf_fb = page.find_tables(horizontal_strategy="lines_strict", vertical_strategy="text")
+                fb_tables = list(tf_fb.tables or [])
+            except Exception:
+                fb_tables = []
+            for tbl in fb_tables:
                 raw_rows = tbl.extract() or []
                 clean_rows = [
                     [re.sub(r"\s+", " ", (str(cell) if cell is not None else "").replace("\u00a0", " ")).strip() for cell in row]
                     for row in raw_rows
                 ]
+                row_count = len(clean_rows)
+                col_count = max((len(r) for r in clean_rows), default=0)
+                t_bbox = fitz.Rect(tbl.bbox)
+                total_cells = sum(len(r) for r in clean_rows)
+                non_empty = sum(1 for r in clean_rows for c in r if c)
+                if (
+                    row_count < 2
+                    or col_count < 2
+                    or t_bbox.width < 80
+                    or t_bbox.height < 24
+                    or total_cells == 0
+                    or (non_empty / float(total_cells)) < 0.35
+                ):
+                    continue
                 tables_out.append(
                     {
                         "page": pno1,
-                        "tableIndex": t_idx,
-                        "rowCount": len(clean_rows),
-                        "colCount": max((len(r) for r in clean_rows), default=0),
-                        "bbox": rect_to_list(fitz.Rect(tbl.bbox)),
+                        "tableIndex": len([t for t in tables_out if t["page"] == pno1]),
+                        "rowCount": row_count,
+                        "colCount": col_count,
+                        "bbox": rect_to_list(t_bbox),
                         "rows": clean_rows,
                     }
                 )
@@ -1762,25 +1716,163 @@ def cmd_manage_pages(req: Dict[str, Any]) -> Dict[str, Any]:
             if not output_path:
                 stem, ext = os.path.splitext(file_path)
                 output_path = f"{stem}_extracted_{int(time.time())}{ext or '.pdf'}"
+            final_out = ensure_unique_output_path(output_path, file_path)
             out_doc = fitz.open()
             try:
                 for pno1 in valid_pages:
                     out_doc.insert_pdf(doc, from_page=pno1 - 1, to_page=pno1 - 1)
-                os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-                out_doc.save(output_path, garbage=3, deflate=True)
+                out_doc.save(final_out, garbage=3, deflate=True)
             finally:
                 out_doc.close()
             doc.close()
-            return {"ok": True, "action": "extract_pages", "extractedPages": valid_pages, "outputPath": os.path.abspath(output_path), "pageCount": len(valid_pages)}
+            return {"ok": True, "action": "extract_pages", "extractedPages": valid_pages, "outputPath": final_out, "pageCount": len(valid_pages)}
 
         if action == "save_copy":
             if not output_path:
                 stem, ext = os.path.splitext(file_path)
                 output_path = f"{stem}_copy_{int(time.time())}{ext or '.pdf'}"
-            os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-            doc.save(output_path, garbage=3, deflate=True)
+            final_out = ensure_unique_output_path(output_path, file_path)
+            save_kwargs: Dict[str, Any] = {"garbage": 3, "deflate": True}
+            if getattr(doc, "_gemini_was_encrypted", False):
+                save_kwargs["encryption"] = fitz.PDF_ENCRYPT_KEEP
+            doc.save(final_out, **save_kwargs)
             doc.close()
-            return {"ok": True, "action": "save_copy", "outputPath": os.path.abspath(output_path), "pageCount": total}
+            return {"ok": True, "action": "save_copy", "outputPath": final_out, "pageCount": total}
+
+        if action == "insert_blank":
+            after_page = int(req.get("afterPage") if req.get("afterPage") is not None else total)
+            after_page = max(0, min(total, after_page))
+            count = max(1, min(50, int(req.get("count") or 1)))
+            ref_idx = min(total - 1, max(0, after_page - 1)) if total > 0 else -1
+            if ref_idx >= 0:
+                ref_rect = doc[ref_idx].rect
+                pw, ph = float(ref_rect.width), float(ref_rect.height)
+            else:
+                pw, ph = 595.0, 842.0
+            for i in range(count):
+                doc.new_page(pno=after_page + i, width=pw, height=ph)
+            new_count = len(doc)
+            tmp_path = save_doc_atomic(doc, file_path)
+            doc.close()
+            finalize_atomic_replace(tmp_path, file_path)
+            return {"ok": True, "action": "insert_blank", "afterPage": after_page, "insertedCount": count, "pageCount": new_count}
+
+        if action == "reorder":
+            new_order = req.get("newOrder")
+            if not isinstance(new_order, list) or len(new_order) != total:
+                return {"ok": False, "error": f"newOrder 必须是 1–{total} 的完整排列"}
+            order_ints = [int(p) for p in new_order]
+            if sorted(order_ints) != list(range(1, total + 1)):
+                return {"ok": False, "error": f"newOrder 必须是 1–{total} 的完整排列（不可重复或缺失）"}
+            doc.select([p - 1 for p in order_ints])
+            tmp_path = save_doc_atomic(doc, file_path)
+            doc.close()
+            finalize_atomic_replace(tmp_path, file_path)
+            return {"ok": True, "action": "reorder", "newOrder": order_ints, "pageCount": total}
+
+        if action == "merge":
+            source_path = str(req.get("sourcePath") or "").strip()
+            if not source_path or not os.path.isfile(source_path):
+                return {"ok": False, "error": f"找不到待合并 PDF：{source_path}"}
+            after_page = int(req.get("afterPage") if req.get("afterPage") is not None else total)
+            after_page = max(0, min(total, after_page))
+            src_doc = open_pdf_or_raise(source_path)
+            try:
+                raw_src_pages = req.get("sourcePages")
+                if isinstance(raw_src_pages, list) and len(raw_src_pages) > 0:
+                    insert_at = after_page
+                    merged_count = 0
+                    for sp in raw_src_pages:
+                        spn = int(sp)
+                        if 1 <= spn <= len(src_doc):
+                            doc.insert_pdf(src_doc, from_page=spn - 1, to_page=spn - 1, start_at=insert_at)
+                            insert_at += 1
+                            merged_count += 1
+                else:
+                    merged_count = len(src_doc)
+                    doc.insert_pdf(src_doc, start_at=after_page)
+            finally:
+                src_doc.close()
+            new_count = len(doc)
+            tmp_path = save_doc_atomic(doc, file_path)
+            doc.close()
+            finalize_atomic_replace(tmp_path, file_path)
+            return {"ok": True, "action": "merge", "mergedPages": merged_count, "afterPage": after_page, "pageCount": new_count}
+
+        if action == "split":
+            ranges = req.get("ranges")
+            output_dir = str(req.get("outputDir") or "").strip()
+            if not output_dir or not os.path.isabs(output_dir) or not os.path.isdir(output_dir):
+                return {"ok": False, "error": "split 需要提供已存在的绝对目录路径 outputDir"}
+            if not isinstance(ranges, list) or len(ranges) == 0:
+                return {"ok": False, "error": "split 需要提供非空 ranges 数组，如 [[1,2],[3,4]]"}
+            stem = os.path.splitext(os.path.basename(file_path))[0]
+            outputs: List[Dict[str, Any]] = []
+            for idx, r in enumerate(ranges):
+                if not isinstance(r, (list, tuple)) or len(r) < 2:
+                    continue
+                s = max(1, min(total, int(r[0])))
+                e = max(s, min(total, int(r[1])))
+                dest = ensure_unique_output_path(os.path.join(output_dir, f"{stem}_part{idx + 1}.pdf"), file_path)
+                part_doc = fitz.open()
+                try:
+                    part_doc.insert_pdf(doc, from_page=s - 1, to_page=e - 1)
+                    part_doc.save(dest, garbage=3, deflate=True)
+                finally:
+                    part_doc.close()
+                outputs.append({"part": idx + 1, "startPage": s, "endPage": e, "outputPath": dest, "pageCount": e - s + 1})
+            doc.close()
+            return {"ok": len(outputs) > 0, "action": "split", "outputs": outputs}
+
+        if action == "crop":
+            margins = req.get("margins") or {}
+            if not isinstance(margins, dict):
+                return {"ok": False, "error": "crop 需要提供 margins 对象 {top,right,bottom,left}"}
+            m_top = float(margins.get("top") or 0)
+            m_right = float(margins.get("right") or 0)
+            m_bottom = float(margins.get("bottom") or 0)
+            m_left = float(margins.get("left") or 0)
+            target_pages = valid_pages if valid_pages else list(range(1, total + 1))
+            for pno1 in target_pages:
+                page = doc[pno1 - 1]
+                mb = page.mediabox
+                new_crop = fitz.Rect(
+                    mb.x0 + m_left,
+                    mb.y0 + m_top,
+                    mb.x1 - m_right,
+                    mb.y1 - m_bottom,
+                )
+                if new_crop.width < 10 or new_crop.height < 10:
+                    return {"ok": False, "error": f"第 {pno1} 页裁剪后尺寸过小"}
+                page.set_cropbox(new_crop)
+            tmp_path = save_doc_atomic(doc, file_path)
+            doc.close()
+            finalize_atomic_replace(tmp_path, file_path)
+            return {"ok": True, "action": "crop", "affectedPages": target_pages, "margins": {"top": m_top, "right": m_right, "bottom": m_bottom, "left": m_left}}
+
+        if action == "set_page_labels":
+            labels = req.get("labels")
+            if not isinstance(labels, list) or len(labels) == 0:
+                return {"ok": False, "error": "set_page_labels 需要提供 labels 数组"}
+            cleaned_labels: List[Dict[str, Any]] = []
+            for lb in labels:
+                if not isinstance(lb, dict):
+                    continue
+                entry: Dict[str, Any] = {
+                    "startpage": max(0, int(lb.get("startpage") or 0)),
+                }
+                if lb.get("prefix") is not None:
+                    entry["prefix"] = str(lb["prefix"])
+                if lb.get("style"):
+                    entry["style"] = str(lb["style"])
+                if lb.get("firstpagenum") is not None:
+                    entry["firstpagenum"] = max(1, int(lb["firstpagenum"]))
+                cleaned_labels.append(entry)
+            doc.set_page_labels(cleaned_labels)
+            tmp_path = save_doc_atomic(doc, file_path)
+            doc.close()
+            finalize_atomic_replace(tmp_path, file_path)
+            return {"ok": True, "action": "set_page_labels", "labelCount": len(cleaned_labels)}
 
         doc.close()
         return {"ok": False, "error": f"未知页面操作：{action}"}
@@ -1790,69 +1882,6 @@ def cmd_manage_pages(req: Dict[str, Any]) -> Dict[str, Any]:
         except Exception:
             pass
         raise
-
-
-def _cluster_blocks_reading_order(blocks: List[Dict[str, Any]], page_width: float) -> List[Dict[str, Any]]:
-    """Order text blocks into human reading order (full-width bands + left-to-right columns)."""
-    valid: List[Dict[str, Any]] = []
-    for b in blocks:
-        if b.get("type") != 0:
-            continue
-        bb = b.get("bbox") or (0, 0, 0, 0)
-        if bb[2] <= bb[0] or bb[3] <= bb[1]:
-            continue
-        valid.append(b)
-    if len(valid) <= 1:
-        return valid
-
-    wide_thresh = max(120.0, page_width * 0.62)
-    # Sort initially by top Y so full-width titles/headers partition narrow column bands cleanly
-    by_top = sorted(valid, key=lambda b: (float(b["bbox"][1]), float(b["bbox"][0])))
-
-    ordered: List[Dict[str, Any]] = []
-    narrow_band: List[Dict[str, Any]] = []
-
-    def flush_narrow_band(items: List[Dict[str, Any]]) -> None:
-        if not items:
-            return
-        cols: List[Dict[str, Any]] = []
-        for blk in sorted(items, key=lambda b: float(b["bbox"][0])):
-            bx0, _, bx1, _ = [float(v) for v in blk["bbox"]]
-            bw = max(1.0, bx1 - bx0)
-            placed = False
-            for col in cols:
-                ox0 = max(bx0, col["x0"])
-                ox1 = min(bx1, col["x1"])
-                overlap = max(0.0, ox1 - ox0)
-                min_w = min(bw, max(1.0, col["x1"] - col["x0"]))
-                if overlap >= 0.35 * min_w:
-                    col["blocks"].append(blk)
-                    col["x0"] = min(col["x0"], bx0)
-                    col["x1"] = max(col["x1"], bx1)
-                    placed = True
-                    break
-            if not placed:
-                cols.append({"x0": bx0, "x1": bx1, "blocks": [blk]})
-        cols.sort(key=lambda c: c["x0"])
-        for col in cols:
-            col["blocks"].sort(key=lambda b: (float(b["bbox"][1]), float(b["bbox"][0])))
-            for blk in col["blocks"]:
-                blk["_col_x0"] = col["x0"]
-                blk["_col_x1"] = col["x1"]
-                ordered.append(blk)
-
-    for blk in by_top:
-        bx0, _, bx1, _ = [float(v) for v in blk["bbox"]]
-        if (bx1 - bx0) >= wide_thresh:
-            flush_narrow_band(narrow_band)
-            narrow_band = []
-            blk["_col_x0"] = bx0
-            blk["_col_x1"] = bx1
-            ordered.append(blk)
-        else:
-            narrow_band.append(blk)
-    flush_narrow_band(narrow_band)
-    return ordered
 
 
 def cmd_extract_selection(req: Dict[str, Any]) -> Dict[str, Any]:
@@ -2124,11 +2153,68 @@ def cmd_extract_selection(req: Dict[str, Any]) -> Dict[str, Any]:
     return build_result(picked)
 
 
+def cmd_locate_quote(req: Dict[str, Any]) -> Dict[str, Any]:
+    file_path = str(req.get("filePath") or "")
+    query = str(req.get("query") or "").strip()
+    if not query:
+        return {"ok": False, "error": "query 不能为空"}
+    target_page = max(1, int(req.get("page") or 1))
+
+    doc = open_pdf_or_raise(file_path)
+    try:
+        total = len(doc)
+        if total == 0:
+            return {"ok": True, "found": False, "page": target_page}
+        clamped = min(target_page, total)
+        candidates: List[int] = [clamped]
+        if clamped - 1 >= 1:
+            candidates.append(clamped - 1)
+        if clamped + 1 <= total:
+            candidates.append(clamped + 1)
+
+        for pno1 in candidates:
+            page = doc[pno1 - 1]
+            groups = find_text_quad_groups_on_page(page, query)
+            if not groups:
+                continue
+            chosen = groups[0]
+            rects = [rect_to_list(q.rect) for q in chosen]
+            first_rect = chosen[0].rect
+            first_raw = (page.get_text("text", clip=first_rect) or "").replace("\u00a0", " ")
+            first_lines = [ln.strip() for ln in first_raw.splitlines() if ln.strip()]
+            first_line = (first_lines[0] if first_lines else query.splitlines()[0].strip())[:80]
+            cx = (first_rect.x0 + first_rect.x1) / 2.0
+            cy = (first_rect.y0 + first_rect.y1) / 2.0
+            try:
+                inv_mat = ~page.transformation_matrix
+                pdf_pt = fitz.Point(cx, cy) * inv_mat
+                px, py = float(pdf_pt.x), float(pdf_pt.y)
+            except Exception:
+                px, py = float(cx), float(cy)
+            return {
+                "ok": True,
+                "found": True,
+                "page": pno1,
+                "rects": rects,
+                "firstLineText": first_line,
+                "pdfPoint": {"x": round(px, 2), "y": round(py, 2)},
+                "pageTopY": round(float(page.cropbox.y1), 2),
+                "rotation": int(page.rotation or 0),
+            }
+
+        return {"ok": True, "found": False, "page": clamped}
+    finally:
+        doc.close()
+
+
 HANDLERS = {
     "probe": cmd_probe,
+    "unlock": cmd_unlock,
+    "page_count": cmd_page_count,
     "outline": cmd_outline,
     "read_pages": cmd_read_pages,
     "search": cmd_search,
+    "locate_quote": cmd_locate_quote,
     "extract_selection": cmd_extract_selection,
     "read_annotations": cmd_read_annotations,
     "add_annotations": cmd_add_annotations,
@@ -2138,19 +2224,44 @@ HANDLERS = {
     "extract_tables": cmd_extract_tables,
     "insert_image": cmd_insert_image,
     "manage_pages": cmd_manage_pages,
+    "build_index": cmd_build_index,
+    "query_index": cmd_query_index,
+    "index_pages_text": cmd_index_pages_text,
+    "ocr_render": cmd_ocr_render,
+    "ocr_apply": cmd_ocr_apply,
+    "form_read": cmd_form_read,
+    "form_fill": cmd_form_fill,
+    "redact": cmd_redact,
+    "compare": cmd_compare,
+    "translate_extract": cmd_translate_extract,
+    "translate_apply": cmd_translate_apply,
+    "stamp": cmd_stamp,
+    "structure": cmd_structure,
+    "export": cmd_export,
+    "review": cmd_review,
 }
 
 
 def _dispatch_raw_json(raw: str) -> Dict[str, Any]:
     try:
         req = json.loads(raw) if raw.strip() else {}
+        set_request_passwords(req)
         cmd = str(req.get("command") or "").strip()
         handler = HANDLERS.get(cmd)
         if not handler:
             return {"ok": False, "error": f"未知 PDF 命令：{cmd}"}
         return handler(req)
+    except PdfPasswordRequired as exc:
+        return {
+            "ok": False,
+            "needsPassword": True,
+            "filePath": exc.file_path,
+            "error": str(exc),
+        }
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
+    finally:
+        clear_request_passwords()
 
 
 def main() -> None:

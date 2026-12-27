@@ -1,0 +1,858 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { completeText, mapWithConcurrency } from '../providers/complete.js';
+import { withAcrobatReloadLock } from './acrobatCom.js';
+import {
+  createPdfBackupSnapshot,
+  deletePdfBackupSnapshot,
+} from './pdfBackupStore.js';
+import {
+  addPdfAnnotations,
+  getCurrentPdfAuthorName,
+  resolveActiveOrExplicitPdfPath,
+  runPdfWorker,
+  validatePdfFilePath,
+  type PdfAnnotationInput,
+} from './pdfEngine.js';
+import { ocrImagesWindows } from './windowsOcr.js';
+
+export interface PdfOpContext {
+  filePath: string;
+  args: Record<string, unknown>;
+  providerId?: string;
+  model?: string;
+}
+
+export interface PdfOpDef {
+  mutates: (args: Record<string, unknown>) => boolean;
+  label: (args: Record<string, unknown>) => string;
+  timeoutMs: number;
+  run: (ctx: PdfOpContext) => Promise<Record<string, unknown>>;
+}
+
+export interface PdfPageTextItem {
+  page: number;
+  text: string;
+  source?: string;
+}
+
+export interface PdfSectionChunk {
+  startPage: number;
+  endPage: number;
+  text: string;
+}
+
+const PDF_OPS = new Map<string, PdfOpDef>();
+
+export function getPdfIndexDir(): string {
+  const override = process.env.GEMINI_OFFICE_PDF_INDEX_DIR?.trim();
+  if (override) return path.resolve(override);
+  return path.join(os.homedir(), '.gemini-office', 'pdf-index');
+}
+
+export function groupPagesIntoSections(
+  pages: PdfPageTextItem[],
+  maxCharsPerSection = 12_000,
+  maxSections = 24,
+): PdfSectionChunk[] {
+  const nonEmpty = pages.filter((p) => p && typeof p.text === 'string' && p.text.trim().length > 0);
+  if (nonEmpty.length === 0) return [];
+
+  const pack = (limit: number): PdfSectionChunk[] => {
+    const out: PdfSectionChunk[] = [];
+    let curStart = nonEmpty[0]!.page;
+    let curEnd = nonEmpty[0]!.page;
+    let parts: string[] = [];
+    let curLen = 0;
+
+    for (const p of nonEmpty) {
+      const piece = `[第${p.page}页]\n${p.text.trim()}`;
+      if (parts.length > 0 && curLen + piece.length + 2 > limit) {
+        out.push({ startPage: curStart, endPage: curEnd, text: parts.join('\n\n') });
+        curStart = p.page;
+        curEnd = p.page;
+        parts = [piece];
+        curLen = piece.length;
+      } else {
+        if (parts.length === 0) curStart = p.page;
+        curEnd = p.page;
+        parts.push(piece);
+        curLen += piece.length + (parts.length > 1 ? 2 : 0);
+      }
+    }
+    if (parts.length > 0) {
+      out.push({ startPage: curStart, endPage: curEnd, text: parts.join('\n\n') });
+    }
+    return out;
+  };
+
+  let limit = Math.max(1000, Math.floor(maxCharsPerSection));
+  let sections = pack(limit);
+  let guard = 0;
+  while (sections.length > maxSections && guard < 10) {
+    guard += 1;
+    limit = Math.ceil(limit * 1.5);
+    sections = pack(limit);
+  }
+  return sections;
+}
+
+export function registerPdfOp(name: string, def: PdfOpDef): void {
+  PDF_OPS.set(name, def);
+}
+
+export function hasPdfOp(name: string): boolean {
+  return PDF_OPS.has(name);
+}
+
+export function listPdfOps(): string[] {
+  return Array.from(PDF_OPS.keys());
+}
+
+export async function runPdfOp(
+  opName: string,
+  rawArgs: Record<string, unknown> | undefined,
+  opts?: { providerId?: string; model?: string },
+): Promise<Record<string, unknown>> {
+  const name = String(opName || '').trim();
+  const def = PDF_OPS.get(name);
+  if (!def) {
+    return { ok: false, unknownOp: true, error: `未知 PDF 高级操作：${name}` };
+  }
+
+  const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
+  const explicitPath =
+    typeof args.filePath === 'string' && args.filePath.trim() ? args.filePath.trim() : undefined;
+  const resolved = await resolveActiveOrExplicitPdfPath(explicitPath);
+  if (!resolved.ok) {
+    return { ok: false, error: resolved.error };
+  }
+
+  const ctx: PdfOpContext = {
+    filePath: resolved.filePath,
+    args,
+    providerId: opts?.providerId,
+    model: opts?.model,
+  };
+
+  if (def.mutates(args)) {
+    const snap = createPdfBackupSnapshot(resolved.filePath, `${def.label(args)}前备份`);
+    try {
+      const res = await withAcrobatReloadLock(resolved.filePath, () => def.run(ctx));
+      const noWriteOcr =
+        name === 'pdf_ocr_pages' || name === 'ocr'
+          ? res.textLayerWritten === false
+          : false;
+      if (res.ok === false || noWriteOcr) {
+        deletePdfBackupSnapshot(snap.snapshotId);
+        return {
+          ...res,
+          snapshotId: undefined,
+          filePath: resolved.filePath,
+        };
+      }
+      return {
+        ...res,
+        snapshotId: snap.snapshotId,
+        filePath: resolved.filePath,
+      };
+    } catch (err) {
+      deletePdfBackupSnapshot(snap.snapshotId);
+      throw err;
+    }
+  }
+
+  const res = await def.run(ctx);
+  return {
+    ...res,
+    filePath: res.filePath || resolved.filePath,
+  };
+}
+
+// =========================================================================
+// Stage 3: Long-document Index, BM25 Query, Map-Reduce Summarize & Win OCR
+// =========================================================================
+
+registerPdfOp('index_status', {
+  mutates: () => false,
+  label: () => '构建 PDF 检索索引',
+  timeoutMs: 120_000,
+  run: async ({ filePath, args }) =>
+    runPdfWorker(
+      {
+        command: 'build_index',
+        filePath,
+        indexDir: getPdfIndexDir(),
+        force: Boolean(args.force),
+      },
+      120_000,
+    ),
+});
+
+registerPdfOp('query', {
+  mutates: () => false,
+  label: () => '检索 PDF 文档',
+  timeoutMs: 120_000,
+  run: async ({ filePath, args }) =>
+    runPdfWorker(
+      {
+        command: 'query_index',
+        filePath,
+        indexDir: getPdfIndexDir(),
+        query: String(args.query || ''),
+        topK: typeof args.topK === 'number' ? args.topK : 8,
+        startPage: typeof args.startPage === 'number' ? args.startPage : undefined,
+        endPage: typeof args.endPage === 'number' ? args.endPage : undefined,
+      },
+      120_000,
+    ),
+});
+
+registerPdfOp('ocr', {
+  mutates: (args) => args.writeTextLayer === true,
+  label: (args) =>
+    args.writeTextLayer === true ? 'PDF OCR 识别并写入隐藏文字层' : 'PDF OCR 识别',
+  timeoutMs: 60_000,
+  run: async ({ filePath, args }) => {
+    if (process.platform !== 'win32') {
+      return {
+        ok: false,
+        error: '内置本地 OCR 依赖 Windows.Media.Ocr，当前非 Windows 平台暂不支持。',
+      };
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-pdf-ocr-'));
+    try {
+      const renderRes = await runPdfWorker<{
+        ok: boolean;
+        rendered?: Array<{
+          page: number;
+          file: string;
+          zoom: number;
+          rotation: number;
+          widthPx: number;
+          heightPx: number;
+        }>;
+        skippedPages?: number[];
+        needsPassword?: boolean;
+        error?: string;
+      }>(
+        {
+          command: 'ocr_render',
+          filePath,
+          pages: Array.isArray(args.pages) ? args.pages.map(Number) : undefined,
+          dpi: typeof args.dpi === 'number' ? args.dpi : 220,
+          outDir: tmpDir,
+          force: Boolean(args.force),
+        },
+        45_000,
+      );
+      if (!renderRes.ok) {
+        return renderRes as unknown as Record<string, unknown>;
+      }
+      const rendered = renderRes.rendered || [];
+      if (rendered.length === 0) {
+        return {
+          ok: true,
+          pages: [],
+          skippedPages: renderRes.skippedPages || [],
+          textLayerWritten: false,
+          message: '所选页面已有文字层（如需强制重新识别可传 force: true）。',
+        };
+      }
+
+      const files = rendered.map((r) => r.file);
+      const language = typeof args.language === 'string' ? args.language : 'auto';
+      const ocrRes = await ocrImagesWindows(files, language);
+      if (!ocrRes.ok) {
+        return { ok: false, error: ocrRes.error || 'Windows OCR 失败' };
+      }
+
+      const byFile = new Map((ocrRes.pages || []).map((p) => [path.resolve(p.file).toLowerCase(), p]));
+      const applyItems = rendered.map((r) => {
+        const hit = byFile.get(path.resolve(r.file).toLowerCase());
+        return {
+          page: r.page,
+          zoom: r.zoom,
+          rotation: r.rotation,
+          lines: hit?.lines || [],
+        };
+      });
+
+      const applied = await runPdfWorker<Record<string, unknown>>(
+        {
+          command: 'ocr_apply',
+          filePath,
+          indexDir: getPdfIndexDir(),
+          results: applyItems,
+          writeTextLayer: args.writeTextLayer === true,
+        },
+        60_000,
+      );
+      return {
+        ...applied,
+        language: ocrRes.language,
+        skippedPages: renderRes.skippedPages || [],
+      };
+    } finally {
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+  },
+});
+
+registerPdfOp('summarize', {
+  mutates: () => false,
+  label: () => '生成 PDF 分段摘要',
+  timeoutMs: 180_000,
+  run: async ({ filePath, args, providerId, model }) => {
+    const indexDir = getPdfIndexDir();
+    const startPage = typeof args.startPage === 'number' ? args.startPage : undefined;
+    const endPage = typeof args.endPage === 'number' ? args.endPage : undefined;
+    const focus = typeof args.focus === 'string' ? args.focus.trim() : '';
+    const detail =
+      args.detail === 'brief' || args.detail === 'detailed' ? args.detail : 'standard';
+    const force = Boolean(args.force);
+
+    const pagesRes = await runPdfWorker<{
+      ok: boolean;
+      indexKey?: string;
+      pathHash?: string;
+      pages?: PdfPageTextItem[];
+      pagesWithoutText?: number[];
+      needsPassword?: boolean;
+      error?: string;
+    }>(
+      {
+        command: 'index_pages_text',
+        filePath,
+        indexDir,
+        startPage,
+        endPage,
+      },
+      120_000,
+    );
+    if (!pagesRes.ok) {
+      return pagesRes as unknown as Record<string, unknown>;
+    }
+
+    const indexKey = String(pagesRes.indexKey || 'default');
+    const pathHash = String(
+      pagesRes.pathHash ||
+        crypto
+          .createHash('sha1')
+          .update(process.platform === 'win32' ? path.resolve(filePath).toLowerCase() : path.resolve(filePath))
+          .digest('hex')
+          .slice(0, 24),
+    );
+    const rangeKey = `${startPage ?? 1}-${endPage ?? 'all'}`;
+    const cacheSig = crypto
+      .createHash('sha1')
+      .update(`${focus}|${detail}|${rangeKey}|${model || ''}`)
+      .digest('hex')
+      .slice(0, 16);
+    const summariesDir = path.join(indexDir, 'summaries');
+    const cacheFileName = `${pathHash}_${indexKey}_${cacheSig}.json`;
+    const cacheFile = path.join(summariesDir, cacheFileName);
+
+    if (!force && fs.existsSync(cacheFile)) {
+      try {
+        const cached = JSON.parse(fs.readFileSync(cacheFile, 'utf8')) as {
+          summary: string;
+          sections: Array<{ startPage: number; endPage: number; summary: string }>;
+        };
+        if (cached && typeof cached.summary === 'string') {
+          return {
+            ok: true,
+            summary: cached.summary,
+            sections: cached.sections || [],
+            pagesWithoutText: pagesRes.pagesWithoutText || [],
+            cached: true,
+          };
+        }
+      } catch {
+        // regenerate on corrupt cache
+      }
+    }
+
+    const sections = groupPagesIntoSections(pagesRes.pages || []);
+    if (sections.length === 0) {
+      return {
+        ok: true,
+        summary: '所选页面未包含可提取文字（如为扫描件，请先运行 pdf_ocr_pages）。',
+        sections: [],
+        pagesWithoutText: pagesRes.pagesWithoutText || [],
+        cached: false,
+      };
+    }
+
+    const focusLine = focus ? `\n本次总结重点关注：${focus}` : '';
+    const sectionSummaries = await mapWithConcurrency(sections, 4, async (sec) => {
+      const text = await completeText({
+        providerId,
+        model,
+        systemPrompt:
+          '你是严谨的文档分析助手。请用中文以精炼要点总结给定 PDF 片段，每条要点末尾务必附上页码引用标记 [[pdf:page:N]]（N 为对应页码）。不要编造原文没有的信息。',
+        userText: `请总结以下第 ${sec.startPage}–${sec.endPage} 页内容：${focusLine}\n\n${sec.text}`,
+      });
+      return {
+        startPage: sec.startPage,
+        endPage: sec.endPage,
+        summary: text,
+      };
+    });
+
+    let finalSummary: string;
+    if (sectionSummaries.length === 1 && detail !== 'brief') {
+      finalSummary = sectionSummaries[0]!.summary;
+    } else {
+      const detailHint =
+        detail === 'brief'
+          ? '输出简洁执行摘要（5–8 条核心要点 + 一句话总论）。'
+          : detail === 'detailed'
+            ? '输出结构化详尽摘要，包含核心结论、各部分关键事实/数据、风险或注意事项与行动建议。'
+            : '输出清晰的结构化摘要，包含核心结论、主要章节要点、关键数据与注意事项。';
+      const mergedInput = sectionSummaries
+        .map((s) => `### 第 ${s.startPage}–${s.endPage} 页要点\n${s.summary}`)
+        .join('\n\n');
+      finalSummary = await completeText({
+        providerId,
+        model,
+        systemPrompt: `你是资深文档编辑。请将各分段要点汇总成一份连贯的中文文档摘要，保留并整理原有的 [[pdf:page:N]] 页码引用标记，去重合并。${detailHint}`,
+        userText: `${focus ? `关注点：${focus}\n\n` : ''}${mergedInput}`,
+      });
+    }
+
+    try {
+      fs.mkdirSync(summariesDir, { recursive: true });
+      fs.writeFileSync(
+        cacheFile,
+        JSON.stringify({ summary: finalSummary, sections: sectionSummaries }, null, 2),
+        'utf8',
+      );
+      // Clean up stale summaries for the same file that belong to an older indexKey
+      const sameFilePrefix = `${pathHash}_`;
+      const keepPrefix = `${pathHash}_${indexKey}_`;
+      for (const name of fs.readdirSync(summariesDir)) {
+        if (name.startsWith(sameFilePrefix) && name.endsWith('.json') && !name.startsWith(keepPrefix)) {
+          try {
+            fs.unlinkSync(path.join(summariesDir, name));
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } catch {
+      // ignore cache write failure
+    }
+
+    return {
+      ok: true,
+      summary: finalSummary,
+      sections: sectionSummaries,
+      pagesWithoutText: pagesRes.pagesWithoutText || [],
+      cached: false,
+    };
+  },
+});
+
+// =========================================================================
+// Stage 5: Forms, Redaction, Compare, Translation, Stamp, Structure, Export, Review, Preview
+// =========================================================================
+
+registerPdfOp('form_read', {
+  mutates: () => false,
+  label: () => '读取 PDF 表单字段',
+  timeoutMs: 45_000,
+  run: async ({ filePath }) => runPdfWorker({ command: 'form_read', filePath }, 45_000),
+});
+
+registerPdfOp('form_fill', {
+  mutates: () => true,
+  label: () => '填写 PDF 表单',
+  timeoutMs: 45_000,
+  run: async ({ filePath, args }) =>
+    runPdfWorker(
+      {
+        command: 'form_fill',
+        filePath,
+        values: args.values && typeof args.values === 'object' ? args.values : {},
+      },
+      45_000,
+    ),
+});
+
+registerPdfOp('redact', {
+  mutates: (args) => args.inPlace === true && args.dryRun === false,
+  label: () => 'PDF 隐私脱敏',
+  timeoutMs: 45_000,
+  run: async ({ filePath, args }) => {
+    const outputPath =
+      typeof args.outputPath === 'string' && args.outputPath.trim()
+        ? validatePdfFilePath(args.outputPath.trim(), false)
+        : undefined;
+    return runPdfWorker(
+      {
+        command: 'redact',
+        filePath,
+        targets: Array.isArray(args.targets) ? args.targets : [],
+        dryRun: args.dryRun === undefined ? true : Boolean(args.dryRun),
+        inPlace: Boolean(args.inPlace),
+        outputPath,
+        scrubMetadata: Boolean(args.scrubMetadata),
+      },
+      45_000,
+    );
+  },
+});
+
+registerPdfOp('compare', {
+  mutates: () => false, // If annotate=true, addPdfAnnotations handles its own backup/live-apply/reload
+  label: () => '对比两份 PDF 版本',
+  timeoutMs: 120_000,
+  run: async ({ filePath, args }) => {
+    const rawOther = typeof args.otherFilePath === 'string' ? args.otherFilePath.trim() : '';
+    if (!rawOther) {
+      return { ok: false, error: '缺少旧版 PDF 路径 otherFilePath' };
+    }
+    const otherFilePath = validatePdfFilePath(rawOther, true);
+    const cmpRes = await runPdfWorker<{
+      ok: boolean;
+      changes?: Array<{
+        type: 'replace' | 'insert' | 'delete';
+        oldText: string;
+        newText: string;
+        page: number;
+        oldPage: number;
+        rects: number[][];
+      }>;
+      error?: string;
+    }>(
+      {
+        command: 'compare',
+        filePath,
+        otherFilePath,
+        startPage: typeof args.startPage === 'number' ? args.startPage : undefined,
+        endPage: typeof args.endPage === 'number' ? args.endPage : undefined,
+        maxChanges: typeof args.maxChanges === 'number' ? args.maxChanges : 200,
+      },
+      120_000,
+    );
+    if (!cmpRes.ok || args.annotate !== true) {
+      return cmpRes as unknown as Record<string, unknown>;
+    }
+
+    const annots: PdfAnnotationInput[] = [];
+    for (const ch of cmpRes.changes || []) {
+      const rects = Array.isArray(ch.rects) ? ch.rects : [];
+      if (rects.length === 0) continue;
+      if (ch.type === 'replace') {
+        const msg = `修改：「${ch.oldText}」→「${ch.newText}」`;
+        rects.forEach((r, idx) => {
+          if (r.length === 4) {
+            annots.push({
+              kind: 'highlight',
+              page: ch.page,
+              rect: r as [number, number, number, number],
+              color: '#fde047',
+              subject: '版本差异·修改',
+              comment: idx === 0 ? msg : '',
+            });
+          }
+        });
+      } else if (ch.type === 'insert') {
+        const msg = `新增：「${ch.newText}」`;
+        rects.forEach((r, idx) => {
+          if (r.length === 4) {
+            annots.push({
+              kind: 'highlight',
+              page: ch.page,
+              rect: r as [number, number, number, number],
+              color: '#86efac',
+              subject: '版本差异·新增',
+              comment: idx === 0 ? msg : '',
+            });
+          }
+        });
+      } else if (ch.type === 'delete') {
+        const firstRect = rects[0];
+        if (firstRect && firstRect.length === 4) {
+          annots.push({
+            kind: 'note',
+            page: ch.page,
+            rect: firstRect as [number, number, number, number],
+            color: '#f87171',
+            subject: '版本差异·删除',
+            comment: `删除：「${ch.oldText}」`,
+          });
+        }
+      }
+    }
+
+    let annotateResult: Record<string, unknown> | undefined;
+    if (annots.length > 0) {
+      annotateResult = await addPdfAnnotations({ filePath, annotations: annots.slice(0, 200) });
+    }
+    return {
+      ...cmpRes,
+      annotated: Boolean(annotateResult?.ok),
+      annotateResult,
+      snapshotId: annotateResult?.snapshotId,
+    };
+  },
+});
+
+function parseJsonArrayLoose(raw: string): Array<{ id: string; text: string }> | null {
+  const stripped = String(raw || '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+  try {
+    const parsed = JSON.parse(stripped) as unknown;
+    if (!Array.isArray(parsed)) return null;
+    const out: Array<{ id: string; text: string }> = [];
+    for (const item of parsed) {
+      if (item && typeof item === 'object' && 'id' in item && 'text' in item) {
+        out.push({
+          id: String((item as { id: unknown }).id),
+          text: String((item as { text: unknown }).text),
+        });
+      }
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+registerPdfOp('translate', {
+  mutates: () => false,
+  label: () => '生成翻译版/双语对照 PDF',
+  timeoutMs: 180_000,
+  run: async ({ filePath, args, providerId, model }) => {
+    const targetLang = typeof args.targetLang === 'string' && args.targetLang.trim()
+      ? args.targetLang.trim()
+      : 'zh-CN';
+    const mode = args.mode === 'bilingual' ? 'bilingual' : 'overlay';
+    const glossary = typeof args.glossary === 'string' ? args.glossary.trim() : '';
+    const sp = Math.max(1, Number(args.startPage ?? 1));
+    const epRaw = args.endPage !== undefined ? Number(args.endPage) : sp + 4;
+    const ep = Math.max(sp, Math.min(sp + 29, epRaw));
+    const pages: number[] = [];
+    for (let p = sp; p <= ep; p++) pages.push(p);
+
+    const outputPath =
+      typeof args.outputPath === 'string' && args.outputPath.trim()
+        ? validatePdfFilePath(args.outputPath.trim(), false)
+        : undefined;
+
+    const extRes = await runPdfWorker<{
+      ok: boolean;
+      blocks?: Array<{
+        id: string;
+        page: number;
+        bbox: number[];
+        text: string;
+        fontSize: number;
+        color: string;
+        fontName?: string;
+        flags?: number;
+      }>;
+      error?: string;
+    }>({ command: 'translate_extract', filePath, pages }, 45_000);
+    if (!extRes.ok) return extRes as unknown as Record<string, unknown>;
+
+    const blocks = extRes.blocks || [];
+    if (blocks.length === 0) {
+      return { ok: false, error: '所选页面未提取到需要翻译的文本块' };
+    }
+
+    // Batch blocks up to 6000 chars each
+    const batches: Array<typeof blocks> = [];
+    let curBatch: typeof blocks = [];
+    let curChars = 0;
+    for (const blk of blocks) {
+      const addLen = blk.text.length + 24;
+      if (curBatch.length > 0 && curChars + addLen > 6000) {
+        batches.push(curBatch);
+        curBatch = [blk];
+        curChars = addLen;
+      } else {
+        curBatch.push(blk);
+        curChars += addLen;
+      }
+    }
+    if (curBatch.length > 0) batches.push(curBatch);
+
+    const translations: Record<string, string> = {};
+    const sysPrompt = `你是专业文档翻译助手。请将输入 JSON 数组中的每一项 text 翻译为 ${targetLang}，严格只返回 JSON 数组 [{ "id": "...", "text": "..." }]，保留 id 不变，不要添加解释或多余文字。${glossary ? `\n术语表要求：${glossary}` : ''}`;
+
+    await mapWithConcurrency(batches, 4, async (batch) => {
+      const inputJson = JSON.stringify(batch.map((b) => ({ id: b.id, text: b.text })));
+      let parsed: Array<{ id: string; text: string }> | null = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const outText = await completeText({
+            providerId,
+            model,
+            systemPrompt: sysPrompt,
+            userText: inputJson,
+          });
+          parsed = parseJsonArrayLoose(outText);
+          if (parsed) break;
+        } catch {
+          // retry once
+        }
+      }
+      if (parsed) {
+        for (const item of parsed) {
+          translations[item.id] = item.text;
+        }
+      } else {
+        for (const b of batch) {
+          translations[b.id] = b.text;
+        }
+      }
+    });
+
+    return runPdfWorker(
+      {
+        command: 'translate_apply',
+        filePath,
+        outputPath,
+        mode,
+        blocks,
+        translations,
+      },
+      180_000,
+    );
+  },
+});
+
+registerPdfOp('stamp', {
+  mutates: () => true,
+  label: (args) => `PDF 加盖内容 (${String(args.kind || 'stamp')})`,
+  timeoutMs: 45_000,
+  run: async ({ filePath, args }) =>
+    runPdfWorker(
+      {
+        command: 'stamp',
+        filePath,
+        kind: args.kind,
+        text: args.text,
+        pages: Array.isArray(args.pages) ? args.pages.map(Number) : undefined,
+        position: args.position,
+        fontSize: args.fontSize,
+        color: args.color,
+        opacity: args.opacity,
+        rotate: args.rotate,
+        margin: args.margin,
+        batesPrefix: args.batesPrefix,
+        batesStart: args.batesStart,
+        batesDigits: args.batesDigits,
+      },
+      45_000,
+    ),
+});
+
+registerPdfOp('structure', {
+  mutates: (args) => args.action !== 'read_links',
+  label: (args) => `PDF 文档结构操作 (${String(args.action || '')})`,
+  timeoutMs: 45_000,
+  run: async ({ filePath, args }) =>
+    runPdfWorker(
+      {
+        command: 'structure',
+        filePath,
+        action: args.action,
+        toc: args.toc,
+        startPage: args.startPage,
+        endPage: args.endPage,
+        page: args.page,
+        rect: args.rect,
+        searchText: args.searchText,
+        uri: args.uri,
+        targetPage: args.targetPage,
+        metadata: args.metadata,
+      },
+      45_000,
+    ),
+});
+
+registerPdfOp('export', {
+  mutates: () => false,
+  label: (args) => `PDF 导出 (${String(args.action || '')})`,
+  timeoutMs: 180_000,
+  run: async ({ filePath, args }) => {
+    const action = String(args.action || '').trim().toLowerCase();
+    const rawOut = typeof args.outputPath === 'string' && args.outputPath.trim() ? args.outputPath.trim() : '';
+    let validatedOut: string | undefined;
+    if (rawOut) {
+      const resolvedOut = path.resolve(rawOut);
+      if (action === 'compress') {
+        validatedOut = validatePdfFilePath(resolvedOut, false);
+      } else if (action === 'to_markdown' && path.extname(resolvedOut).toLowerCase() !== '.md') {
+        return { ok: false, error: 'to_markdown 输出文件需以 .md 结尾' };
+      } else if (action === 'to_docx' && path.extname(resolvedOut).toLowerCase() !== '.docx') {
+        return { ok: false, error: 'to_docx 输出文件需以 .docx 结尾' };
+      } else {
+        validatedOut = resolvedOut;
+      }
+    }
+    return runPdfWorker(
+      {
+        command: 'export',
+        filePath,
+        action,
+        pages: Array.isArray(args.pages) ? args.pages.map(Number) : undefined,
+        minSize: args.minSize,
+        outputDir: typeof args.outputDir === 'string' ? args.outputDir : undefined,
+        outputPath: validatedOut,
+        imageDpi: args.imageDpi,
+        jpegQuality: args.jpegQuality,
+      },
+      180_000,
+    );
+  },
+});
+
+registerPdfOp('review', {
+  mutates: (args) => args.action !== 'summary',
+  label: (args) => `PDF 审阅流 (${String(args.action || 'summary')})`,
+  timeoutMs: 45_000,
+  run: async ({ filePath, args }) =>
+    runPdfWorker(
+      {
+        command: 'review',
+        filePath,
+        action: args.action || 'summary',
+        annotId: args.annotId,
+        text: args.text,
+        status: args.status,
+        author: getCurrentPdfAuthorName(),
+      },
+      45_000,
+    ),
+});
+
+registerPdfOp('preview_edit', {
+  mutates: () => false,
+  label: () => '预览 PDF 正文修改效果',
+  timeoutMs: 45_000,
+  run: async ({ filePath, args }) =>
+    runPdfWorker(
+      {
+        command: 'edit_body_text',
+        filePath,
+        edits: Array.isArray(args.edits) ? args.edits : [],
+        dryRun: true,
+      },
+      45_000,
+    ),
+});

@@ -490,7 +490,7 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
       if (opts.signal.aborted) return;
 
       const def = toolMap.get(call.name);
-      const category = def?.category || 'write';
+      const category = opts.adapter.classifyToolCall?.(call) ?? def?.category ?? 'write';
       const preview = isCommonTool(call.name)
         ? describeCommonTool(call)
         : call.name.startsWith('mcp__')

@@ -17,16 +17,19 @@ import {
   getPdfOutlineApi,
   getPdfStatusApi,
   insertPdfImageApi,
+  listPdfSnapshotsApi,
   managePdfPagesApi,
   navigatePdfPageApi,
   readPdfAnnotationsApi,
   readPdfPagesApi,
   renderPdfPageApi,
   restorePdfSnapshotApi,
+  runPdfOpApi,
   searchPdfTextApi,
   undoPdfAnnotationsApi,
   type PdfAnnotationInput,
   type PdfBodyTextEditInput,
+  type PdfManagePagesAction,
 } from '../../core/api';
 import { stripDataUrlPrefix } from '../../core/imageTrim';
 import type {
@@ -172,6 +175,11 @@ const PDF_TOOLS: ToolDefinition[] = [
                 items: { type: 'number' },
                 description: '可选：[x0, y0, x1, y1] pt 坐标框',
               },
+              anchorRect: {
+                type: 'array',
+                items: { type: 'number' },
+                description: '可选：划词锚点 [x0, y0, x1, y1]，用于在同页多处重复文本中精确选中目标',
+              },
             },
             required: ['kind', 'page'],
           },
@@ -232,6 +240,11 @@ const PDF_TOOLS: ToolDefinition[] = [
                 type: 'array',
                 items: { type: 'number' },
                 description: '可选：[x0, y0, x1, y1] pt 精确矩形坐标',
+              },
+              anchorRect: {
+                type: 'array',
+                items: { type: 'number' },
+                description: '可选：划词锚点 [x0, y0, x1, y1]，用于在同页多处重复文本中精确选中目标',
               },
               position: {
                 type: 'string',
@@ -335,7 +348,7 @@ const PDF_TOOLS: ToolDefinition[] = [
   {
     name: 'pdf_manage_pages',
     description:
-      '执行 PDF 页面级管理操作：rotate（旋转 90/180/270 度）、delete_pages（删除指定页）、extract_pages（提取指定页另存新 PDF）、save_copy（另存副本）。原地修改自动备份快照并支持撤销。',
+      '执行 PDF 页面级管理操作：rotate（旋转 90/180/270 度）、delete_pages（删除指定页）、extract_pages（提取指定页另存新 PDF）、save_copy（另存副本）、insert_blank（插入空白页）、reorder（按排列重排页序）、merge（合并另一 PDF）、split（按页码区间拆分到目录）、crop（裁边）、set_page_labels（设置页码标签）。原地修改自动备份快照并支持撤销。',
     category: 'write',
     host: 'pdf',
     parameters: {
@@ -343,7 +356,18 @@ const PDF_TOOLS: ToolDefinition[] = [
       properties: {
         action: {
           type: 'string',
-          enum: ['rotate', 'delete_pages', 'extract_pages', 'save_copy'],
+          enum: [
+            'rotate',
+            'delete_pages',
+            'extract_pages',
+            'save_copy',
+            'insert_blank',
+            'reorder',
+            'merge',
+            'split',
+            'crop',
+            'set_page_labels',
+          ],
           description: '操作类型',
         },
         pages: {
@@ -353,12 +377,352 @@ const PDF_TOOLS: ToolDefinition[] = [
         },
         angle: { type: 'integer', description: 'rotate 旋转角度（90 / 180 / 270）' },
         outputPath: { type: 'string', description: '可选：extract_pages / save_copy 输出文件绝对路径' },
+        afterPage: { type: 'integer', description: 'insert_blank / merge 插入位置（0 表示开头）' },
+        count: { type: 'integer', description: 'insert_blank 插入空白页数量（默认 1）' },
+        newOrder: { type: 'array', items: { type: 'integer' }, description: 'reorder 完整页码排列（1-based）' },
+        sourcePath: { type: 'string', description: 'merge 待合并的外部 PDF 绝对路径' },
+        sourcePages: { type: 'array', items: { type: 'integer' }, description: 'merge 可选：仅合并源文件的指定页码' },
+        ranges: {
+          type: 'array',
+          items: { type: 'array', items: { type: 'integer' } },
+          description: 'split 页码区间列表，如 [[1,3],[4,6]]',
+        },
+        outputDir: { type: 'string', description: 'split 已存在的输出目录绝对路径' },
+        margins: {
+          type: 'object',
+          properties: {
+            top: { type: 'number' },
+            right: { type: 'number' },
+            bottom: { type: 'number' },
+            left: { type: 'number' },
+          },
+          description: 'crop 四边裁剪值（pt）',
+        },
+        labels: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              startpage: { type: 'integer' },
+              prefix: { type: 'string' },
+              style: { type: 'string' },
+              firstpagenum: { type: 'integer' },
+            },
+          },
+          description: 'set_page_labels 页码标签配置列表',
+        },
         filePath: { type: 'string', description: '可选：指定 PDF 路径' },
       },
       required: ['action'],
     },
   },
+  // Stage 3–5 Advanced PDF Tools
+  {
+    name: 'pdf_query_doc',
+    description:
+      '【长文档检索】基于 BM25 分块索引快速检索整份 PDF（首次自动构建并缓存索引），返回相关度最高的片段与页码。长文档请优先使用本工具，不要逐页盲读。',
+    category: 'read',
+    host: 'pdf',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '检索关键词或问题短语（支持中英文）' },
+        topK: { type: 'integer', description: '返回片段数（默认 8，上限 20）' },
+        startPage: { type: 'integer', description: '可选：起始页码（1-based）' },
+        endPage: { type: 'integer', description: '可选：结束页码（1-based）' },
+        filePath: { type: 'string', description: '可选：指定 PDF 路径' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'pdf_summarize_doc',
+    description:
+      '【长文档分段总结】并发总结整份 PDF 或指定页范围并汇总成结构化摘要（保留 [[pdf:page:N]] 引用），自动缓存结果。',
+    category: 'read',
+    host: 'pdf',
+    parameters: {
+      type: 'object',
+      properties: {
+        focus: { type: 'string', description: '可选：关注重点（如风险、财务数据、实验结论）' },
+        detail: {
+          type: 'string',
+          enum: ['brief', 'standard', 'detailed'],
+          description: '详略度（默认 standard）',
+        },
+        startPage: { type: 'integer', description: '可选：起始页码（1-based）' },
+        endPage: { type: 'integer', description: '可选：结束页码（1-based）' },
+        force: { type: 'boolean', description: '是否忽略缓存重新生成' },
+        filePath: { type: 'string', description: '可选：指定 PDF 路径' },
+      },
+    },
+  },
+  {
+    name: 'pdf_ocr_pages',
+    description:
+      '【扫描件 OCR】使用本机 Windows.Media.Ocr 识别无文字层的扫描页（单次最多 20 页，无需安装 Tesseract）。可选 writeTextLayer: true 写入不可见可搜索文字层（自动备份可撤销）。',
+    category: 'write',
+    host: 'pdf',
+    parameters: {
+      type: 'object',
+      properties: {
+        pages: { type: 'array', items: { type: 'integer' }, description: '可选：指定页码列表（1-based）；省略则自动识别前 20 个空白文字页' },
+        dpi: { type: 'integer', description: '可选：渲染清晰度 DPI（默认 220）' },
+        language: { type: 'string', description: '可选：auto（默认）/ zh-Hans-CN / en-US' },
+        writeTextLayer: { type: 'boolean', description: '是否将识别结果写入不可见文字层以支持检索与批注（默认 false）' },
+        force: { type: 'boolean', description: '是否强制识别已有文字层的页面' },
+        filePath: { type: 'string', description: '可选：指定 PDF 路径' },
+      },
+    },
+  },
+  {
+    name: 'pdf_preview_body_edit',
+    description:
+      '【修改前预览】在不改动原 PDF 文件的前提下，模拟执行 pdf_edit_body_text 并返回修改前/后局部对比 PNG 预览图。正式修改正文前建议先调用。',
+    category: 'read',
+    host: 'pdf',
+    parameters: {
+      type: 'object',
+      properties: {
+        edits: {
+          type: 'array',
+          description: '与 pdf_edit_body_text 相同的修改列表',
+          items: { type: 'object' },
+        },
+        filePath: { type: 'string', description: '可选：指定 PDF 路径' },
+      },
+      required: ['edits'],
+    },
+  },
+  {
+    name: 'pdf_form_read',
+    description: '读取当前 PDF 中全部可填写表单字段（名称、类型、当前值、可选项、页码、坐标与是否只读）。',
+    category: 'read',
+    host: 'pdf',
+    parameters: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string', description: '可选：指定 PDF 路径' },
+      },
+    },
+  },
+  {
+    name: 'pdf_form_fill',
+    description: '批量填写 PDF 表单字段（文本、复选框、单选框、下拉/列表框），自动备份快照并支持撤销。',
+    category: 'write',
+    host: 'pdf',
+    parameters: {
+      type: 'object',
+      properties: {
+        values: { type: 'object', description: '字段名到值的映射对象，如 {"FullName": "张三", "Agree": true}' },
+        filePath: { type: 'string', description: '可选：指定 PDF 路径' },
+      },
+      required: ['values'],
+    },
+  },
+  {
+    name: 'pdf_redact',
+    description:
+      '【真实隐私脱敏】按关键词、预置规则（phone_cn / id_cn / email / bank_card）、正则或矩形坐标彻底移除底层文本/像素（不只是遮挡）。默认 dryRun: true 仅预览掩码命中，默认 inPlace: false 另存脱敏副本。',
+    category: 'write',
+    host: 'pdf',
+    parameters: {
+      type: 'object',
+      properties: {
+        targets: {
+          type: 'array',
+          description: '脱敏目标列表',
+          items: {
+            type: 'object',
+            properties: {
+              page: { type: 'integer', description: '可选：限定页码（1-based）' },
+              searchText: { type: 'string', description: '精确关键词' },
+              preset: { type: 'string', enum: ['phone_cn', 'id_cn', 'email', 'bank_card'], description: '预置敏感信息正则' },
+              regex: { type: 'string', description: '自定义正则' },
+              rect: { type: 'array', items: { type: 'number' }, description: '精确矩形坐标 [x0,y0,x1,y1]' },
+            },
+          },
+        },
+        dryRun: { type: 'boolean', description: '默认 true：仅预览掩码命中不写入文件' },
+        inPlace: { type: 'boolean', description: '默认 false：另存为 _脱敏.pdf；true 则原地脱敏（自动备份）' },
+        outputPath: { type: 'string', description: '可选：另存输出路径' },
+        scrubMetadata: { type: 'boolean', description: '可选：是否同时清理元数据与隐藏文本' },
+        filePath: { type: 'string', description: '可选：指定 PDF 路径' },
+      },
+      required: ['targets'],
+    },
+  },
+  {
+    name: 'pdf_compare',
+    description:
+      '对比当前 PDF（新版）与指定旧版 PDF 的文本差异（修改/新增/删除）。可选 annotate: true 将差异高亮与删除便签写入当前文档。',
+    category: 'write',
+    host: 'pdf',
+    parameters: {
+      type: 'object',
+      properties: {
+        otherFilePath: { type: 'string', description: '旧版 PDF 文件绝对路径' },
+        startPage: { type: 'integer', description: '可选：起始页码（1-based）' },
+        endPage: { type: 'integer', description: '可选：结束页码（1-based）' },
+        annotate: { type: 'boolean', description: '可选：是否自动将差异写入当前 PDF 批注（默认 false）' },
+        maxChanges: { type: 'integer', description: '可选：最多返回变更数（默认 200）' },
+        filePath: { type: 'string', description: '可选：指定新版 PDF 路径' },
+      },
+      required: ['otherFilePath'],
+    },
+  },
+  {
+    name: 'pdf_translate',
+    description:
+      '【PDF 翻译】提取指定页水平正文块（自动跳过旋转斜向水印与竖排边栏文字）并并发翻译，另存为覆盖译文版（overlay，_译文.pdf）或双语对照版（bilingual，_双语.pdf），绝不修改原文件。单次最多 30 页；如需同时翻译并加盖新水印，建议先翻译再对输出文件加盖水印。',
+    category: 'write',
+    host: 'pdf',
+    parameters: {
+      type: 'object',
+      properties: {
+        targetLang: { type: 'string', description: '目标语言（默认 zh-CN）' },
+        mode: { type: 'string', enum: ['overlay', 'bilingual'], description: '输出模式（默认 overlay）' },
+        startPage: { type: 'integer', description: '起始页码（1-based，默认 1）' },
+        endPage: { type: 'integer', description: '结束页码（1-based，单次最多 30 页）' },
+        glossary: { type: 'string', description: '可选：术语表约束' },
+        outputPath: { type: 'string', description: '可选：输出 PDF 绝对路径' },
+        filePath: { type: 'string', description: '可选：指定源 PDF 路径' },
+      },
+    },
+  },
+  {
+    name: 'pdf_stamp',
+    description:
+      '向 PDF 页面加盖页眉（header）、页脚（footer）、页码（page_number）、水印（watermark）或 Bates 编号（bates），模板支持 {page}/{total}/{bates}。自动备份可撤销。',
+    category: 'write',
+    host: 'pdf',
+    parameters: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['header', 'footer', 'page_number', 'watermark', 'bates'] },
+        text: { type: 'string', description: '文字模板，支持 {page} / {total} / {bates}' },
+        pages: { type: 'array', items: { type: 'integer' }, description: '可选：限定页码列表' },
+        position: { type: 'string', description: '可选：left / center / right' },
+        fontSize: { type: 'number' },
+        color: { type: 'string', description: '十六进制颜色' },
+        opacity: { type: 'number', description: '透明度 (0.05–1.0)' },
+        rotate: { type: 'number', description: '旋转角度（水印默认 -35）' },
+        margin: { type: 'number', description: '页边距 pt（默认 24）' },
+        batesPrefix: { type: 'string' },
+        batesStart: { type: 'integer' },
+        batesDigits: { type: 'integer' },
+        filePath: { type: 'string', description: '可选：指定 PDF 路径' },
+      },
+      required: ['kind'],
+    },
+  },
+  {
+    name: 'pdf_structure',
+    description:
+      '管理 PDF 结构：set_toc（写入书签目录）、read_links（读取超链接）、add_link（添加外部 URL 或内部跳转链接）、set_metadata（合并更新标题/作者/关键词等元数据）。',
+    category: 'write',
+    host: 'pdf',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['set_toc', 'read_links', 'add_link', 'set_metadata'] },
+        toc: { type: 'array', description: 'set_toc: [[level, title, page], ...]' },
+        startPage: { type: 'integer' },
+        endPage: { type: 'integer' },
+        page: { type: 'integer' },
+        rect: { type: 'array', items: { type: 'number' } },
+        searchText: { type: 'string' },
+        uri: { type: 'string' },
+        targetPage: { type: 'integer' },
+        metadata: { type: 'object', description: 'set_metadata: {title, author, subject, keywords, creator, producer}' },
+        filePath: { type: 'string', description: '可选：指定 PDF 路径' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'pdf_export',
+    description:
+      'PDF 导出与优化（另存新文件）：extract_images（提取内嵌图片为 PNG）、to_markdown（转为 Markdown）、to_docx（需本机安装 pdf2docx）、compress（压缩优化体积）。',
+    category: 'write',
+    host: 'pdf',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['extract_images', 'to_markdown', 'to_docx', 'compress'] },
+        pages: { type: 'array', items: { type: 'integer' } },
+        minSize: { type: 'integer', description: 'extract_images 最小宽高像素（默认 64）' },
+        outputDir: { type: 'string', description: 'extract_images 输出目录' },
+        outputPath: { type: 'string', description: 'to_markdown / to_docx / compress 输出路径' },
+        imageDpi: { type: 'integer', description: 'compress 图片目标 DPI（默认 150）' },
+        jpegQuality: { type: 'integer', description: 'compress JPEG 质量（默认 75）' },
+        filePath: { type: 'string', description: '可选：指定 PDF 路径' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'pdf_review_annotations',
+    description:
+      '审阅流管理：summary（汇总全部批注、回复及状态为平面表格，可继续推送工作区）、reply（回复指定批注）、set_status（设置 Accepted/Rejected/Cancelled/Completed/None 状态）。',
+    category: 'write',
+    host: 'pdf',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['summary', 'reply', 'set_status'] },
+        annotId: { type: 'string', description: 'reply / set_status 目标批注 ID' },
+        text: { type: 'string', description: 'reply 回复内容' },
+        status: { type: 'string', enum: ['Accepted', 'Rejected', 'Cancelled', 'Completed', 'None'] },
+        filePath: { type: 'string', description: '可选：指定 PDF 路径' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'pdf_list_snapshots',
+    description: '列出当前 PDF 的本机历史备份快照列表（snapshotId、描述、时间、大小）。',
+    category: 'read',
+    host: 'pdf',
+    parameters: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string', description: '可选：指定 PDF 路径' },
+      },
+    },
+  },
+  {
+    name: 'pdf_restore_snapshot',
+    description: '将当前 PDF 恢复到指定历史快照（恢复前会自动备份当前版本并支持撤销）。',
+    category: 'write',
+    host: 'pdf',
+    parameters: {
+      type: 'object',
+      properties: {
+        snapshotId: { type: 'string', description: '要恢复的快照 ID' },
+      },
+      required: ['snapshotId'],
+    },
+  },
 ];
+
+const UNDO_STORAGE_KEY = 'gemini-office.pdf.undoStack.v1';
+
+const ADVANCED_TOOL_OPS: Record<string, { op: string; undoLabel: (args: Record<string, unknown>) => string }> = {
+  pdf_query_doc: { op: 'query', undoLabel: () => '检索 PDF 文档' },
+  pdf_summarize_doc: { op: 'summarize', undoLabel: () => '总结 PDF 文档' },
+  pdf_ocr_pages: { op: 'ocr', undoLabel: () => 'OCR 写入文字层' },
+  pdf_preview_body_edit: { op: 'preview_edit', undoLabel: () => '预览正文修改' },
+  pdf_form_read: { op: 'form_read', undoLabel: () => '读取表单' },
+  pdf_form_fill: { op: 'form_fill', undoLabel: () => '填写 PDF 表单' },
+  pdf_redact: { op: 'redact', undoLabel: () => '隐私脱敏' },
+  pdf_compare: { op: 'compare', undoLabel: () => '写入版本对比批注' },
+  pdf_translate: { op: 'translate', undoLabel: () => '翻译 PDF' },
+  pdf_stamp: { op: 'stamp', undoLabel: (a) => `加盖内容 (${String(a.kind || 'stamp')})` },
+  pdf_structure: { op: 'structure', undoLabel: (a) => `结构修改 (${String(a.action || '')})` },
+  pdf_export: { op: 'export', undoLabel: (a) => `导出 (${String(a.action || '')})` },
+  pdf_review_annotations: { op: 'review', undoLabel: (a) => `审阅批注 (${String(a.action || '')})` },
+};
 
 export class PdfHostAdapter implements HostAdapter {
   readonly host = 'pdf' as const;
@@ -366,6 +730,71 @@ export class PdfHostAdapter implements HostAdapter {
 
   private undoStack: PdfUndoEntry[] = [];
   private lastKnownFilePath: string | undefined;
+
+  constructor() {
+    this.loadUndoStack();
+  }
+
+  private loadUndoStack(): void {
+    try {
+      const raw = window.localStorage.getItem(UNDO_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) {
+        this.undoStack = parsed
+          .filter(
+            (item): item is PdfUndoEntry =>
+              Boolean(item && typeof item === 'object' && typeof (item as PdfUndoEntry).snapshotId === 'string'),
+          )
+          .slice(-40);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  private saveUndoStack(): void {
+    try {
+      window.localStorage.setItem(UNDO_STORAGE_KEY, JSON.stringify(this.undoStack.slice(-40)));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  private matchesActiveFile(entryFilePath?: string): boolean {
+    if (!this.lastKnownFilePath || !entryFilePath) return true;
+    const norm = (p: string) => p.trim().replace(/\//g, '\\').toLowerCase();
+    return norm(entryFilePath) === norm(this.lastKnownFilePath);
+  }
+
+  private checkPasswordRequired(
+    res: Record<string, unknown>,
+    call: ToolCallRequest,
+  ): ToolCallResult | null {
+    if (res.needsPassword === true) {
+      const fp =
+        typeof res.filePath === 'string' && res.filePath.trim()
+          ? res.filePath
+          : this.lastKnownFilePath;
+      try {
+        window.dispatchEvent(
+          new CustomEvent('gemini-office:pdf-password-required', {
+            detail: { filePath: fp },
+          }),
+        );
+      } catch {
+        // ignore outside browser
+      }
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error:
+          '该 PDF 需要打开密码，已在侧边栏弹出密码输入框。请提示用户输入后重试，切勿在对话中索要或复述密码。',
+      };
+    }
+    return null;
+  }
 
   async detectCapabilities(): Promise<string[]> {
     const caps = ['PdfAnnotations', 'PdfBodyEdit', 'PdfTables', 'PdfRender', 'SharedWorkspace'];
@@ -402,23 +831,45 @@ export class PdfHostAdapter implements HostAdapter {
       const docName = active.fileName || active.title || '当前 PDF';
       const curPage = active.currentPage || 1;
       const total = active.pageCount || '?';
-      const badge = `${docName} · 第 ${curPage}/${total} 页`;
+      const badge = `${docName} · 第 ${curPage}/${total} 页${active.needsPassword ? ' · 🔒需密码' : ''}`;
       const lines = [
-        `当前 Adobe Acrobat 打开文档：${docName}`,
+        `当前 Adobe Acrobat 打开文档：${docName}${active.pinned ? '（手动固定文件模式）' : ''}`,
         active.filePath ? `磁盘路径：${active.filePath}` : '磁盘路径：未能解析（请确保文件已保存在本机磁盘）',
         `总页数：${total}，当前所在页：第 ${curPage} 页`,
-        active.dirty ? '注意：Acrobat 中有未保存修改（写入工具会先自动保存再安全重载）' : '',
+        active.needsPassword
+          ? '注意：该 PDF 已加密且尚未解锁，请先点击侧边栏「输入密码」解锁后再执行读取或编辑。'
+          : '',
+        active.pinned
+          ? '注意：当前为手动固定文件模式（不依赖 Acrobat），写入会直接修改磁盘文件；若文件正被其他阅读器占用，写入可能失败。'
+          : active.dirty
+            ? '注意：Acrobat 中有未保存修改（写入工具会先自动保存再安全重载）'
+            : '',
         status?.ok
           ? `PDF 引擎：PyMuPDF ${status.pymupdfVersion || ''} 就绪`
           : `PDF 引擎异常：${status?.error || '未探测到 PyMuPDF'}`,
         pdfSelection
           ? `最近划词选区（${pdfSelection.label || pdfSelection.source || 'PDF'}）：\n"""\n${pdfSelection.text!.slice(0, 600)}\n"""`
           : '',
+        pdfSelection?.pdfAnchor
+          ? `划词位置：第 ${pdfSelection.pdfAnchor.page} 页${
+              pdfSelection.pdfAnchor.rect
+                ? `，anchorRect=[${pdfSelection.pdfAnchor.rect.join(', ')}]（调用 pdf_add_annotations / pdf_edit_body_text 时传 page + searchText + anchorRect 可精确命中同页重复文字）`
+                : ''
+            }`
+          : '',
       ].filter(Boolean);
       return {
-        badge,
+        badge: active.pinned
+          ? `📌 ${docName}${active.needsPassword ? ' · 🔒需密码' : ''}`
+          : badge,
         promptContext: lines.join('\n'),
         selectionText: pdfSelection?.text,
+        pdfState: {
+          hasDoc: true,
+          pinned: Boolean(active.pinned),
+          filePath: active.filePath,
+          needsPassword: Boolean(active.needsPassword),
+        },
       };
     }
 
@@ -428,12 +879,16 @@ export class PdfHostAdapter implements HostAdapter {
     return {
       badge: hint,
       promptContext: [
-        `${hint}。请提示用户在 Adobe Acrobat 中打开目标 PDF 文档后再执行读取、批注或正文编辑。`,
+        `${hint}。请提示用户在 Adobe Acrobat 中打开目标 PDF 文档，或在侧边栏点击「选择 PDF 文件…」进入固定文件模式后再执行操作。`,
         pdfSelection?.text ? `最近捕获的 PDF 划词：\n${pdfSelection.text.slice(0, 600)}` : '',
       ]
         .filter(Boolean)
         .join('\n'),
       selectionText: pdfSelection?.text,
+      pdfState: {
+        hasDoc: false,
+        pinned: false,
+      },
     };
   }
 
@@ -446,11 +901,39 @@ export class PdfHostAdapter implements HostAdapter {
       '- 所有写入操作均已自动备份二进制快照，支持单步撤销或整轮回滚；写入期间 Hub 会自动安全重载 Acrobat 并跳回原页码。',
       '- 若需跨应用复用 PDF 表格或摘要，可先用 `pdf_extract_tables` 提取表格，再调用 `workspace_push_artifact` 推送至共享工作区。',
       '- 对于扫描版或含复杂公式/图表的页面，优先调用 `pdf_render_page` 进行视觉识别分析。',
+      '- 长文档请优先使用 `pdf_query_doc`（BM25 检索）和 `pdf_summarize_doc`（分段并发总结），避免逐页读取塞满上下文。',
+      '- 若检测到无文字层的扫描页，主动提议使用 `pdf_ocr_pages`；需要后续检索或批注时建议开启 `writeTextLayer: true`。',
+      '- 正式修改正文前可先调用 `pdf_preview_body_edit` 查看修改前/后对比预览图。',
+      '- 隐私脱敏（`pdf_redact`）默认先 `dryRun: true` 预览掩码清单，正式执行默认 `inPlace: false` 另存脱敏副本并提醒原文件与快照仍含敏感内容。',
+      '- `pdf_translate` 会自动跳过旋转水印并保留原文件；若用户同时需要翻译和添加新水印/页眉页脚，请先执行 `pdf_translate`，再对输出文件调用 `pdf_stamp`。',
+      '- 引用原文时优先使用 `[[pdf:page:N:原文精确短语|标签]]`，短语从原文逐字摘取 6–30 字，且不要跨行。',
+      '- 若上下文提供了 `anchorRect`，调用 `pdf_add_annotations` / `pdf_edit_body_text` 时一并传入以精确定位同页重复文字。',
     ].join('\n');
   }
 
   getTools(): ToolDefinition[] {
     return PDF_TOOLS;
+  }
+
+  classifyToolCall(call: ToolCallRequest): 'read' | 'write' {
+    const a = call.args || {};
+    if (call.name === 'pdf_redact') {
+      return a.dryRun !== false ? 'read' : 'write';
+    }
+    if (call.name === 'pdf_compare') {
+      return a.annotate !== true ? 'read' : 'write';
+    }
+    if (call.name === 'pdf_review_annotations') {
+      return !a.action || a.action === 'summary' ? 'read' : 'write';
+    }
+    if (call.name === 'pdf_structure') {
+      return a.action === 'read_links' ? 'read' : 'write';
+    }
+    if (call.name === 'pdf_ocr_pages') {
+      return a.writeTextLayer !== true ? 'read' : 'write';
+    }
+    const def = PDF_TOOLS.find((t) => t.name === call.name);
+    return def?.category ?? 'write';
   }
 
   describeActionPreview(call: ToolCallRequest): string {
@@ -475,6 +958,34 @@ export class PdfHostAdapter implements HostAdapter {
           : `向 PDF 第 ${Number(a.page ?? 1)} 页插入图片`;
       case 'pdf_manage_pages':
         return `执行 PDF 页面操作：${String(a.action || '')}`;
+      case 'pdf_ocr_pages':
+        return a.writeTextLayer === true
+          ? '对扫描页执行 OCR 并写入可搜索隐藏文字层（自动备份可撤销）'
+          : '对扫描页执行 OCR 识别（仅缓存文本）';
+      case 'pdf_form_fill':
+        return '批量填写 PDF 表单字段（自动备份可撤销）';
+      case 'pdf_redact':
+        return a.dryRun === false
+          ? a.inPlace === true
+            ? '对当前 PDF 执行原地真脱敏（高危，自动备份）'
+            : '对 PDF 执行真脱敏并另存副本'
+          : '扫描并预览 PDF 敏感信息脱敏清单（dryRun）';
+      case 'pdf_compare':
+        return a.annotate === true
+          ? '对比新旧 PDF 差异并写入批注（自动备份可撤销）'
+          : '对比新旧两版 PDF 文本差异';
+      case 'pdf_translate':
+        return `将 PDF 翻译并另存为${a.mode === 'bilingual' ? '双语对照' : '译文'}副本`;
+      case 'pdf_stamp':
+        return `向 PDF 加盖内容：${String(a.kind || 'stamp')}（自动备份可撤销）`;
+      case 'pdf_structure':
+        return `执行 PDF 结构操作：${String(a.action || '')}`;
+      case 'pdf_export':
+        return `执行 PDF 导出/压缩：${String(a.action || '')}`;
+      case 'pdf_review_annotations':
+        return `执行 PDF 批注审阅操作：${String(a.action || 'summary')}`;
+      case 'pdf_restore_snapshot':
+        return `将 PDF 恢复至快照 ${String(a.snapshotId || '')}（恢复前自动备份当前版本）`;
       default:
         return call.name;
     }
@@ -496,7 +1007,12 @@ export class PdfHostAdapter implements HostAdapter {
       if (this.undoStack.length > 40) {
         this.undoStack.shift();
       }
+      this.saveUndoStack();
     }
+  }
+
+  recordExternalSnapshot(snapshotId: string, label: string, filePath?: string): void {
+    this.pushUndo(snapshotId, label, filePath);
   }
 
   async executeTool(
@@ -509,6 +1025,8 @@ export class PdfHostAdapter implements HostAdapter {
         const res = await getPdfOutlineApi(
           typeof a.filePath === 'string' ? a.filePath : undefined,
         );
+        const pwErr = this.checkPasswordRequired(res as Record<string, unknown>, call);
+        if (pwErr) return pwErr;
         if (res.ok && typeof res.filePath === 'string') {
           this.lastKnownFilePath = res.filePath;
         }
@@ -531,6 +1049,8 @@ export class PdfHostAdapter implements HostAdapter {
           endPage: typeof a.endPage === 'number' ? a.endPage : undefined,
           includeBlocks: Boolean(a.includeBlocks),
         });
+        const pwErr = this.checkPasswordRequired(res as Record<string, unknown>, call);
+        if (pwErr) return pwErr;
         return {
           callId: call.id,
           name: call.name,
@@ -551,6 +1071,8 @@ export class PdfHostAdapter implements HostAdapter {
           endPage: typeof a.endPage === 'number' ? a.endPage : undefined,
           maxMatches: typeof a.maxMatches === 'number' ? a.maxMatches : 30,
         });
+        const pwErr = this.checkPasswordRequired(res as Record<string, unknown>, call);
+        if (pwErr) return pwErr;
         return {
           callId: call.id,
           name: call.name,
@@ -570,6 +1092,8 @@ export class PdfHostAdapter implements HostAdapter {
           endPage: typeof a.endPage === 'number' ? a.endPage : undefined,
           author: typeof a.author === 'string' ? a.author : undefined,
         });
+        const pwErr = this.checkPasswordRequired(res as Record<string, unknown>, call);
+        if (pwErr) return pwErr;
         return {
           callId: call.id,
           name: call.name,
@@ -588,6 +1112,8 @@ export class PdfHostAdapter implements HostAdapter {
           filePath: typeof a.filePath === 'string' ? a.filePath : undefined,
           annotations,
         });
+        const pwErr = this.checkPasswordRequired(res as Record<string, unknown>, call);
+        if (pwErr) return pwErr;
         if (res.ok) {
           const liveAnnotIds =
             res.live === true && Array.isArray(res.addedIds)
@@ -626,6 +1152,8 @@ export class PdfHostAdapter implements HostAdapter {
           page: typeof a.page === 'number' ? a.page : undefined,
           author: typeof a.author === 'string' ? a.author : undefined,
         });
+        const pwErr = this.checkPasswordRequired(res as Record<string, unknown>, call);
+        if (pwErr) return pwErr;
         if (res.ok && Number(res.deletedCount || 0) > 0) {
           this.pushUndo(
             res.snapshotId,
@@ -649,6 +1177,8 @@ export class PdfHostAdapter implements HostAdapter {
           filePath: typeof a.filePath === 'string' ? a.filePath : undefined,
           edits,
         });
+        const pwErr = this.checkPasswordRequired(res as Record<string, unknown>, call);
+        if (pwErr) return pwErr;
         if (res.ok) {
           this.pushUndo(
             res.snapshotId,
@@ -700,6 +1230,8 @@ export class PdfHostAdapter implements HostAdapter {
               ? (a.cropNormalized as { x: number; y: number; w: number; h: number })
               : undefined,
         });
+        const pwErr = this.checkPasswordRequired(res as Record<string, unknown>, call);
+        if (pwErr) return pwErr;
         if (!res.ok) {
           return {
             callId: call.id,
@@ -737,6 +1269,8 @@ export class PdfHostAdapter implements HostAdapter {
           startPage: typeof a.startPage === 'number' ? a.startPage : 1,
           endPage: typeof a.endPage === 'number' ? a.endPage : undefined,
         });
+        const pwErr = this.checkPasswordRequired(res as Record<string, unknown>, call);
+        if (pwErr) return pwErr;
         return {
           callId: call.id,
           name: call.name,
@@ -782,6 +1316,8 @@ export class PdfHostAdapter implements HostAdapter {
           mimeType: image.mimeType || 'image/png',
           rect: Array.isArray(a.rect) && a.rect.length === 4 ? (a.rect as [number, number, number, number]) : undefined,
         });
+        const pwErr = this.checkPasswordRequired(res as Record<string, unknown>, call);
+        if (pwErr) return pwErr;
         if (res.ok) {
           execContext?.markImageInserted(image.id);
           this.pushUndo(res.snapshotId, `插入图片到第 ${String(res.page ?? 1)} 页`, res.filePath);
@@ -799,18 +1335,30 @@ export class PdfHostAdapter implements HostAdapter {
       }
 
       if (call.name === 'pdf_manage_pages') {
-        const action = String(a.action || '') as
-          | 'rotate'
-          | 'delete_pages'
-          | 'extract_pages'
-          | 'save_copy';
+        const action = String(a.action || '') as PdfManagePagesAction;
         const res = await managePdfPagesApi({
           filePath: typeof a.filePath === 'string' ? a.filePath : undefined,
           action,
           pages: Array.isArray(a.pages) ? a.pages.map(Number) : undefined,
           angle: typeof a.angle === 'number' ? a.angle : undefined,
           outputPath: typeof a.outputPath === 'string' ? a.outputPath : undefined,
+          afterPage: typeof a.afterPage === 'number' ? a.afterPage : undefined,
+          count: typeof a.count === 'number' ? a.count : undefined,
+          newOrder: Array.isArray(a.newOrder) ? a.newOrder.map(Number) : undefined,
+          sourcePath: typeof a.sourcePath === 'string' ? a.sourcePath : undefined,
+          sourcePages: Array.isArray(a.sourcePages) ? a.sourcePages.map(Number) : undefined,
+          ranges: Array.isArray(a.ranges) ? (a.ranges as Array<[number, number]>) : undefined,
+          outputDir: typeof a.outputDir === 'string' ? a.outputDir : undefined,
+          margins:
+            a.margins && typeof a.margins === 'object'
+              ? (a.margins as { top?: number; right?: number; bottom?: number; left?: number })
+              : undefined,
+          labels: Array.isArray(a.labels)
+            ? (a.labels as Array<{ startpage: number; prefix?: string; style?: string; firstpagenum?: number }>)
+            : undefined,
         });
+        const pwErr = this.checkPasswordRequired(res, call);
+        if (pwErr) return pwErr;
         if (res.ok && res.snapshotId) {
           this.pushUndo(res.snapshotId, `页面操作 (${action})`, res.filePath);
         }
@@ -821,6 +1369,82 @@ export class PdfHostAdapter implements HostAdapter {
           summary: res.ok ? `页面操作 ${action} 已完成` : undefined,
           error: res.ok ? undefined : String(res.error || 'PDF 页面操作失败'),
           output: res,
+        };
+      }
+
+      if (call.name === 'pdf_list_snapshots') {
+        const res = await listPdfSnapshotsApi(
+          typeof a.filePath === 'string' ? a.filePath : undefined,
+        );
+        return {
+          callId: call.id,
+          name: call.name,
+          ok: Boolean(res.ok),
+          summary: res.ok ? `共 ${String(res.snapshots?.length ?? 0)} 份历史快照` : undefined,
+          error: res.ok ? undefined : String(res.error || '读取快照列表失败'),
+          output: res,
+        };
+      }
+
+      if (call.name === 'pdf_restore_snapshot') {
+        const snapshotId = String(a.snapshotId || '').trim();
+        const res = await restorePdfSnapshotApi(snapshotId, true);
+        if (res.ok && res.backupSnapshotId) {
+          this.pushUndo(res.backupSnapshotId, '恢复历史快照前版本', res.filePath);
+        }
+        return {
+          callId: call.id,
+          name: call.name,
+          ok: Boolean(res.ok),
+          summary: res.ok ? `已恢复快照 ${snapshotId}` : undefined,
+          error: res.ok ? undefined : String(res.error || '恢复快照失败'),
+          output: res,
+        };
+      }
+
+      const advSpec = ADVANCED_TOOL_OPS[call.name];
+      if (advSpec) {
+        const res = await runPdfOpApi(advSpec.op, a, {
+          providerId: execContext?.providerId,
+          model: execContext?.model,
+        });
+        const pwErr = this.checkPasswordRequired(res, call);
+        if (pwErr) return pwErr;
+        if (res.ok && res.snapshotId) {
+          this.pushUndo(res.snapshotId, advSpec.undoLabel(a), res.filePath);
+        }
+        const rawImgs = Array.isArray(res.images)
+          ? res.images
+          : Array.isArray(res.previews)
+            ? res.previews
+            : [];
+        const images: ToolResultImage[] = (
+          rawImgs as Array<{
+            mimeType?: string;
+            dataBase64?: string;
+            label?: string;
+            widthPx?: number;
+            heightPx?: number;
+          }>
+        )
+          .filter((p) => p && typeof p.dataBase64 === 'string' && p.dataBase64.length > 0)
+          .slice(0, 4)
+          .map((p) => ({
+            mimeType: p.mimeType || 'image/png',
+            dataBase64: p.dataBase64!,
+            label: p.label,
+            widthPx: p.widthPx,
+            heightPx: p.heightPx,
+          }));
+        const cleanOutput = { ...res, images: undefined, previews: undefined };
+        return {
+          callId: call.id,
+          name: call.name,
+          ok: Boolean(res.ok),
+          summary: res.ok ? `${advSpec.undoLabel(a)}完成` : undefined,
+          error: res.ok ? undefined : String(res.error || `PDF 工具 ${call.name} 执行失败`),
+          output: cleanOutput,
+          images: images.length > 0 ? images : undefined,
         };
       }
 
@@ -837,34 +1461,65 @@ export class PdfHostAdapter implements HostAdapter {
 
   async navigateToCitation(target: CitationTarget): Promise<void> {
     if (target.host !== 'pdf') return;
-    await navigatePdfPageApi({
-      filePath: this.lastKnownFilePath,
+    const res = await navigatePdfPageApi({
+      filePath: undefined,
       page: target.page,
       searchText: target.search,
     });
+    if (!res.ok) {
+      throw new Error(res.error || 'PDF 定位失败');
+    }
   }
 
   getUndoState(): UndoCapability {
-    const top = this.undoStack[this.undoStack.length - 1];
-    return top ? { canUndo: true, label: top.label } : { canUndo: false };
+    for (let i = this.undoStack.length - 1; i >= 0; i -= 1) {
+      const entry = this.undoStack[i];
+      if (entry && this.matchesActiveFile(entry.filePath)) {
+        return { canUndo: true, label: entry.label };
+      }
+    }
+    return { canUndo: false };
   }
 
   getUndoDepth(): number {
-    return this.undoStack.length;
+    let count = 0;
+    for (const entry of this.undoStack) {
+      if (entry && this.matchesActiveFile(entry.filePath)) {
+        count += 1;
+      }
+    }
+    return count;
   }
 
   async undoLastMutation(): Promise<{ ok: boolean; message: string }> {
-    const top = this.undoStack.pop();
+    let idx = -1;
+    for (let i = this.undoStack.length - 1; i >= 0; i -= 1) {
+      if (this.matchesActiveFile(this.undoStack[i]?.filePath)) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx < 0) {
+      return { ok: false, message: '当前 PDF 没有可撤销的修改快照' };
+    }
+    const top = this.undoStack[idx];
     if (!top) {
-      return { ok: false, message: '没有可撤销的 PDF 修改快照' };
+      return { ok: false, message: '当前 PDF 没有可撤销的修改快照' };
     }
     const res =
       top.annotIds && top.annotIds.length > 0
         ? await undoPdfAnnotationsApi({ snapshotId: top.snapshotId, annotIds: top.annotIds })
         : await restorePdfSnapshotApi(top.snapshotId);
     if (!res.ok) {
-      return { ok: false, message: res.error || '恢复 PDF 快照失败' };
+      const errMsg = res.error || '恢复 PDF 快照失败';
+      if (errMsg.includes('未找到快照') || errMsg.includes('已过期')) {
+        this.undoStack.splice(idx, 1);
+        this.saveUndoStack();
+      }
+      return { ok: false, message: errMsg };
     }
+    this.undoStack.splice(idx, 1);
+    this.saveUndoStack();
     const suffix =
       'live' in res && res.live
         ? '（已在 Acrobat 中实时撤销）'
@@ -880,12 +1535,19 @@ export class PdfHostAdapter implements HostAdapter {
   async undoToDepth(
     targetDepth: number,
   ): Promise<{ ok: boolean; undoneCount: number; message: string }> {
-    const safeTarget = Math.max(0, Math.min(targetDepth, this.undoStack.length));
-    const count = this.undoStack.length - safeTarget;
+    const matchingIndices: number[] = [];
+    for (let i = 0; i < this.undoStack.length; i += 1) {
+      if (this.matchesActiveFile(this.undoStack[i]?.filePath)) {
+        matchingIndices.push(i);
+      }
+    }
+    const safeTarget = Math.max(0, Math.min(targetDepth, matchingIndices.length));
+    const indicesToUndo = matchingIndices.slice(safeTarget);
+    const count = indicesToUndo.length;
     if (count <= 0) {
       return { ok: true, undoneCount: 0, message: '没有需要回滚的 PDF 修改' };
     }
-    const slice = this.undoStack.slice(safeTarget);
+    const slice = indicesToUndo.map((i) => this.undoStack[i]!);
     const earliest = slice[0]!;
     const firstFile = (earliest.filePath || '').toLowerCase();
     const canLiveUndo =
@@ -906,7 +1568,9 @@ export class PdfHostAdapter implements HostAdapter {
     if (!res.ok) {
       return { ok: false, undoneCount: 0, message: res.error || '回滚 PDF 快照失败' };
     }
-    this.undoStack.length = safeTarget;
+    const removeSet = new Set(indicesToUndo);
+    this.undoStack = this.undoStack.filter((_, i) => !removeSet.has(i));
+    this.saveUndoStack();
     const suffix =
       'live' in res && res.live
         ? '（已在 Acrobat 中实时撤销）'

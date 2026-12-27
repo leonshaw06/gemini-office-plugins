@@ -6,14 +6,24 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../config/store.js';
 import {
   applyAnnotationsLiveInAcrobat,
+  flushPendingReopens,
   getActiveAcrobatDoc,
+  getMostRecentPendingReopen,
+  getMostRecentPendingReopenPath,
+  navigateAcrobatPage,
   removeAnnotationsLiveInAcrobat,
   withAcrobatFileMutex,
   withAcrobatReloadLock,
   withAcrobatReloadUnlocked,
+  type AcrobatActiveDocResult,
   type AcrobatAnnotSpec,
+  type AcrobatNavigateResult,
 } from './acrobatCom.js';
-import { createPdfBackupSnapshot, restorePdfBackupFile } from './pdfBackupStore.js';
+import {
+  createPdfBackupSnapshot,
+  deletePdfBackupSnapshot,
+  restorePdfBackupFile,
+} from './pdfBackupStore.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_SCRIPT_PATH = path.resolve(__dirname, '..', '..', 'scripts', 'pdf_worker.py');
@@ -41,6 +51,7 @@ export interface PdfAnnotationInput {
   subject?: string;
   occurrence?: number;
   rect?: [number, number, number, number];
+  anchorRect?: [number, number, number, number];
   fontSize?: number;
 }
 
@@ -52,6 +63,7 @@ export interface PdfBodyTextEditInput {
   occurrence?: number;
   allOccurrences?: boolean;
   rect?: [number, number, number, number];
+  anchorRect?: [number, number, number, number];
   position?: 'above' | 'below' | 'right';
   mode?: 'auto' | 'inline' | 'block';
   fontSize?: number;
@@ -88,6 +100,158 @@ export function validatePdfFilePath(rawPath: string, mustExist = true): string {
   return resolved;
 }
 
+const pdfPasswordCache = new Map<string, string>();
+let pinnedPdfPath: string | null = null;
+
+function normalizePdfCacheKey(filePath: string): string {
+  const resolved = path.resolve(String(filePath || '').trim());
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function attachCachedPasswords(payload: Record<string, unknown>): Record<string, unknown> {
+  if (pdfPasswordCache.size === 0) return payload;
+  const attached: Record<string, string> = {};
+  const existing = payload.passwords;
+  if (existing && typeof existing === 'object') {
+    for (const [k, v] of Object.entries(existing as Record<string, unknown>)) {
+      if (typeof v === 'string') attached[k] = v;
+    }
+  }
+  for (const field of ['filePath', 'otherFilePath', 'sourcePath'] as const) {
+    const raw = payload[field];
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const key = normalizePdfCacheKey(raw);
+    const cached = pdfPasswordCache.get(key);
+    if (cached !== undefined) {
+      attached[path.resolve(raw.trim())] = cached;
+    }
+  }
+  if (Object.keys(attached).length === 0) return payload;
+  return { ...payload, passwords: attached };
+}
+
+export function setPinnedPdf(rawPath: string | null): {
+  ok: true;
+  filePath: string | null;
+} | {
+  ok: false;
+  error: string;
+} {
+  if (rawPath === null || rawPath === undefined || !String(rawPath).trim()) {
+    pinnedPdfPath = null;
+    return { ok: true, filePath: null };
+  }
+  try {
+    const validated = validatePdfFilePath(rawPath, true);
+    pinnedPdfPath = validated;
+    return { ok: true, filePath: validated };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export function getPinnedPdf(): string | null {
+  if (pinnedPdfPath && !fs.existsSync(pinnedPdfPath)) {
+    pinnedPdfPath = null;
+  }
+  return pinnedPdfPath;
+}
+
+export async function getActivePdfDocWithPin(): Promise<
+  AcrobatActiveDocResult & { pinned?: boolean; needsPassword?: boolean; reopening?: boolean }
+> {
+  const pinned = getPinnedPdf();
+  if (pinned) {
+    const countRes = await runPdfWorker<{
+      ok: boolean;
+      pageCount?: number;
+      needsPassword?: boolean;
+    }>({ command: 'page_count', filePath: pinned }, 10_000);
+    const fileName = path.basename(pinned);
+    return {
+      ok: true,
+      acrobatRunning: false,
+      hasActiveDoc: true,
+      pinned: true,
+      filePath: pinned,
+      fileName,
+      title: fileName,
+      currentPage: 1,
+      pageCount: countRes.ok ? countRes.pageCount : undefined,
+      needsPassword: countRes.needsPassword ? true : undefined,
+    };
+  }
+  const active = await getActiveAcrobatDoc().catch(
+    (): AcrobatActiveDocResult => ({
+      ok: false,
+      acrobatRunning: false,
+      hasActiveDoc: false,
+    }),
+  );
+  if (active.ok && active.hasActiveDoc && active.filePath) {
+    return active;
+  }
+  const pending = getMostRecentPendingReopen();
+  if (pending && fs.existsSync(pending.filePath)) {
+    const fileName = path.basename(pending.filePath);
+    return {
+      ok: true,
+      acrobatRunning: true,
+      hasActiveDoc: true,
+      filePath: pending.filePath,
+      fileName,
+      title: fileName,
+      currentPage: pending.closedState.savedPage || 1,
+      reopening: true,
+    };
+  }
+  return active;
+}
+
+export async function unlockPdf(
+  explicitPath?: string,
+  password = '',
+): Promise<{
+  ok: boolean;
+  valid?: boolean;
+  encrypted?: boolean;
+  filePath?: string;
+  error?: string;
+}> {
+  const resolved = await resolveActiveOrExplicitPdfPath(explicitPath);
+  if (!resolved.ok) return { ok: false, error: resolved.error };
+  const res = await runPdfWorker<{
+    ok: boolean;
+    valid?: boolean;
+    encrypted?: boolean;
+    error?: string;
+  }>({ command: 'unlock', filePath: resolved.filePath, password }, 15_000);
+  if (res.ok && res.valid) {
+    pdfPasswordCache.set(normalizePdfCacheKey(resolved.filePath), password);
+  }
+  return { ...res, filePath: resolved.filePath };
+}
+
+export async function lockPdf(explicitPath?: string): Promise<{ ok: boolean; cleared: boolean }> {
+  if (explicitPath && explicitPath.trim()) {
+    try {
+      const key = normalizePdfCacheKey(validatePdfFilePath(explicitPath, false));
+      const cleared = pdfPasswordCache.delete(key);
+      return { ok: true, cleared };
+    } catch {
+      return { ok: true, cleared: false };
+    }
+  }
+  const resolved = await resolveActiveOrExplicitPdfPath();
+  if (resolved.ok) {
+    const cleared = pdfPasswordCache.delete(normalizePdfCacheKey(resolved.filePath));
+    return { ok: true, cleared };
+  }
+  const hadAny = pdfPasswordCache.size > 0;
+  pdfPasswordCache.clear();
+  return { ok: true, cleared: hadAny };
+}
+
 export async function resolveActiveOrExplicitPdfPath(explicitPath?: string): Promise<{
   ok: true;
   filePath: string;
@@ -100,21 +264,48 @@ export async function resolveActiveOrExplicitPdfPath(explicitPath?: string): Pro
     }
   }
 
-  const active = await getActiveAcrobatDoc();
+  const pendingPath = getMostRecentPendingReopenPath();
+  if (pendingPath && fs.existsSync(pendingPath)) {
+    return { ok: true, filePath: pendingPath };
+  }
+
+  const pinned = getPinnedPdf();
+  if (pinned) {
+    return { ok: true, filePath: pinned };
+  }
+
+  const fallbackToPinned = (): { ok: true; filePath: string } | null => {
+    const p = getPinnedPdf();
+    if (p) {
+      return { ok: true, filePath: p };
+    }
+    return null;
+  };
+
+  const active = await getActiveAcrobatDoc().catch(
+    (): AcrobatActiveDocResult => ({
+      ok: false,
+      acrobatRunning: false,
+      hasActiveDoc: false,
+      error: '检测 Adobe Acrobat 当前文档失败',
+    }),
+  );
   if (!active.ok) {
-    return { ok: false, error: active.error || '检测 Adobe Acrobat 当前文档失败' };
+    return fallbackToPinned() ?? { ok: false, error: active.error || '检测 Adobe Acrobat 当前文档失败' };
   }
   if (!active.acrobatRunning) {
-    return { ok: false, error: 'Adobe Acrobat 当前未运行，请先打开一个 PDF 文档' };
+    return fallbackToPinned() ?? { ok: false, error: 'Adobe Acrobat 当前未运行，请先打开一个 PDF 文档或选择本地 PDF 文件' };
   }
   if (!active.hasActiveDoc) {
-    return { ok: false, error: 'Adobe Acrobat 中没有打开的 PDF 文档' };
+    return fallbackToPinned() ?? { ok: false, error: 'Adobe Acrobat 中没有打开的 PDF 文档，请打开或固定一个 PDF 文件' };
   }
   if (!active.filePath) {
-    return {
-      ok: false,
-      error: `无法解析当前文档「${active.fileName || active.title || '未命名'}」的磁盘绝对路径，请确保该文件已保存到本机磁盘。`,
-    };
+    return (
+      fallbackToPinned() ?? {
+        ok: false,
+        error: `无法解析当前文档「${active.fileName || active.title || '未命名'}」的磁盘绝对路径，请确保该文件已保存到本机磁盘。`,
+      }
+    );
   }
   try {
     const validated = validatePdfFilePath(active.filePath, true);
@@ -123,7 +314,7 @@ export async function resolveActiveOrExplicitPdfPath(explicitPath?: string): Pro
     }
     return { ok: true, filePath: validated };
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    return fallbackToPinned() ?? { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
@@ -253,7 +444,8 @@ function runWarmPdfWorker<T extends object>(
     });
 
     try {
-      warmWorkerProc!.stdin.write(`${JSON.stringify(payload)}\n`, 'utf8');
+      const payloadWithPw = attachCachedPasswords(payload);
+      warmWorkerProc!.stdin.write(`${JSON.stringify(payloadWithPw)}\n`, 'utf8');
     } catch {
       const idx = warmPendingQueue.findIndex((x) => x.timer === timer);
       if (idx >= 0) warmPendingQueue.splice(idx, 1);
@@ -322,7 +514,8 @@ export function runPdfWorker<T extends object>(
       child.stdin.on('error', () => {
         // ignore broken pipe if python exited early
       });
-      child.stdin.end(JSON.stringify(payload), 'utf8');
+      const payloadWithPw = attachCachedPasswords(payload);
+      child.stdin.end(JSON.stringify(payloadWithPw), 'utf8');
     }
   });
 }
@@ -373,6 +566,61 @@ export async function searchPdfText(req: {
   });
 }
 
+export async function navigatePdfToQuote(req: {
+  filePath?: string;
+  page: number;
+  searchText: string;
+}): Promise<AcrobatNavigateResult> {
+  await flushPendingReopens(req.filePath);
+  const resolved = await resolveActiveOrExplicitPdfPath(req.filePath);
+  if (resolved.ok) {
+    try {
+      const loc = await runPdfWorker<{
+        ok: boolean;
+        found?: boolean;
+        page?: number;
+        firstLineText?: string;
+        pdfPoint?: { x: number; y: number };
+        pageTopY?: number;
+        rotation?: number;
+      }>(
+        {
+          command: 'locate_quote',
+          filePath: resolved.filePath,
+          page: req.page,
+          query: req.searchText,
+        },
+        15_000,
+      );
+      if (loc.ok && loc.found && typeof loc.page === 'number') {
+        const firstLine = (loc.firstLineText || req.searchText).split(/\r?\n/)[0]?.slice(0, 80) || '';
+        return navigateAcrobatPage({
+          filePath: resolved.filePath,
+          page: loc.page,
+          searchText: firstLine,
+          scrollTo:
+            loc.rotation === 0 && loc.pdfPoint
+              ? {
+                  x: 0,
+                  y:
+                    typeof loc.pageTopY === 'number'
+                      ? Math.min(loc.pageTopY, loc.pdfPoint.y + 220)
+                      : loc.pdfPoint.y + 220,
+                }
+              : undefined,
+        });
+      }
+    } catch {
+      // fall through to standard navigate
+    }
+  }
+  return navigateAcrobatPage({
+    filePath: req.filePath,
+    page: req.page,
+    searchText: req.searchText,
+  });
+}
+
 export async function readPdfAnnotations(req: {
   filePath?: string;
   startPage?: number;
@@ -417,11 +665,6 @@ export async function addPdfAnnotations(req: {
     return rest;
   });
 
-  const snap = createPdfBackupSnapshot(
-    resolved.filePath,
-    `添加 ${sanitizedAnnotations.length} 条 PDF 批注前备份`,
-  );
-
   const res = await withAcrobatFileMutex(resolved.filePath, async () => {
     const plan = await runPdfWorker<{
       ok: boolean;
@@ -429,6 +672,7 @@ export async function addPdfAnnotations(req: {
       addedIds?: string[];
       acroSpecs?: AcrobatAnnotSpec[];
       failedItems?: unknown[];
+      needsPassword?: boolean;
       error?: string | null;
     }>({
       command: 'add_annotations',
@@ -441,48 +685,70 @@ export async function addPdfAnnotations(req: {
       return { ...plan, reloaded: false };
     }
 
-    const specs = Array.isArray(plan.acroSpecs) ? plan.acroSpecs : [];
-    const liveRes = await applyAnnotationsLiveInAcrobat(resolved.filePath, specs);
-
-    if (liveRes.notOpen) {
-      const diskRes = await runPdfWorker<Record<string, unknown>>({
-        command: 'add_annotations',
-        filePath: resolved.filePath,
-        annotations: sanitizedAnnotations,
-        author,
-      });
-      return { ...diskRes, reloaded: false };
-    }
-
-    if (liveRes.ok) {
-      const saved = Boolean(liveRes.saved);
-      const out: Record<string, unknown> = {
-        ok: true,
-        addedCount: plan.addedCount ?? specs.length,
-        addedIds: plan.addedIds ?? [],
-        failedItems: plan.failedItems ?? [],
-        live: true,
-        reloaded: false,
-        saved,
-      };
-      if (!saved) {
-        out.warning = '批注已实时添加到 Acrobat，但未能自动保存到磁盘，请手动保存（Ctrl+S）。';
-      }
-      return out;
-    }
-
-    const fallbackRes = await withAcrobatReloadUnlocked(resolved.filePath, () =>
-      runPdfWorker<Record<string, unknown>>({
-        command: 'add_annotations',
-        filePath: resolved.filePath,
-        annotations: sanitizedAnnotations,
-        author,
-      }),
+    const snap = createPdfBackupSnapshot(
+      resolved.filePath,
+      `添加 ${sanitizedAnnotations.length} 条 PDF 批注前备份`,
     );
-    return { ...fallbackRes, liveError: liveRes.error };
+
+    try {
+      const specs = Array.isArray(plan.acroSpecs) ? plan.acroSpecs : [];
+      const liveRes = await applyAnnotationsLiveInAcrobat(resolved.filePath, specs);
+
+      if (liveRes.notOpen) {
+        const diskRes = await runPdfWorker<Record<string, unknown>>({
+          command: 'add_annotations',
+          filePath: resolved.filePath,
+          annotations: sanitizedAnnotations,
+          author,
+        });
+        if (diskRes.ok === false) {
+          deletePdfBackupSnapshot(snap.snapshotId);
+          return { ...diskRes, reloaded: false };
+        }
+        return { ...diskRes, reloaded: false, snapshotId: snap.snapshotId };
+      }
+
+      if (liveRes.ok && liveRes.saved) {
+        return {
+          ok: true,
+          addedCount: plan.addedCount ?? specs.length,
+          addedIds: plan.addedIds ?? [],
+          failedItems: plan.failedItems ?? [],
+          live: true,
+          reloaded: false,
+          saved: true,
+          snapshotId: snap.snapshotId,
+        };
+      }
+
+      const fallbackRes = await withAcrobatReloadUnlocked(resolved.filePath, () =>
+        runPdfWorker<Record<string, unknown>>({
+          command: 'add_annotations',
+          filePath: resolved.filePath,
+          annotations: sanitizedAnnotations,
+          author,
+        }),
+      );
+      if (fallbackRes.ok === false) {
+        deletePdfBackupSnapshot(snap.snapshotId);
+        return {
+          ...fallbackRes,
+          liveError: liveRes.ok ? 'Acrobat live Save returned false' : liveRes.error,
+        };
+      }
+      return {
+        ...fallbackRes,
+        saved: true,
+        liveError: liveRes.ok ? 'Acrobat live Save returned false' : liveRes.error,
+        snapshotId: snap.snapshotId,
+      };
+    } catch (err) {
+      deletePdfBackupSnapshot(snap.snapshotId);
+      throw err;
+    }
   });
 
-  return { ...res, snapshotId: snap.snapshotId, filePath: resolved.filePath };
+  return { ...res, filePath: resolved.filePath };
 }
 
 export async function deletePdfAnnotations(req: {
@@ -496,7 +762,7 @@ export async function deletePdfAnnotations(req: {
 
   const snap = createPdfBackupSnapshot(resolved.filePath, '删除 PDF 批注前备份');
   const res = await withAcrobatReloadLock(resolved.filePath, () =>
-    runPdfWorker({
+    runPdfWorker<Record<string, unknown>>({
       command: 'delete_annotations',
       filePath: resolved.filePath,
       annotIds: req.annotIds,
@@ -504,6 +770,10 @@ export async function deletePdfAnnotations(req: {
       author: req.author,
     }),
   );
+  if (res.ok === false || Number(res.deletedCount || 0) === 0) {
+    deletePdfBackupSnapshot(snap.snapshotId);
+    return { ...res, filePath: resolved.filePath };
+  }
   return { ...res, snapshotId: snap.snapshotId, filePath: resolved.filePath };
 }
 
@@ -519,7 +789,7 @@ export async function editPdfBodyText(req: {
     `直接修改 ${req.edits.length} 处 PDF 正文前备份`,
   );
   const res = await withAcrobatReloadLock(resolved.filePath, () =>
-    runPdfWorker(
+    runPdfWorker<Record<string, unknown>>(
       {
         command: 'edit_body_text',
         filePath: resolved.filePath,
@@ -528,6 +798,10 @@ export async function editPdfBodyText(req: {
       45_000,
     ),
   );
+  if (res.ok === false) {
+    deletePdfBackupSnapshot(snap.snapshotId);
+    return { ...res, filePath: resolved.filePath };
+  }
   return { ...res, snapshotId: snap.snapshotId, filePath: resolved.filePath };
 }
 
@@ -581,7 +855,7 @@ export async function insertPdfImage(req: {
 
   const snap = createPdfBackupSnapshot(resolved.filePath, '插入图片到 PDF 前备份');
   const res = await withAcrobatReloadLock(resolved.filePath, () =>
-    runPdfWorker({
+    runPdfWorker<Record<string, unknown>>({
       command: 'insert_image',
       filePath: resolved.filePath,
       page: req.page ?? 1,
@@ -591,15 +865,40 @@ export async function insertPdfImage(req: {
       rect: req.rect,
     }),
   );
+  if (res.ok === false) {
+    deletePdfBackupSnapshot(snap.snapshotId);
+    return { ...res, filePath: resolved.filePath };
+  }
   return { ...res, snapshotId: snap.snapshotId, filePath: resolved.filePath };
 }
 
+export type PdfManagePagesAction =
+  | 'rotate'
+  | 'delete_pages'
+  | 'extract_pages'
+  | 'save_copy'
+  | 'insert_blank'
+  | 'reorder'
+  | 'merge'
+  | 'split'
+  | 'crop'
+  | 'set_page_labels';
+
 export async function managePdfPages(req: {
   filePath?: string;
-  action: 'rotate' | 'delete_pages' | 'extract_pages' | 'save_copy';
+  action: PdfManagePagesAction;
   pages?: number[];
   angle?: number;
   outputPath?: string;
+  afterPage?: number;
+  count?: number;
+  newOrder?: number[];
+  sourcePath?: string;
+  sourcePages?: number[];
+  ranges?: Array<[number, number]>;
+  outputDir?: string;
+  margins?: { top?: number; right?: number; bottom?: number; left?: number };
+  labels?: Array<{ startpage: number; prefix?: string; style?: string; firstpagenum?: number }>;
 }): Promise<Record<string, unknown>> {
   const resolved = await resolveActiveOrExplicitPdfPath(req.filePath);
   if (!resolved.ok) return { ok: false, error: resolved.error };
@@ -607,16 +906,30 @@ export async function managePdfPages(req: {
   const validatedOutput = req.outputPath?.trim()
     ? validatePdfFilePath(req.outputPath.trim(), false)
     : undefined;
+  const validatedSource = req.sourcePath?.trim()
+    ? validatePdfFilePath(req.sourcePath.trim(), true)
+    : undefined;
 
-  if (req.action === 'extract_pages' || req.action === 'save_copy') {
-    const res = await runPdfWorker({
-      command: 'manage_pages',
-      filePath: resolved.filePath,
-      action: req.action,
-      pages: req.pages,
-      angle: req.angle,
-      outputPath: validatedOutput,
-    });
+  const payload: Record<string, unknown> = {
+    command: 'manage_pages',
+    filePath: resolved.filePath,
+    action: req.action,
+    pages: req.pages,
+    angle: req.angle,
+    outputPath: validatedOutput,
+    afterPage: req.afterPage,
+    count: req.count,
+    newOrder: req.newOrder,
+    sourcePath: validatedSource,
+    sourcePages: req.sourcePages,
+    ranges: req.ranges,
+    outputDir: req.outputDir,
+    margins: req.margins,
+    labels: req.labels,
+  };
+
+  if (req.action === 'extract_pages' || req.action === 'save_copy' || req.action === 'split') {
+    const res = await runPdfWorker(payload, 45_000);
     return { ...res, filePath: resolved.filePath };
   }
 
@@ -625,15 +938,12 @@ export async function managePdfPages(req: {
     `PDF 页面操作 (${req.action}) 前备份`,
   );
   const res = await withAcrobatReloadLock(resolved.filePath, () =>
-    runPdfWorker({
-      command: 'manage_pages',
-      filePath: resolved.filePath,
-      action: req.action,
-      pages: req.pages,
-      angle: req.angle,
-      outputPath: validatedOutput,
-    }),
+    runPdfWorker<Record<string, unknown>>(payload, 45_000),
   );
+  if (res.ok === false) {
+    deletePdfBackupSnapshot(snap.snapshotId);
+    return { ...res, filePath: resolved.filePath };
+  }
   return { ...res, snapshotId: snap.snapshotId, filePath: resolved.filePath };
 }
 
@@ -695,6 +1005,7 @@ export async function undoPdfAnnotations(req: {
   if (!snap) {
     return { ok: false, error: `未找到快照或快照已过期：${req.snapshotId}` };
   }
+  await flushPendingReopens(snap.filePath);
   const cleanIds = Array.isArray(req.annotIds)
     ? req.annotIds.map((id) => String(id || '').trim()).filter(Boolean)
     : [];
@@ -736,10 +1047,14 @@ export async function undoPdfAnnotations(req: {
   return { ...fallback, liveError: outcome.liveError };
 }
 
-export async function restorePdfSnapshot(snapshotId: string): Promise<{
+export async function restorePdfSnapshot(
+  snapshotId: string,
+  opts?: { backupCurrent?: boolean },
+): Promise<{
   ok: boolean;
   filePath?: string;
   description?: string;
+  backupSnapshotId?: string;
   reloaded?: boolean;
   reopenedPage?: number;
   error?: string;
@@ -749,5 +1064,20 @@ export async function restorePdfSnapshot(snapshotId: string): Promise<{
   if (!snap) {
     return { ok: false, error: `未找到快照或快照已过期：${snapshotId}` };
   }
-  return withAcrobatReloadLock(snap.filePath, () => restorePdfBackupFile(snapshotId));
+  await flushPendingReopens(snap.filePath);
+  let backupSnapshotId: string | undefined;
+  if (opts?.backupCurrent && fs.existsSync(snap.filePath)) {
+    try {
+      const curSnap = createPdfBackupSnapshot(snap.filePath, '恢复快照前自动备份当前版本');
+      backupSnapshotId = curSnap.snapshotId;
+    } catch {
+      // ignore backup error, proceed with restore
+    }
+  }
+  const res = await withAcrobatReloadLock(
+    snap.filePath,
+    () => restorePdfBackupFile(snapshotId),
+    { immediateReopen: true },
+  );
+  return backupSnapshotId ? { ...res, backupSnapshotId } : res;
 }

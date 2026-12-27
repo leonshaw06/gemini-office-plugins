@@ -47,6 +47,7 @@ import {
   type SaveConversationInput,
 } from './conversations/store.js';
 import { pickLocalFolder } from './system/pickFolder.js';
+import { pickLocalPdfFile } from './system/pickFile.js';
 import { applyPptCropViaCom, type PptComCropState } from './system/pptCropCom.js';
 import {
   exportPptSlideImageViaCom,
@@ -89,19 +90,28 @@ import {
   editPdfBodyText,
   extractPdfSelection,
   extractPdfTables,
+  getActivePdfDocWithPin,
   getPdfOutline,
   insertPdfImage,
+  lockPdf,
   managePdfPages,
+  navigatePdfToQuote,
   probePdfEngine,
   readPdfAnnotations,
   readPdfPages,
   renderPdfPage,
+  resolveActiveOrExplicitPdfPath,
   restorePdfSnapshot,
   searchPdfText,
+  setPinnedPdf,
   undoPdfAnnotations,
+  unlockPdf,
   type PdfAnnotationInput,
   type PdfBodyTextEditInput,
+  type PdfManagePagesAction,
 } from './system/pdfEngine.js';
+import { listPdfBackupSnapshots } from './system/pdfBackupStore.js';
+import { runPdfOp } from './system/pdfAdvanced.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ADDIN_DIST_DIR = path.resolve(__dirname, '..', '..', 'addin', 'dist');
@@ -122,6 +132,13 @@ export function createApp(): Hono {
   const app = new Hono();
 
   let currentSelection: SelectionStateSnapshot | null = null;
+let lastPdfExtract: {
+  filePath?: string;
+  page: number;
+  rect?: [number, number, number, number];
+  text: string;
+  at: number;
+} | null = null;
   let lastSelectionTimestamp = 0;
   const selectionListeners = new Set<(snap: SelectionStateSnapshot) => void>();
   const focusTaskpaneListeners = new Set<
@@ -203,6 +220,7 @@ export function createApp(): Hono {
   const LOCAL_ONLY_PATHS = new Set([
     '/api/config/key',
     '/api/system/pick-folder',
+    '/api/system/pick-pdf-file',
     '/api/conversations/compact-media',
     '/api/mcp/tools',
     '/api/mcp/call',
@@ -236,6 +254,11 @@ export function createApp(): Hono {
     '/api/pdf/insert-image',
     '/api/pdf/manage-pages',
     '/api/pdf/restore-snapshot',
+    '/api/pdf/unlock',
+    '/api/pdf/lock',
+    '/api/pdf/pin',
+    '/api/pdf/snapshots',
+    '/api/pdf/op',
   ]);
 
   const validateLocalSameOrigin = (headers: {
@@ -784,14 +807,32 @@ export function createApp(): Hono {
       }
     }
 
+    const textVal = hasSelection ? String(body.text || '').slice(0, 12000) : undefined;
+    let pdfAnchor: SelectionStateSnapshot['pdfAnchor'] | undefined;
+    if (host === 'pdf' && hasSelection && textVal && lastPdfExtract) {
+      if (Date.now() - lastPdfExtract.at <= 15_000) {
+        const norm = (s: string) => s.replace(/\s+/g, '');
+        const a = norm(textVal);
+        const b = norm(lastPdfExtract.text);
+        if (a && b && (a === b || a.includes(b) || b.includes(a))) {
+          pdfAnchor = {
+            filePath: lastPdfExtract.filePath,
+            page: lastPdfExtract.page,
+            rect: lastPdfExtract.rect,
+          };
+        }
+      }
+    }
+
     const snap: SelectionStateSnapshot = {
       host,
       hasSelection,
       kind,
       boundsPt,
+      pdfAnchor,
       source: hasSelection ? String(body.source || '').slice(0, 200) : undefined,
       label: hasSelection ? String(body.label || '当前选区').slice(0, 120) : undefined,
-      text: hasSelection ? String(body.text || '').slice(0, 12000) : undefined,
+      text: textVal,
       updatedAt: nextMonotonicTimestamp(),
       clientId,
       gestureId,
@@ -2089,8 +2130,99 @@ export function createApp(): Hono {
   app.get('/api/pdf/active', async (c) => {
     const denied = checkPdfLocalOrigin(c);
     if (denied) return c.json({ ok: false, error: denied }, 403);
-    const active = await getActiveAcrobatDoc();
+    const active = await getActivePdfDocWithPin();
     return c.json(active, active.ok ? 200 : 500);
+  });
+
+  app.post('/api/system/pick-pdf-file', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as { initialDir?: string };
+    try {
+      const res = await pickLocalPdfFile(body.initialDir);
+      return c.json({ ok: true, ...res });
+    } catch (err) {
+      return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+    }
+  });
+
+  app.post('/api/pdf/pin', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as { filePath?: string | null };
+    const raw =
+      body.filePath === null || body.filePath === undefined
+        ? null
+        : typeof body.filePath === 'string'
+          ? body.filePath
+          : null;
+    const res = setPinnedPdf(raw);
+    return c.json(res, res.ok ? 200 : 400);
+  });
+
+  app.post('/api/pdf/unlock', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      filePath?: string;
+      password?: string;
+    };
+    const res = await unlockPdf(
+      typeof body.filePath === 'string' ? body.filePath : undefined,
+      typeof body.password === 'string' ? body.password : '',
+    );
+    return c.json(res, res.ok ? 200 : 400);
+  });
+
+  app.post('/api/pdf/lock', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as { filePath?: string };
+    const res = await lockPdf(typeof body.filePath === 'string' ? body.filePath : undefined);
+    return c.json(res);
+  });
+
+  app.post('/api/pdf/snapshots', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as { filePath?: string };
+    const resolved = await resolveActiveOrExplicitPdfPath(
+      typeof body.filePath === 'string' ? body.filePath : undefined,
+    );
+    if (!resolved.ok) return c.json({ ok: false, error: resolved.error }, 400);
+    const list = listPdfBackupSnapshots(resolved.filePath).map((s) => ({
+      snapshotId: s.snapshotId,
+      description: s.description,
+      createdAt: s.createdAt,
+      sizeBytes: s.sizeBytes,
+    }));
+    return c.json({ ok: true, filePath: resolved.filePath, snapshots: list });
+  });
+
+  app.post('/api/pdf/op', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      op?: string;
+      args?: Record<string, unknown>;
+      providerId?: string;
+      model?: string;
+    };
+    if (!body.op || typeof body.op !== 'string' || !body.op.trim()) {
+      return c.json({ ok: false, error: 'op 不能为空' }, 400);
+    }
+    try {
+      const res = await runPdfOp(body.op, body.args, {
+        providerId: typeof body.providerId === 'string' ? body.providerId : undefined,
+        model: typeof body.model === 'string' ? body.model : undefined,
+      });
+      if (res.unknownOp) {
+        return c.json(res, 400);
+      }
+      return c.json(res, res.ok === false ? 400 : 200);
+    } catch (err) {
+      return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+    }
   });
 
   app.post('/api/pdf/navigate', async (c) => {
@@ -2105,11 +2237,29 @@ export function createApp(): Hono {
     if (!Number.isFinite(page) || page < 1) {
       return c.json({ ok: false, error: 'page 必须是 >= 1 的整数' }, 400);
     }
-    const res = await navigateAcrobatPage({
-      filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
-      page: Math.floor(page),
-      searchText: typeof body.searchText === 'string' ? body.searchText : undefined,
-    });
+    const searchText = typeof body.searchText === 'string' && body.searchText.trim() ? body.searchText.trim() : undefined;
+    const filePath = typeof body.filePath === 'string' ? body.filePath : undefined;
+    let res;
+    if (searchText) {
+      try {
+        res = await navigatePdfToQuote({
+          filePath,
+          page: Math.floor(page),
+          searchText,
+        });
+      } catch {
+        res = await navigateAcrobatPage({
+          filePath,
+          page: Math.floor(page),
+          searchText,
+        });
+      }
+    } else {
+      res = await navigateAcrobatPage({
+        filePath,
+        page: Math.floor(page),
+      });
+    }
     return c.json(res, res.ok ? 200 : res.unsupported ? 501 : 400);
   });
 
@@ -2185,6 +2335,23 @@ export function createApp(): Hono {
       y1: typeof body.y1 === 'number' ? body.y1 : 0,
       clickCount: typeof body.clickCount === 'number' ? body.clickCount : 1,
     });
+    if (res.ok && res.hasSelection && typeof res.text === 'string' && res.text.trim()) {
+      const rawRect = Array.isArray(res.rect) && res.rect.length === 4
+        ? (res.rect.map(Number) as [number, number, number, number])
+        : undefined;
+      lastPdfExtract = {
+        filePath:
+          typeof res.filePath === 'string'
+            ? res.filePath
+            : typeof body.filePath === 'string'
+              ? body.filePath
+              : undefined,
+        page: typeof res.page === 'number' ? res.page : typeof body.page === 'number' ? body.page : 1,
+        rect: rawRect,
+        text: res.text,
+        at: Date.now(),
+      };
+    }
     return c.json(res, res.ok ? 200 : 400);
   });
 
@@ -2346,19 +2513,39 @@ export function createApp(): Hono {
     if (denied) return c.json({ ok: false, error: denied }, 403);
     const body = (await c.req.json().catch(() => ({}))) as {
       filePath?: string;
-      action?: 'rotate' | 'delete_pages' | 'extract_pages' | 'save_copy';
+      action?: PdfManagePagesAction;
       pages?: number[];
       angle?: number;
       outputPath?: string;
+      afterPage?: number;
+      count?: number;
+      newOrder?: number[];
+      sourcePath?: string;
+      sourcePages?: number[];
+      ranges?: Array<[number, number]>;
+      outputDir?: string;
+      margins?: { top?: number; right?: number; bottom?: number; left?: number };
+      labels?: Array<{ startpage: number; prefix?: string; style?: string; firstpagenum?: number }>;
     };
-    if (
-      body.action !== 'rotate' &&
-      body.action !== 'delete_pages' &&
-      body.action !== 'extract_pages' &&
-      body.action !== 'save_copy'
-    ) {
+    const validActions = new Set<string>([
+      'rotate',
+      'delete_pages',
+      'extract_pages',
+      'save_copy',
+      'insert_blank',
+      'reorder',
+      'merge',
+      'split',
+      'crop',
+      'set_page_labels',
+    ]);
+    if (!body.action || !validActions.has(body.action)) {
       return c.json(
-        { ok: false, error: 'action 仅支持 rotate / delete_pages / extract_pages / save_copy' },
+        {
+          ok: false,
+          error:
+            'action 仅支持 rotate / delete_pages / extract_pages / save_copy / insert_blank / reorder / merge / split / crop / set_page_labels',
+        },
         400,
       );
     }
@@ -2369,6 +2556,15 @@ export function createApp(): Hono {
         pages: Array.isArray(body.pages) ? body.pages.map(Number) : undefined,
         angle: typeof body.angle === 'number' ? body.angle : undefined,
         outputPath: typeof body.outputPath === 'string' ? body.outputPath : undefined,
+        afterPage: typeof body.afterPage === 'number' ? body.afterPage : undefined,
+        count: typeof body.count === 'number' ? body.count : undefined,
+        newOrder: Array.isArray(body.newOrder) ? body.newOrder.map(Number) : undefined,
+        sourcePath: typeof body.sourcePath === 'string' ? body.sourcePath : undefined,
+        sourcePages: Array.isArray(body.sourcePages) ? body.sourcePages.map(Number) : undefined,
+        ranges: Array.isArray(body.ranges) ? body.ranges : undefined,
+        outputDir: typeof body.outputDir === 'string' ? body.outputDir : undefined,
+        margins: body.margins && typeof body.margins === 'object' ? body.margins : undefined,
+        labels: Array.isArray(body.labels) ? body.labels : undefined,
       });
       return c.json(res, res.ok ? 200 : 400);
     } catch (err) {
@@ -2414,12 +2610,17 @@ export function createApp(): Hono {
   app.post('/api/pdf/restore-snapshot', async (c) => {
     const denied = checkPdfLocalOrigin(c);
     if (denied) return c.json({ ok: false, error: denied }, 403);
-    const body = (await c.req.json().catch(() => ({}))) as { snapshotId?: string };
+    const body = (await c.req.json().catch(() => ({}))) as {
+      snapshotId?: string;
+      backupCurrent?: boolean;
+    };
     if (!body.snapshotId || typeof body.snapshotId !== 'string') {
       return c.json({ ok: false, error: '缺少 snapshotId' }, 400);
     }
     try {
-      const res = await restorePdfSnapshot(body.snapshotId.trim());
+      const res = await restorePdfSnapshot(body.snapshotId.trim(), {
+        backupCurrent: Boolean(body.backupCurrent),
+      });
       return c.json(res, res.ok ? 200 : 400);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
