@@ -1347,7 +1347,19 @@ namespace GeminiPdfSidebar
                                         string payload = dataBuf.ToString();
                                         if (payload.IndexOf("\"pdf\"", StringComparison.OrdinalIgnoreCase) >= 0)
                                         {
-                                            Dispatcher.BeginInvoke(new Action(ShowSidebar));
+                                            bool expandOnly = payload.IndexOf("\"expandOnly\":true", StringComparison.OrdinalIgnoreCase) >= 0;
+                                            Dispatcher.BeginInvoke(new Action(delegate
+                                            {
+                                                if (expandOnly && _sidebarExpanded)
+                                                {
+                                                    IntPtr sb = FindSidebarWindow();
+                                                    if (sb != IntPtr.Zero && Native.IsWindowVisible(sb) && !Native.IsIconic(sb))
+                                                    {
+                                                        return;
+                                                    }
+                                                }
+                                                ShowSidebar();
+                                            }));
                                         }
                                     }
                                     curEvent = "";
@@ -1400,24 +1412,22 @@ namespace GeminiPdfSidebar
             return null;
         }
 
-        private static IntPtr FindActiveAcrobatWindow()
+        private IntPtr FindActiveAcrobatWindow()
         {
             IntPtr fg = Native.GetForegroundWindow();
             if (IsAcrobatMainWindow(fg)) return fg;
 
+            if (_acroHwnd != IntPtr.Zero && IsAcrobatMainWindow(_acroHwnd))
+            {
+                return _acroHwnd;
+            }
+
             IntPtr found = IntPtr.Zero;
-            long bestArea = -1;
             Native.EnumWindows(delegate(IntPtr h, IntPtr lp)
             {
                 if (!IsAcrobatMainWindow(h)) return true;
-                Native.RECT r = Native.GetVisualRect(h);
-                long area = (long)r.Width * r.Height;
-                if (area > bestArea)
-                {
-                    bestArea = area;
-                    found = h;
-                }
-                return true;
+                found = h;
+                return false;
             }, IntPtr.Zero);
             return found;
         }
@@ -1504,6 +1514,24 @@ namespace GeminiPdfSidebar
             int minAcro = GetMinAcrobatWidthPx(scale);
             int minH = (int)Math.Round(360 * scale);
             int clampedSb = Math.Max(GetMinSidebarWidthPx(scale), Math.Min(GetMaxSidebarWidthPx(work, scale), sbWidthPx));
+
+            if (!wasZoomed)
+            {
+                int tol = (int)Math.Round(48 * scale);
+                int gapRight = work.Right - origVis.Right;
+                bool fullHeight = origVis.Top == work.Top && origVis.Bottom == work.Bottom;
+                bool flushLeft = origVis.Left == work.Left;
+                if (fullHeight && flushLeft && gapRight > 0 &&
+                    (Math.Abs(gapRight - clampedSb) <= tol || Math.Abs(gapRight - sbWidthPx) <= tol))
+                {
+                    Logger.Info(string.Format(
+                        "Acrobat hwnd=0x{0:X} pre-dock rect looks like leftover docked size (gap={1}px, sb={2}px); treating as maximized",
+                        acro.ToInt64(), gapRight, clampedSb
+                    ));
+                    wasZoomed = true;
+                    origVis = work;
+                }
+            }
 
             DockState st = new DockState();
             st.Hwnd = acro;
@@ -1685,6 +1713,10 @@ namespace GeminiPdfSidebar
                     zTarget,
                     flags
                 );
+                if (st.WasZoomed && !Native.IsZoomed(acroHwnd))
+                {
+                    Native.ShowWindow(acroHwnd, Native.SW_MAXIMIZE);
+                }
                 if (restoreFocus)
                 {
                     Native.SetForegroundWindow(acroHwnd);

@@ -23,17 +23,8 @@ if (-not (Test-Path $CscPath)) {
 
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 
-# If an existing bubble process is running from this binary, stop it before overwriting.
-Get-Process -Name 'GeminiOfficeBubble' -ErrorAction SilentlyContinue | ForEach-Object {
-  try {
-    if ($_.Path -and ($_.Path -eq $OutExe)) {
-      Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
-      Start-Sleep -Milliseconds 200
-    }
-  } catch {
-    # ignore
-  }
-}
+$TempExe = Join-Path $OutDir 'GeminiOfficeBubble.tmp.exe'
+if (Test-Path $TempExe) { Remove-Item $TempExe -Force -ErrorAction SilentlyContinue }
 
 $Refs = @(
   (Join-Path $FrameworkDir 'WPF\PresentationCore.dll'),
@@ -54,7 +45,7 @@ $ArgsList = @(
   '/optimize+',
   '/utf8output',
   "/win32manifest:$ManifestPath",
-  "/out:$OutExe"
+  "/out:$TempExe"
 )
 
 foreach ($r in $Refs) {
@@ -68,8 +59,22 @@ if (-not $Quiet) {
 
 & $CscPath @ArgsList
 if ($LASTEXITCODE -ne 0) {
+  Remove-Item $TempExe -Force -ErrorAction SilentlyContinue
   throw "编译 GeminiOfficeBubble.exe 失败 (exit=$LASTEXITCODE)"
 }
+
+# Stop running instance right before atomic replace so supervisor respawn never races with csc.exe.
+Get-Process -Name 'GeminiOfficeBubble' -ErrorAction SilentlyContinue | ForEach-Object {
+  try {
+    if ($_.Path -and ($_.Path -eq $OutExe)) {
+      Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+      Start-Sleep -Milliseconds 150
+    }
+  } catch {
+    # ignore
+  }
+}
+Move-Item -Path $TempExe -Destination $OutExe -Force
 
 if (-not $Quiet) {
   $sizeKb = [Math]::Round((Get-Item $OutExe).Length / 1KB, 1)

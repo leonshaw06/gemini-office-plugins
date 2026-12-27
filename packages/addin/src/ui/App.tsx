@@ -198,6 +198,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     Record<string, { ok: boolean; message: string }>
   >({});
   const [undoVersion, setUndoVersion] = useState(0);
+  const [undoBusy, setUndoBusy] = useState(false);
   const [turnCheckpoints, setTurnCheckpoints] = useState<
     Record<string, { startDepth: number; count: number }>
   >({});
@@ -215,6 +216,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const messageFeedRef = useRef<HTMLElement | null>(null);
   const isDraggingInFeedRef = useRef(false);
+  const undoBusyRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerRef = useRef<RichComposerHandle | null>(null);
   const permissionMenuRef = useRef<HTMLDivElement | null>(null);
@@ -1066,24 +1068,38 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   };
 
   const handleUndoMutation = async () => {
-    if (!adapter.undoLastMutation) return;
-    await adapter.undoLastMutation();
-    setUndoVersion((v) => v + 1);
-    await refreshContext();
+    if (!adapter.undoLastMutation || undoBusyRef.current) return;
+    undoBusyRef.current = true;
+    setUndoBusy(true);
+    try {
+      await adapter.undoLastMutation();
+      setUndoVersion((v) => v + 1);
+      await refreshContext();
+    } finally {
+      undoBusyRef.current = false;
+      setUndoBusy(false);
+    }
   };
 
   const handleRollbackTurn = async (startDepth: number) => {
-    if (!adapter.undoToDepth) return;
-    await adapter.undoToDepth(startDepth);
-    setTurnCheckpoints((prev) => {
-      const next: Record<string, { startDepth: number; count: number }> = {};
-      for (const [k, v] of Object.entries(prev)) {
-        if (v.startDepth < startDepth) next[k] = v;
-      }
-      return next;
-    });
-    setUndoVersion((v) => v + 1);
-    await refreshContext();
+    if (!adapter.undoToDepth || undoBusyRef.current) return;
+    undoBusyRef.current = true;
+    setUndoBusy(true);
+    try {
+      await adapter.undoToDepth(startDepth);
+      setTurnCheckpoints((prev) => {
+        const next: Record<string, { startDepth: number; count: number }> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (v.startDepth < startDepth) next[k] = v;
+        }
+        return next;
+      });
+      setUndoVersion((v) => v + 1);
+      await refreshContext();
+    } finally {
+      undoBusyRef.current = false;
+      setUndoBusy(false);
+    }
   };
 
   const handleStop = () => {
@@ -1612,9 +1628,10 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
           {latestTurnCheckpoint && latestTurnCheckpoint.remaining >= 2 && adapter.undoToDepth && (
             <button
               type="button"
+              disabled={undoBusy}
               onClick={() => void handleRollbackTurn(latestTurnCheckpoint.startDepth)}
               title={`一次回滚本轮全部 ${latestTurnCheckpoint.remaining} 步修改`}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-50 border border-rose-300 text-rose-900 hover:bg-rose-100 text-[12.5px] font-medium cursor-pointer"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-50 border border-rose-300 text-rose-900 hover:bg-rose-100 text-[12.5px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <RotateCcw className="w-3 h-3" />
               回滚本轮 ({latestTurnCheckpoint.remaining})
@@ -1622,9 +1639,10 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
           )}
           <button
             type="button"
+            disabled={undoBusy}
             onClick={() => void handleUndoMutation()}
             title={undoState.label || '回退上一次 AI 修改'}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-300 text-black hover:bg-amber-100 text-[12.5px] font-medium cursor-pointer"
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-300 text-black hover:bg-amber-100 text-[12.5px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <RotateCcw className="w-3 h-3" />
             撤销
@@ -1939,8 +1957,9 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                       {latestTurnCheckpoint?.msgId === msg.id && adapter.undoToDepth && (
                         <button
                           type="button"
+                          disabled={undoBusy}
                           onClick={() => void handleRollbackTurn(latestTurnCheckpoint.startDepth)}
-                          className="inline-flex items-center gap-1 mr-1.5 text-rose-800 hover:underline cursor-pointer"
+                          className="inline-flex items-center gap-1 mr-1.5 text-rose-800 hover:underline cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           <RotateCcw className="w-3.5 h-3.5" />
                           <span>回滚本轮({latestTurnCheckpoint.remaining})</span>

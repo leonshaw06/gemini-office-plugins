@@ -1206,8 +1206,19 @@ export const readPdfAnnotationsApi = (payload: {
 export const addPdfAnnotationsApi = (payload: {
   filePath?: string;
   annotations: PdfAnnotationInput[];
-  author?: string;
-}) => postPdfJson('/api/pdf/annotations/add', payload);
+}): Promise<
+  Record<string, unknown> & {
+    ok?: boolean;
+    live?: boolean;
+    reloaded?: boolean;
+    saved?: boolean;
+    addedCount?: number;
+    snapshotId?: string;
+    filePath?: string;
+    warning?: string;
+    error?: string;
+  }
+> => postPdfJson('/api/pdf/annotations/add', payload);
 
 export const deletePdfAnnotationsApi = (payload: {
   filePath?: string;
@@ -1251,6 +1262,32 @@ export const managePdfPagesApi = (payload: {
   angle?: number;
   outputPath?: string;
 }) => postPdfJson('/api/pdf/manage-pages', payload);
+
+export async function undoPdfAnnotationsApi(payload: {
+  snapshotId: string;
+  annotIds: string[];
+}): Promise<{
+  ok: boolean;
+  live?: boolean;
+  reloaded?: boolean;
+  removedCount?: number;
+  saved?: boolean;
+  error?: string;
+}> {
+  const res = await fetch('/api/pdf/annotations/undo', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return (await res.json()) as {
+    ok: boolean;
+    live?: boolean;
+    reloaded?: boolean;
+    removedCount?: number;
+    saved?: boolean;
+    error?: string;
+  };
+}
 
 export async function restorePdfSnapshotApi(snapshotId: string): Promise<{
   ok: boolean;

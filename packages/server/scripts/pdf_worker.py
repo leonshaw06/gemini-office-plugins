@@ -1,4 +1,5 @@
 import base64
+import getpass
 import html as html_lib
 import io
 import json
@@ -709,15 +710,92 @@ def default_annot_color(kind: str) -> Tuple[float, float, float]:
     return (1.0, 0.92, 0.23)
 
 
+def _read_xref_float_list(doc: fitz.Document, xref: int, key: str) -> List[float]:
+    if xref <= 0:
+        return []
+    kind, val = doc.xref_get_key(xref, key)
+    if kind == "xref" and val:
+        m = re.match(r"(\d+)\s+0\s+R", str(val).strip())
+        if m:
+            val = doc.xref_object(int(m.group(1)))
+            kind = "array"
+    if kind != "array" or not val:
+        return []
+    nums = re.findall(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", str(val))
+    return [float(n) for n in nums]
+
+
+def annot_to_acro_spec(
+    doc: fitz.Document,
+    annot: fitz.Annot,
+    page_index: int,
+    *,
+    author: str,
+    subject: str,
+    contents: str,
+    name: str,
+    stroke_color: Tuple[float, float, float],
+    fill_color: Optional[Tuple[float, float, float]] = None,
+    text_size: Optional[float] = None,
+    note_icon: Optional[str] = None,
+) -> Dict[str, Any]:
+    annot_type = str(annot.type[1] or "")
+    rect_vals = _read_xref_float_list(doc, annot.xref, "Rect")
+    if len(rect_vals) < 4:
+        r = annot.rect
+        rect_vals = [float(r.x0), float(r.y0), float(r.x1), float(r.y1)]
+    spec: Dict[str, Any] = {
+        "type": annot_type,
+        "page": int(page_index),
+        "rect": [round(v, 3) for v in rect_vals[:4]],
+        "strokeColor": ["RGB", round(float(stroke_color[0]), 4), round(float(stroke_color[1]), 4), round(float(stroke_color[2]), 4)],
+        "author": author,
+        "subject": subject,
+        "contents": contents,
+        "name": name,
+    }
+    if annot_type in ("Highlight", "Underline", "Squiggly", "StrikeOut"):
+        qp = _read_xref_float_list(doc, annot.xref, "QuadPoints")
+        quads: List[List[float]] = []
+        for i in range(0, len(qp) - 7, 8):
+            quads.append([round(v, 3) for v in qp[i : i + 8]])
+        if quads:
+            spec["quads"] = quads
+    if note_icon:
+        spec["noteIcon"] = note_icon
+    if annot_type == "Text":
+        spec["point"] = [round(rect_vals[0], 3), round(rect_vals[3], 3)]
+    if fill_color is not None:
+        spec["fillColor"] = ["RGB", round(float(fill_color[0]), 4), round(float(fill_color[1]), 4), round(float(fill_color[2]), 4)]
+    if text_size is not None:
+        spec["textSize"] = float(text_size)
+    return spec
+
+
+def _default_pdf_author() -> str:
+    env_user = str(os.environ.get("USERNAME") or "").strip()
+    if env_user:
+        return env_user
+    try:
+        u = str(getpass.getuser() or "").strip()
+        if u:
+            return u
+    except Exception:
+        pass
+    return "User"
+
+
 def cmd_add_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
     file_path = str(req.get("filePath") or "")
     items = req.get("annotations") or []
-    default_author = str(req.get("author") or "Gemini Office").strip() or "Gemini Office"
+    plan_only = bool(req.get("planOnly"))
+    default_author = str(req.get("author") or "").strip() or _default_pdf_author()
     if not isinstance(items, list) or len(items) == 0:
         return {"ok": False, "error": "annotations 必须是非空数组"}
 
     doc = open_pdf_or_raise(file_path)
     added_ids: List[str] = []
+    acro_specs: List[Dict[str, Any]] = []
     failed_items: List[Dict[str, Any]] = []
     ts = int(time.time() * 1000)
 
@@ -731,11 +809,12 @@ def cmd_add_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
                 failed_items.append({"index": idx, "kind": kind, "page": page_num, "error": f"页码超出范围 (1–{len(doc)})"})
                 continue
 
-            page = doc[page_num - 1]
+            page_idx = page_num - 1
+            page = doc[page_idx]
             search_text = str(item.get("searchText") or "").strip()
             comment = str(item.get("comment") or "").strip()
             replacement = str(item.get("replacementText") or "").strip()
-            author = str(item.get("author") or default_author).strip() or default_author
+            author = default_author
             occurrence = int(item.get("occurrence") or 0)
             raw_rect = item.get("rect")
             parsed_color = parse_hex_color(str(item.get("color") or "")) or default_annot_color(kind)
@@ -776,15 +855,29 @@ def cmd_add_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
                 else:
                     annot = page.add_strikeout_annot(quads)
                     subj = "删除线批注"
+                subject = str(item.get("subject") or subj)
                 annot.set_colors(stroke=parsed_color)
                 annot.set_info(
                     title=author,
-                    subject=str(item.get("subject") or subj),
+                    subject=subject,
                     content=comment,
                 )
                 annot.set_name(base_id)
                 annot.update()
                 added_ids.append(base_id)
+                if plan_only:
+                    acro_specs.append(
+                        annot_to_acro_spec(
+                            doc,
+                            annot,
+                            page_idx,
+                            author=author,
+                            subject=subject,
+                            contents=comment,
+                            name=base_id,
+                            stroke_color=parsed_color,
+                        )
+                    )
 
             elif kind == "replace":
                 if not quads:
@@ -805,6 +898,19 @@ def cmd_add_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
                 strike.set_name(base_id)
                 strike.update()
                 added_ids.append(base_id)
+                if plan_only:
+                    acro_specs.append(
+                        annot_to_acro_spec(
+                            doc,
+                            strike,
+                            page_idx,
+                            author=author,
+                            subject="替换建议",
+                            contents=full_content,
+                            name=base_id,
+                            stroke_color=parsed_color,
+                        )
+                    )
 
                 last_rect = quads[-1].rect
                 caret_pt = fitz.Point(min(page.rect.width - 12, last_rect.x1 + 1), last_rect.y1)
@@ -819,6 +925,19 @@ def cmd_add_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
                 caret.set_name(caret_id)
                 caret.update()
                 added_ids.append(caret_id)
+                if plan_only:
+                    acro_specs.append(
+                        annot_to_acro_spec(
+                            doc,
+                            caret,
+                            page_idx,
+                            author=author,
+                            subject="替换建议",
+                            contents=full_content,
+                            name=caret_id,
+                            stroke_color=parsed_color,
+                        )
+                    )
 
             elif kind == "note":
                 if quads:
@@ -826,16 +945,32 @@ def cmd_add_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
                     pt = fitz.Point(min(page.rect.width - 24, br.x1 + 6), max(20, br.y0))
                 else:
                     pt = fitz.Point(min(page.rect.width - 36, 48), 64 + (idx * 22) % 400)
-                note = page.add_text_annot(pt, comment or "AI 批注", icon="Note")
+                note_text = comment or "AI 批注"
+                note_subject = str(item.get("subject") or "批注便签")
+                note = page.add_text_annot(pt, note_text, icon="Note")
                 note.set_colors(stroke=parsed_color)
                 note.set_info(
                     title=author,
-                    subject=str(item.get("subject") or "批注便签"),
-                    content=comment or "AI 批注",
+                    subject=note_subject,
+                    content=note_text,
                 )
                 note.set_name(base_id)
                 note.update()
                 added_ids.append(base_id)
+                if plan_only:
+                    acro_specs.append(
+                        annot_to_acro_spec(
+                            doc,
+                            note,
+                            page_idx,
+                            author=author,
+                            subject=note_subject,
+                            contents=note_text,
+                            name=base_id,
+                            stroke_color=parsed_color,
+                            note_icon="Note",
+                        )
+                    )
 
             elif kind == "freetext":
                 if isinstance(raw_rect, list) and len(raw_rect) == 4:
@@ -846,25 +981,53 @@ def cmd_add_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
                 else:
                     ft_rect = fitz.Rect(48, 48, min(page.rect.width - 48, 320), 96)
                 text_body = comment or replacement or "批注"
+                ft_subject = str(item.get("subject") or "文本框批注")
+                ft_size = float(item.get("fontSize") or 10)
+                ft_fill = (1.0, 0.99, 0.92)
                 ft = page.add_freetext_annot(
                     ft_rect,
                     text_body,
-                    fontsize=float(item.get("fontSize") or 10),
+                    fontsize=ft_size,
                     fontname="china-ss" if has_cjk(text_body) else "helv",
                     text_color=parsed_color,
-                    fill_color=(1.0, 0.99, 0.92),
-                    border_color=parsed_color,
+                    fill_color=ft_fill,
                 )
                 ft.set_info(
                     title=author,
-                    subject=str(item.get("subject") or "文本框批注"),
+                    subject=ft_subject,
                     content=text_body,
                 )
                 ft.set_name(base_id)
                 ft.update()
                 added_ids.append(base_id)
+                if plan_only:
+                    acro_specs.append(
+                        annot_to_acro_spec(
+                            doc,
+                            ft,
+                            page_idx,
+                            author=author,
+                            subject=ft_subject,
+                            contents=text_body,
+                            name=base_id,
+                            stroke_color=parsed_color,
+                            fill_color=ft_fill,
+                            text_size=ft_size,
+                        )
+                    )
             else:
                 failed_items.append({"index": idx, "kind": kind, "page": page_num, "error": f"不支持的批注类型：{kind}"})
+
+        if plan_only:
+            doc.close()
+            return {
+                "ok": len(added_ids) > 0,
+                "addedCount": len(added_ids),
+                "addedIds": added_ids,
+                "acroSpecs": acro_specs,
+                "failedItems": failed_items,
+                "error": None if added_ids else "未能添加任何批注（请检查页码与 searchText 是否准确）",
+            }
 
         if added_ids:
             tmp_path = save_doc_atomic(doc, file_path)
@@ -1629,11 +1792,344 @@ def cmd_manage_pages(req: Dict[str, Any]) -> Dict[str, Any]:
         raise
 
 
+def _cluster_blocks_reading_order(blocks: List[Dict[str, Any]], page_width: float) -> List[Dict[str, Any]]:
+    """Order text blocks into human reading order (full-width bands + left-to-right columns)."""
+    valid: List[Dict[str, Any]] = []
+    for b in blocks:
+        if b.get("type") != 0:
+            continue
+        bb = b.get("bbox") or (0, 0, 0, 0)
+        if bb[2] <= bb[0] or bb[3] <= bb[1]:
+            continue
+        valid.append(b)
+    if len(valid) <= 1:
+        return valid
+
+    wide_thresh = max(120.0, page_width * 0.62)
+    # Sort initially by top Y so full-width titles/headers partition narrow column bands cleanly
+    by_top = sorted(valid, key=lambda b: (float(b["bbox"][1]), float(b["bbox"][0])))
+
+    ordered: List[Dict[str, Any]] = []
+    narrow_band: List[Dict[str, Any]] = []
+
+    def flush_narrow_band(items: List[Dict[str, Any]]) -> None:
+        if not items:
+            return
+        cols: List[Dict[str, Any]] = []
+        for blk in sorted(items, key=lambda b: float(b["bbox"][0])):
+            bx0, _, bx1, _ = [float(v) for v in blk["bbox"]]
+            bw = max(1.0, bx1 - bx0)
+            placed = False
+            for col in cols:
+                ox0 = max(bx0, col["x0"])
+                ox1 = min(bx1, col["x1"])
+                overlap = max(0.0, ox1 - ox0)
+                min_w = min(bw, max(1.0, col["x1"] - col["x0"]))
+                if overlap >= 0.35 * min_w:
+                    col["blocks"].append(blk)
+                    col["x0"] = min(col["x0"], bx0)
+                    col["x1"] = max(col["x1"], bx1)
+                    placed = True
+                    break
+            if not placed:
+                cols.append({"x0": bx0, "x1": bx1, "blocks": [blk]})
+        cols.sort(key=lambda c: c["x0"])
+        for col in cols:
+            col["blocks"].sort(key=lambda b: (float(b["bbox"][1]), float(b["bbox"][0])))
+            for blk in col["blocks"]:
+                blk["_col_x0"] = col["x0"]
+                blk["_col_x1"] = col["x1"]
+                ordered.append(blk)
+
+    for blk in by_top:
+        bx0, _, bx1, _ = [float(v) for v in blk["bbox"]]
+        if (bx1 - bx0) >= wide_thresh:
+            flush_narrow_band(narrow_band)
+            narrow_band = []
+            blk["_col_x0"] = bx0
+            blk["_col_x1"] = bx1
+            ordered.append(blk)
+        else:
+            narrow_band.append(blk)
+    flush_narrow_band(narrow_band)
+    return ordered
+
+
+def cmd_extract_selection(req: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract character-accurate selection text and PDF bbox without touching Acrobat's UI selection."""
+    file_path = str(req.get("filePath") or "").strip()
+    if not file_path:
+        return {"ok": False, "error": "缺少 filePath"}
+
+    page_num1 = max(1, int(req.get("page") or 1))
+    x0 = float(req.get("x0") or 0.0)
+    y0 = float(req.get("y0") or 0.0)
+    x1 = float(req.get("x1") or 0.0)
+    y1 = float(req.get("y1") or 0.0)
+    click_count = max(1, int(req.get("clickCount") or 1))
+
+    doc = open_pdf_or_raise(file_path)
+    try:
+        if len(doc) == 0:
+            return {"ok": True, "hasSelection": False, "text": ""}
+        pno = max(0, min(len(doc) - 1, page_num1 - 1))
+        page = doc[pno]
+        pw = float(page.rect.width)
+        ph = float(page.rect.height)
+        raw = page.get_text("rawdict")
+    finally:
+        doc.close()
+
+    ordered_blocks = _cluster_blocks_reading_order(raw.get("blocks") or [], pw)
+    lines: List[Dict[str, Any]] = []
+    all_chars: List[Dict[str, Any]] = []
+
+    for bi, blk in enumerate(ordered_blocks):
+        col_x0 = float(blk.get("_col_x0", blk["bbox"][0]))
+        col_x1 = float(blk.get("_col_x1", blk["bbox"][2]))
+        for ln in blk.get("lines") or []:
+            lbb = ln.get("bbox") or (0, 0, 0, 0)
+            lx0, ly0, lx1, ly1 = float(lbb[0]), float(lbb[1]), float(lbb[2]), float(lbb[3])
+            ln_chars: List[Dict[str, Any]] = []
+            for sp in ln.get("spans") or []:
+                for c in sp.get("chars") or []:
+                    ch = str(c.get("c") or "")
+                    if not ch:
+                        continue
+                    cbb = c.get("bbox") or lbb
+                    ln_chars.append({
+                        "c": ch,
+                        "x0": float(cbb[0]),
+                        "y0": float(cbb[1]),
+                        "x1": float(cbb[2]),
+                        "y1": float(cbb[3]),
+                    })
+            if not any(not item["c"].isspace() for item in ln_chars):
+                continue
+            line_idx = len(lines)
+            start_gi = len(all_chars)
+            for item in ln_chars:
+                item["line_idx"] = line_idx
+                item["block_idx"] = bi
+                all_chars.append(item)
+            end_gi = len(all_chars)
+            lines.append({
+                "line_idx": line_idx,
+                "block_idx": bi,
+                "x0": lx0,
+                "y0": ly0,
+                "x1": lx1,
+                "y1": ly1,
+                "col_x0": col_x0,
+                "col_x1": col_x1,
+                "start_gi": start_gi,
+                "end_gi": end_gi,
+                "chars": ln_chars,
+            })
+
+    if not lines or not all_chars:
+        return {"ok": True, "hasSelection": False, "page": pno + 1, "text": ""}
+
+    def build_result(picked_slice: List[Dict[str, Any]]) -> Dict[str, Any]:
+        non_ws = [c for c in picked_slice if not c["c"].isspace()]
+        if not non_ws:
+            return {"ok": True, "hasSelection": False, "page": pno + 1, "text": ""}
+        ux0 = min(c["x0"] for c in non_ws)
+        uy0 = min(c["y0"] for c in non_ws)
+        ux1 = max(c["x1"] for c in non_ws)
+        uy1 = max(c["y1"] for c in non_ws)
+
+        parts: List[str] = []
+        prev_line = -1
+        prev_block = -1
+        for c in picked_slice:
+            li = c["line_idx"]
+            bi = c["block_idx"]
+            if prev_line != -1 and li != prev_line:
+                if bi != prev_block:
+                    parts.append("\n")
+                else:
+                    last_ch = parts[-1][-1] if parts and parts[-1] else ""
+                    next_ch = c["c"][0]
+                    if last_ch and not last_ch.isspace() and not next_ch.isspace():
+                        if last_ch == "-" or (has_cjk(last_ch) and has_cjk(next_ch)):
+                            pass
+                        else:
+                            parts.append(" ")
+            parts.append(c["c"])
+            prev_line = li
+            prev_block = bi
+
+        text = "".join(parts).strip()
+        if not text:
+            return {"ok": True, "hasSelection": False, "page": pno + 1, "text": ""}
+        return {
+            "ok": True,
+            "hasSelection": True,
+            "page": pno + 1,
+            "pageWidth": pw,
+            "pageHeight": ph,
+            "text": text,
+            "rect": [round(ux0, 2), round(uy0, 2), round(ux1, 2), round(uy1, 2)],
+        }
+
+    if click_count == 2:
+        best_ln = None
+        best_ci = -1
+        best_dist = 1e9
+        for ln in lines:
+            if y1 < ln["y0"] - 4.0 or y1 > ln["y1"] + 4.0:
+                continue
+            for ci, c in enumerate(ln["chars"]):
+                if c["c"].isspace():
+                    continue
+                if x1 < c["x0"] - 5.0 or x1 > c["x1"] + 5.0:
+                    continue
+                dx = 0.0 if c["x0"] <= x1 <= c["x1"] else min(abs(x1 - c["x0"]), abs(x1 - c["x1"]))
+                dy = 0.0 if c["y0"] <= y1 <= c["y1"] else min(abs(y1 - c["y0"]), abs(y1 - c["y1"]))
+                d = dx + dy
+                if d < best_dist:
+                    best_dist = d
+                    best_ln = ln
+                    best_ci = ci
+        if best_ln is None or best_ci < 0:
+            return {"ok": True, "hasSelection": False, "page": pno + 1, "text": ""}
+        lchars = best_ln["chars"]
+        seed_ch = lchars[best_ci]["c"]
+        lo = best_ci
+        hi = best_ci + 1
+        if has_cjk(seed_ch):
+            # Keep CJK double-click concise around the clicked character/word
+            while lo > 0 and has_cjk(lchars[lo - 1]["c"]) and (best_ci - lo) < 3:
+                lo -= 1
+            while hi < len(lchars) and has_cjk(lchars[hi]["c"]) and (hi - best_ci) <= 3:
+                hi += 1
+        elif seed_ch.isalnum() or seed_ch in "_+-":
+            def is_word_ch(s: str) -> bool:
+                return s.isalnum() or s in "_+-'"
+            while lo > 0 and is_word_ch(lchars[lo - 1]["c"]):
+                lo -= 1
+            while hi < len(lchars) and is_word_ch(lchars[hi]["c"]):
+                hi += 1
+        return build_result(lchars[lo:hi])
+
+    if click_count >= 3:
+        best_ln = None
+        best_dy = 1e9
+        for ln in lines:
+            if y1 < ln["y0"] - 5.0 or y1 > ln["y1"] + 5.0:
+                continue
+            if x1 < ln["x0"] - 20.0 or x1 > ln["x1"] + 20.0:
+                continue
+            dy = abs((ln["y0"] + ln["y1"]) * 0.5 - y1)
+            if dy < best_dy:
+                best_dy = dy
+                best_ln = ln
+        if best_ln is None:
+            return {"ok": True, "hasSelection": False, "page": pno + 1, "text": ""}
+        return build_result(best_ln["chars"])
+
+    # click_count == 1: Drag or Shift+Click selection from (x0, y0) to (x1, y1)
+    if abs(x0 - x1) < 1.5 and abs(y0 - y1) < 1.5:
+        return {"ok": True, "hasSelection": False, "page": pno + 1, "text": ""}
+
+    def locate_cursor(px: float, py: float) -> int:
+        def col_hdist(ln: Dict[str, Any]) -> float:
+            if px < ln["col_x0"]:
+                return ln["col_x0"] - px
+            if px > ln["col_x1"]:
+                return px - ln["col_x1"]
+            return 0.0
+
+        # 1. Strictly prefer columns whose actual X span (with tiny 3pt tolerance, narrower than any gutter) contains px
+        col_lines = [
+            ln for ln in lines
+            if (ln["col_x0"] - 3.0) <= px <= (ln["col_x1"] + 3.0)
+        ]
+        # If both a full-width header/footer and a body column contain px, prefer lines whose vertical band is closer to py
+        if col_lines:
+            on_exact = [ln for ln in col_lines if (ln["y0"] - 3.5) <= py <= (ln["y1"] + 3.5)]
+            if on_exact:
+                col_lines = on_exact
+            else:
+                # Filter to the column cluster that vertically brackets or sits closest to py
+                col_keys = set((round(ln["col_x0"], 1), round(ln["col_x1"], 1)) for ln in col_lines)
+                if len(col_keys) > 1:
+                    def cluster_vdist(ck: Tuple[float, float]) -> float:
+                        c_lns = [ln for ln in col_lines if (round(ln["col_x0"], 1), round(ln["col_x1"], 1)) == ck]
+                        min_y = min(ln["y0"] for ln in c_lns)
+                        max_y = max(ln["y1"] for ln in c_lns)
+                        if py < min_y:
+                            return min_y - py
+                        if py > max_y:
+                            return py - max_y
+                        return 0.0
+                    best_ck = min(col_keys, key=cluster_vdist)
+                    col_lines = [ln for ln in col_lines if (round(ln["col_x0"], 1), round(ln["col_x1"], 1)) == best_ck]
+        else:
+            # px is in a margin or gutter: pick only the single closest column horizontally (excluding far vertical outliers like page numbers)
+            body_candidates = [ln for ln in lines if abs(((ln["y0"] + ln["y1"]) * 0.5) - py) <= 120.0] or lines
+            min_hd = min(col_hdist(ln) for ln in body_candidates)
+            col_lines = [ln for ln in body_candidates if col_hdist(ln) <= min_hd + 2.5]
+
+        on_lines = [
+            ln for ln in col_lines
+            if (ln["y0"] - 3.5) <= py <= (ln["y1"] + 3.5)
+        ]
+        if on_lines:
+            target_ln = min(on_lines, key=lambda ln: abs((ln["y0"] + ln["y1"]) * 0.5 - py))
+            for k, c in enumerate(target_ln["chars"]):
+                cmid = (c["x0"] + c["x1"]) * 0.5
+                if px <= cmid:
+                    return int(target_ln["start_gi"]) + k
+            return int(target_ln["end_gi"])
+
+        above = [ln for ln in col_lines if ln["y1"] < py]
+        below = [ln for ln in col_lines if ln["y0"] > py]
+        if above:
+            last_above = max(above, key=lambda ln: (ln["y1"], ln["end_gi"]))
+            return int(last_above["end_gi"])
+        if below:
+            first_below = min(below, key=lambda ln: (ln["y0"], ln["start_gi"]))
+            return int(first_below["start_gi"])
+        return 0
+
+    g0 = locate_cursor(x0, y0)
+    g1 = locate_cursor(x1, y1)
+    lo_g = max(0, min(g0, g1))
+    hi_g = min(len(all_chars), max(g0, g1))
+    if hi_g <= lo_g:
+        return {"ok": True, "hasSelection": False, "page": pno + 1, "text": ""}
+
+    picked = all_chars[lo_g:hi_g]
+    non_ws = [c for c in picked if not c["c"].isspace()]
+    if not non_ws:
+        return {"ok": True, "hasSelection": False, "page": pno + 1, "text": ""}
+
+    ux0 = min(c["x0"] for c in non_ws)
+    uy0 = min(c["y0"] for c in non_ws)
+    ux1 = max(c["x1"] for c in non_ws)
+    uy1 = max(c["y1"] for c in non_ws)
+
+    min_dx, max_dx = min(x0, x1), max(x0, x1)
+    min_dy, max_dy = min(y0, y1), max(y0, y1)
+
+    # Empty-margin / column-gutter drag guard:
+    # Reject drags that occurred entirely outside the selected text's horizontal or vertical span.
+    if max_dx < ux0 - 6.0 or min_dx > ux1 + 6.0:
+        return {"ok": True, "hasSelection": False, "page": pno + 1, "text": ""}
+    if max_dy < uy0 - 6.0 or min_dy > uy1 + 6.0:
+        return {"ok": True, "hasSelection": False, "page": pno + 1, "text": ""}
+
+    return build_result(picked)
+
+
 HANDLERS = {
     "probe": cmd_probe,
     "outline": cmd_outline,
     "read_pages": cmd_read_pages,
     "search": cmd_search,
+    "extract_selection": cmd_extract_selection,
     "read_annotations": cmd_read_annotations,
     "add_annotations": cmd_add_annotations,
     "delete_annotations": cmd_delete_annotations,
@@ -1645,19 +2141,35 @@ HANDLERS = {
 }
 
 
-def main() -> None:
+def _dispatch_raw_json(raw: str) -> Dict[str, Any]:
     try:
-        raw = sys.stdin.buffer.read().decode("utf-8")
         req = json.loads(raw) if raw.strip() else {}
         cmd = str(req.get("command") or "").strip()
         handler = HANDLERS.get(cmd)
         if not handler:
-            result = {"ok": False, "error": f"未知 PDF 命令：{cmd}"}
-        else:
-            result = handler(req)
+            return {"ok": False, "error": f"未知 PDF 命令：{cmd}"}
+        return handler(req)
     except Exception as exc:
-        result = {"ok": False, "error": str(exc)}
+        return {"ok": False, "error": str(exc)}
 
+
+def main() -> None:
+    if "--daemon" in sys.argv[1:]:
+        while True:
+            raw_line = sys.stdin.buffer.readline()
+            if not raw_line:
+                break
+            line_str = raw_line.decode("utf-8", errors="replace").strip()
+            if not line_str:
+                continue
+            result = _dispatch_raw_json(line_str)
+            out = json.dumps(result, ensure_ascii=False) + "\n"
+            sys.stdout.buffer.write(out.encode("utf-8"))
+            sys.stdout.buffer.flush()
+        return
+
+    raw = sys.stdin.buffer.read().decode("utf-8")
+    result = _dispatch_raw_json(raw)
     out = json.dumps(result, ensure_ascii=False) + "\n"
     sys.stdout.buffer.write(out.encode("utf-8"))
     sys.stdout.buffer.flush()

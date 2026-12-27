@@ -24,6 +24,7 @@ import {
   renderPdfPageApi,
   restorePdfSnapshotApi,
   searchPdfTextApi,
+  undoPdfAnnotationsApi,
   type PdfAnnotationInput,
   type PdfBodyTextEditInput,
 } from '../../core/api';
@@ -39,6 +40,7 @@ interface PdfUndoEntry {
   snapshotId: string;
   label: string;
   filePath?: string;
+  annotIds?: string[];
 }
 
 const PDF_TOOLS: ToolDefinition[] = [
@@ -133,7 +135,7 @@ const PDF_TOOLS: ToolDefinition[] = [
       properties: {
         startPage: { type: 'integer', description: '可选：起始页码（1-based）' },
         endPage: { type: 'integer', description: '可选：结束页码（1-based）' },
-        author: { type: 'string', description: '可选：按作者名筛选（如 Gemini Office）' },
+        author: { type: 'string', description: '可选：按作者名筛选（如当前用户名）' },
         filePath: { type: 'string', description: '可选：指定 PDF 路径' },
       },
     },
@@ -141,7 +143,7 @@ const PDF_TOOLS: ToolDefinition[] = [
   {
     name: 'pdf_add_annotations',
     description:
-      '【批量批注/高亮/替换建议】在当前 PDF 上原子写入多条批注并自动备份快照（支持一键撤销/整轮回滚），写入后自动在 Acrobat 中重载并定位回原页。kind 支持：highlight（高亮）、underline（下划线）、squiggly（波浪线）、strikeout（删除线）、note（便签）、freetext（自由文本）、replace（替换建议：自动创建红色删除线 + 配对插入符 Caret 批注）。',
+      '【批量批注/高亮/替换建议】在当前 PDF 上原子写入多条批注并自动备份快照（支持一键撤销/整轮回滚），写入时优先通过 Acrobat 实时添加且不关闭或重开文档（若不可用则自动重载）。批注者自动使用当前登录用户名。kind 支持：highlight（高亮）、underline（下划线）、squiggly（波浪线）、strikeout（删除线）、note（便签）、freetext（自由文本）、replace（替换建议：自动创建红色删除线 + 配对插入符 Caret 批注）。',
     category: 'write',
     host: 'pdf',
     parameters: {
@@ -174,7 +176,6 @@ const PDF_TOOLS: ToolDefinition[] = [
             required: ['kind', 'page'],
           },
         },
-        author: { type: 'string', description: '可选：批注作者名（默认 Gemini Office）' },
         filePath: { type: 'string', description: '可选：指定 PDF 路径' },
       },
       required: ['annotations'],
@@ -195,7 +196,7 @@ const PDF_TOOLS: ToolDefinition[] = [
           description: '要删除的批注 ID 列表（来自 pdf_read_annotations）',
         },
         page: { type: 'integer', description: '可选：限定删除该页码上的批注（1-based）' },
-        author: { type: 'string', description: '可选：按作者名筛选删除（如 Gemini Office）' },
+        author: { type: 'string', description: '可选：按作者名筛选删除（如当前用户名）' },
         filePath: { type: 'string', description: '可选：指定 PDF 路径' },
       },
     },
@@ -479,12 +480,18 @@ export class PdfHostAdapter implements HostAdapter {
     }
   }
 
-  private pushUndo(snapshotId: unknown, label: string, filePath?: unknown): void {
+  private pushUndo(
+    snapshotId: unknown,
+    label: string,
+    filePath?: unknown,
+    annotIds?: string[],
+  ): void {
     if (typeof snapshotId === 'string' && snapshotId.trim()) {
       this.undoStack.push({
         snapshotId: snapshotId.trim(),
         label,
         filePath: typeof filePath === 'string' ? filePath : undefined,
+        annotIds: annotIds && annotIds.length > 0 ? annotIds : undefined,
       });
       if (this.undoStack.length > 40) {
         this.undoStack.shift();
@@ -580,13 +587,18 @@ export class PdfHostAdapter implements HostAdapter {
         const res = await addPdfAnnotationsApi({
           filePath: typeof a.filePath === 'string' ? a.filePath : undefined,
           annotations,
-          author: typeof a.author === 'string' ? a.author : undefined,
         });
         if (res.ok) {
+          const liveAnnotIds =
+            res.live === true && Array.isArray(res.addedIds)
+              ? (res.addedIds as unknown[])
+                  .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+              : undefined;
           this.pushUndo(
             res.snapshotId,
             `添加 ${String(res.addedCount ?? annotations.length)} 条批注`,
             res.filePath,
+            liveAnnotIds && liveAnnotIds.length > 0 ? liveAnnotIds : undefined,
           );
         }
         return {
@@ -594,7 +606,13 @@ export class PdfHostAdapter implements HostAdapter {
           name: call.name,
           ok: Boolean(res.ok),
           summary: res.ok
-            ? `已写入 ${String(res.addedCount ?? 0)} 条批注${res.reloaded ? '（已在 Acrobat 重载）' : ''}`
+            ? `已写入 ${String(res.addedCount ?? 0)} 条批注${
+                res.live
+                  ? '（已在 Acrobat 中实时添加）'
+                  : res.reloaded
+                    ? '（已在 Acrobat 重载）'
+                    : ''
+              }`
             : undefined,
           error: res.ok ? undefined : String(res.error || '写入 PDF 批注失败'),
           output: res,
@@ -840,13 +858,22 @@ export class PdfHostAdapter implements HostAdapter {
     if (!top) {
       return { ok: false, message: '没有可撤销的 PDF 修改快照' };
     }
-    const res = await restorePdfSnapshotApi(top.snapshotId);
+    const res =
+      top.annotIds && top.annotIds.length > 0
+        ? await undoPdfAnnotationsApi({ snapshotId: top.snapshotId, annotIds: top.annotIds })
+        : await restorePdfSnapshotApi(top.snapshotId);
     if (!res.ok) {
       return { ok: false, message: res.error || '恢复 PDF 快照失败' };
     }
+    const suffix =
+      'live' in res && res.live
+        ? '（已在 Acrobat 中实时撤销）'
+        : res.reloaded
+          ? '（Acrobat 已自动重载）'
+          : '';
     return {
       ok: true,
-      message: `已撤销：${top.label}${res.reloaded ? '（Acrobat 已自动重载）' : ''}`,
+      message: `已撤销：${top.label}${suffix}`,
     };
   }
 
@@ -858,17 +885,38 @@ export class PdfHostAdapter implements HostAdapter {
     if (count <= 0) {
       return { ok: true, undoneCount: 0, message: '没有需要回滚的 PDF 修改' };
     }
+    const slice = this.undoStack.slice(safeTarget);
+    const earliest = slice[0]!;
+    const firstFile = (earliest.filePath || '').toLowerCase();
+    const canLiveUndo =
+      Boolean(firstFile) &&
+      slice.every(
+        (entry) =>
+          Boolean(entry.annotIds && entry.annotIds.length > 0) &&
+          (entry.filePath || '').toLowerCase() === firstFile,
+      );
+
     // Restoring the earliest snapshot in this turn restores the exact pre-turn bytes in one reload!
-    const earliest = this.undoStack[safeTarget]!;
-    const res = await restorePdfSnapshotApi(earliest.snapshotId);
+    const res = canLiveUndo
+      ? await undoPdfAnnotationsApi({
+          snapshotId: earliest.snapshotId,
+          annotIds: slice.flatMap((entry) => entry.annotIds!),
+        })
+      : await restorePdfSnapshotApi(earliest.snapshotId);
     if (!res.ok) {
       return { ok: false, undoneCount: 0, message: res.error || '回滚 PDF 快照失败' };
     }
     this.undoStack.length = safeTarget;
+    const suffix =
+      'live' in res && res.live
+        ? '（已在 Acrobat 中实时撤销）'
+        : res.reloaded
+          ? '（Acrobat 已自动重载）'
+          : '';
     return {
       ok: true,
       undoneCount: count,
-      message: `已原子回滚本轮 ${count} 步 PDF 修改${res.reloaded ? '（Acrobat 已自动重载）' : ''}`,
+      message: `已原子回滚本轮 ${count} 步 PDF 修改${suffix}`,
     };
   }
 

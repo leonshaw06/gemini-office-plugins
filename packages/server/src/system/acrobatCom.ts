@@ -1,5 +1,7 @@
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 export interface AcrobatActiveDocResult {
@@ -36,6 +38,8 @@ export interface AcrobatReloadCloseResult {
   unsupported?: boolean;
   wasOpen: boolean;
   savedPage?: number;
+  savedZoomType?: number;
+  savedZoom?: number;
   filePath?: string;
   savedDirty?: boolean;
   error?: string;
@@ -45,6 +49,40 @@ export interface AcrobatReloadOpenResult {
   ok: boolean;
   unsupported?: boolean;
   page?: number;
+  error?: string;
+}
+
+export interface AcrobatAnnotSpec {
+  type: string;
+  page: number;
+  rect: number[];
+  quads?: number[][];
+  strokeColor?: [string, number, number, number];
+  fillColor?: [string, number, number, number];
+  textSize?: number;
+  noteIcon?: string;
+  author?: string;
+  subject?: string;
+  contents?: string;
+  name?: string;
+}
+
+export interface AcrobatLiveApplyResult {
+  ok: boolean;
+  unsupported?: boolean;
+  notOpen?: boolean;
+  appliedCount?: number;
+  names?: string[];
+  saved?: boolean;
+  error?: string;
+}
+
+export interface AcrobatLiveRemoveResult {
+  ok: boolean;
+  unsupported?: boolean;
+  notOpen?: boolean;
+  removedCount?: number;
+  saved?: boolean;
   error?: string;
 }
 
@@ -125,53 +163,89 @@ function runPowerShellJson<T>(
   payload: unknown,
   timeoutMs = 15_000,
 ): Promise<{ ok: true; data: T } | { ok: false; error: string }> {
-  const encodedPayload = Buffer.from(JSON.stringify(payload ?? {}), 'utf8').toString('base64');
-  const fullScript = [
-    "$ErrorActionPreference = 'Stop'",
-    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-    'try { Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction SilentlyContinue } catch {}',
-    `$reqJson = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedPayload}'))`,
-    '$req = $reqJson | ConvertFrom-Json',
-    script,
-  ].join('\n');
+  const token = `${Date.now()}_${process.pid}_${crypto.randomBytes(6).toString('hex')}`;
+  const tmpDir = os.tmpdir();
+  const payloadPath = path.join(tmpDir, `gemini-acro-req-${token}.json`);
+  const scriptPath = path.join(tmpDir, `gemini-acro-cmd-${token}.ps1`);
+  const cleanup = () => {
+    try {
+      fs.unlinkSync(payloadPath);
+    } catch {
+      // ignore
+    }
+    try {
+      fs.unlinkSync(scriptPath);
+    } catch {
+      // ignore
+    }
+  };
 
-  const encodedCmd = Buffer.from(fullScript, 'utf16le').toString('base64');
+  try {
+    fs.writeFileSync(payloadPath, JSON.stringify(payload ?? {}), 'utf8');
+    const escapedPayloadPath = payloadPath.replace(/'/g, "''");
+    const fullScript = [
+      "$ErrorActionPreference = 'Stop'",
+      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+      'try { Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction SilentlyContinue } catch {}',
+      `$reqJson = [System.IO.File]::ReadAllText('${escapedPayloadPath}', [System.Text.Encoding]::UTF8)`,
+      '$req = $reqJson | ConvertFrom-Json',
+      script,
+    ].join('\r\n');
+    // UTF-8 BOM ensures Windows PowerShell 5.1 reads non-ASCII literals properly
+    fs.writeFileSync(scriptPath, `\uFEFF${fullScript}`, 'utf8');
+  } catch (err) {
+    cleanup();
+    return Promise.resolve({
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
   return new Promise((resolve) => {
-    execFile(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand', encodedCmd],
-      {
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: timeoutMs,
-        maxBuffer: 4 * 1024 * 1024,
-      },
-      (err, stdout, stderr) => {
-        const trimmed = (stdout || '').trim();
-        const lines = trimmed ? trimmed.split(/\r?\n/) : [];
-        const lastLine = lines.length > 0 ? lines[lines.length - 1]!.trim() : '';
-        if (lastLine.startsWith('{') && lastLine.endsWith('}')) {
-          try {
-            const parsed = JSON.parse(lastLine) as T;
-            resolve({ ok: true, data: parsed });
-            return;
-          } catch {
-            // fall through to error handling
+    try {
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+        {
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: timeoutMs,
+          maxBuffer: 4 * 1024 * 1024,
+        },
+        (err, stdout, stderr) => {
+          cleanup();
+          const trimmed = (stdout || '').trim();
+          const lines = trimmed ? trimmed.split(/\r?\n/) : [];
+          const lastLine = lines.length > 0 ? lines[lines.length - 1]!.trim() : '';
+          if (lastLine.startsWith('{') && lastLine.endsWith('}')) {
+            try {
+              const parsed = JSON.parse(lastLine) as T;
+              resolve({ ok: true, data: parsed });
+              return;
+            } catch {
+              // fall through to error handling
+            }
           }
-        }
-        if (err) {
+          if (err) {
+            resolve({
+              ok: false,
+              error: (stderr || trimmed || err.message || 'PowerShell Acrobat COM 调用失败').trim(),
+            });
+            return;
+          }
           resolve({
             ok: false,
-            error: (stderr || trimmed || err.message || 'PowerShell Acrobat COM 调用失败').trim(),
+            error: (trimmed || stderr || 'Acrobat COM 返回了空结果').trim(),
           });
-          return;
-        }
-        resolve({
-          ok: false,
-          error: (trimmed || stderr || 'Acrobat COM 返回了空结果').trim(),
-        });
-      },
-    );
+        },
+      );
+    } catch (err) {
+      cleanup();
+      resolve({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   });
 }
 
@@ -222,11 +296,14 @@ function Resolve-PathFallback([string]$fileName) {
     }
   } catch {}
 
-  # 2. Inspect Acrobat DC recent files MRU in registry
+  # 2. Inspect Acrobat DC recent files MRU in registry (numeric order c1, c2, ... = most recent first)
   try {
     $mruKey = 'HKCU:\\Software\\Adobe\\Adobe Acrobat\\DC\\AVGeneral\\cRecentFiles'
     if (Test-Path $mruKey) {
-      foreach ($sub in (Get-ChildItem $mruKey -ErrorAction SilentlyContinue)) {
+      $subs = @(Get-ChildItem $mruKey -ErrorAction SilentlyContinue | Sort-Object {
+        if ($_.PSChildName -match '^c(\\d+)$') { [int]$Matches[1] } else { 999999 }
+      })
+      foreach ($sub in $subs) {
         try {
           $di = [string](Get-ItemProperty $sub.PSPath -ErrorAction SilentlyContinue).tDIText
           $win = Convert-AcroDiToWin $di
@@ -241,6 +318,42 @@ function Resolve-PathFallback([string]$fileName) {
     }
   } catch {}
   return ''
+}
+
+function Resolve-ActiveOrVisibleAvDoc($acroApp) {
+  $av = $null
+  try { $av = $acroApp.GetActiveDoc() } catch { $av = $null }
+  if ($null -ne $av) { return $av }
+
+  $count = 0
+  try { $count = [int]$acroApp.GetNumAVDocs() } catch { $count = 0 }
+  if ($count -le 0) { return $null }
+
+  $winTitle = ''
+  try {
+    $p = Get-Process -Name 'Acrobat','AcroRd32' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero -and $_.MainWindowTitle } | Select-Object -First 1
+    if ($p) {
+      $wt = [string]$p.MainWindowTitle
+      $idx = $wt.IndexOf(' - Adobe Acrobat', [System.StringComparison]::OrdinalIgnoreCase)
+      $winTitle = if ($idx -gt 0) { $wt.Substring(0, $idx).Trim() } else { $wt.Trim() }
+    }
+  } catch {}
+
+  $fallback = $null
+  for ($i = 0; $i -lt $count; $i++) {
+    $cand = $null
+    try { $cand = $acroApp.GetAVDoc($i) } catch { $cand = $null }
+    if ($null -eq $cand) { continue }
+    $t = ''
+    try { $t = ([string]$cand.GetTitle()).Trim() } catch { $t = '' }
+    if ($winTitle -and $t -and ($t.Equals($winTitle, [System.StringComparison]::OrdinalIgnoreCase) -or $winTitle.StartsWith($t, [System.StringComparison]::OrdinalIgnoreCase) -or $t.StartsWith($winTitle, [System.StringComparison]::OrdinalIgnoreCase))) {
+      Release-ComObj $fallback
+      return $cand
+    }
+    Release-ComObj $fallback
+    $fallback = $cand
+  }
+  return $fallback
 }
 
 function Normalize-PathCmp([string]$p) {
@@ -330,7 +443,7 @@ try {
   $acroApp = New-Object -ComObject AcroExch.App
   $openCount = 0
   try { $openCount = [int]$acroApp.GetNumAVDocs() } catch { $openCount = 0 }
-  $av = $acroApp.GetActiveDoc()
+  $av = Resolve-ActiveOrVisibleAvDoc $acroApp
   if ($null -eq $av) {
     Write-Output (@{ ok = $true; acrobatRunning = $true; hasActiveDoc = $false; openDocCount = $openCount } | ConvertTo-Json -Compress)
     exit 0
@@ -452,7 +565,7 @@ try {
     }
   }
   if ($null -eq $av) {
-    $av = $acroApp.GetActiveDoc()
+    $av = Resolve-ActiveOrVisibleAvDoc $acroApp
     if ($null -ne $av) { $pd = $av.GetPDDoc() }
   }
   if ($null -eq $av) {
@@ -550,14 +663,20 @@ try {
   $js = $found.js
   $resolvedPath = if ($found.winPath) { $found.winPath } else { $targetPath }
   $savedPage = 0
+  $savedZoomType = -1
+  $savedZoom = -1
+  try {
+    $pv = $av.GetAVPageView()
+    if ($null -ne $pv) {
+      try { $savedZoomType = [int]$pv.GetZoomType() } catch {}
+      try { $savedZoom = [int]$pv.GetZoom() } catch {}
+    }
+  } catch {}
   $jsPage = Get-AcroJsProp $js 'pageNum'
   if ($null -ne $jsPage) {
     try { $savedPage = [int]$jsPage } catch {}
-  } else {
-    try {
-      $pv = $av.GetAVPageView()
-      if ($null -ne $pv) { $savedPage = [int]$pv.GetPageNum() }
-    } catch {}
+  } elseif ($null -ne $pv) {
+    try { $savedPage = [int]$pv.GetPageNum() } catch {}
   }
   $dirty = $false
   $jsDirty = Get-AcroJsProp $js 'dirty'
@@ -579,6 +698,8 @@ try {
     ok = $true
     wasOpen = $true
     savedPage = $savedPage
+    savedZoomType = $savedZoomType
+    savedZoom = $savedZoom
     filePath = $resolvedPath
     savedDirty = $savedDirty
   } | ConvertTo-Json -Compress)
@@ -604,6 +725,8 @@ try {
 async function reopenAcrobatDoc(
   filePath: string,
   page0 = 0,
+  zoomType?: number,
+  zoom?: number,
 ): Promise<AcrobatReloadOpenResult> {
   if (process.platform !== 'win32') {
     return { ok: true, unsupported: true };
@@ -639,11 +762,15 @@ try {
     try { $maxPages = [Math]::Max(1, [int]$pd.GetNumPages()) } catch {}
   }
   $clamped = [Math]::Min($maxPages - 1, [Math]::Max(0, [int]$req.page0))
-  try { $acroApp.Show() | Out-Null } catch {}
   try { $av.BringToFront() | Out-Null } catch {}
   $pv = $av.GetAVPageView()
   if ($null -ne $pv) {
     $pv.GoTo($clamped) | Out-Null
+    $zt = [int]$req.zoomType
+    $zv = [int]$req.zoom
+    if ($zt -ge 0 -and $zv -gt 0) {
+      try { $pv.ZoomTo($zt, $zv) | Out-Null } catch {}
+    }
   }
   Write-Output (@{ ok = $true; page = ($clamped + 1) } | ConvertTo-Json -Compress)
 } catch {
@@ -659,13 +786,214 @@ try {
 
   const res = await runPowerShellJson<AcrobatReloadOpenResult>(
     script,
-    { filePath, page0: Math.max(0, Math.floor(page0)) },
+    {
+      filePath,
+      page0: Math.max(0, Math.floor(page0)),
+      zoomType: typeof zoomType === 'number' ? Math.floor(zoomType) : -1,
+      zoom: typeof zoom === 'number' ? Math.floor(zoom) : -1,
+    },
     15_000,
   );
   if (!res.ok) {
     return { ok: false, error: res.error };
   }
   return res.data;
+}
+
+function jsonEscapeAscii(value: unknown): string {
+  return JSON.stringify(value).replace(/[\u007f-\uffff]/g, (ch) =>
+    `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  );
+}
+
+interface AcrobatLiveJsResult {
+  ok: boolean;
+  unsupported?: boolean;
+  notOpen?: boolean;
+  result?: string;
+  saved?: boolean;
+  error?: string;
+}
+
+async function runAcrobatLiveJs(
+  filePath: string,
+  expectedPath: string,
+  code: string,
+): Promise<AcrobatLiveJsResult> {
+  if (process.platform !== 'win32') {
+    return { ok: true, unsupported: true, notOpen: true };
+  }
+
+  const script = `${PS_COMMON_HELPERS}
+if (-not (Test-AcrobatHasVisibleWindow)) {
+  Write-Output (@{ ok = $true; notOpen = $true } | ConvertTo-Json -Compress)
+  exit 0
+}
+$acroApp = $null
+$av = $null
+$pd = $null
+$js = $null
+$aform = $null
+try {
+  $acroApp = New-Object -ComObject AcroExch.App
+  $targetPath = [string]$req.filePath
+  $found = Find-AcroAvDocByPath $acroApp $targetPath
+  if ($null -eq $found) {
+    Write-Output (@{ ok = $true; notOpen = $true } | ConvertTo-Json -Compress)
+    exit 0
+  }
+  $av = $found.av
+  $pd = $found.pd
+  $js = $found.js
+  $resolvedPath = if ($found.winPath) { $found.winPath } else { $targetPath }
+  $docDiPath = [string](Get-AcroJsProp $js 'path')
+  if ($docDiPath -and $req.expectedPath) {
+    if ($docDiPath.ToLowerInvariant() -ne ([string]$req.expectedPath).ToLowerInvariant()) {
+      Write-Output (@{ ok = $false; error = 'ERR:WRONG_DOC' } | ConvertTo-Json -Compress)
+      exit 0
+    }
+  }
+
+  $aform = New-Object -ComObject AFormAut.App
+  $res = [string]$aform.Fields.ExecuteThisJavascript([string]$req.code)
+  if ($res -and $res.StartsWith('OK:')) {
+    $rawPayload = $res.Substring(3)
+    $saved = $false
+    if ($null -ne $pd -and $resolvedPath) {
+      try {
+        # PDSaveFull = 1
+        $saved = [bool]$pd.Save(1, $resolvedPath)
+      } catch {
+        $saved = $false
+      }
+    }
+    Write-Output (@{
+      ok = $true
+      result = $rawPayload
+      saved = $saved
+    } | ConvertTo-Json -Compress)
+  } else {
+    Write-Output (@{
+      ok = $false
+      error = if ($res) { $res } else { 'AFormAut ExecuteThisJavascript returned empty result' }
+    } | ConvertTo-Json -Compress)
+  }
+} catch {
+  Write-Output (@{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress)
+} finally {
+  Release-ComObj $aform
+  Release-ComObj $js
+  Release-ComObj $pd
+  Release-ComObj $av
+  Release-ComObj $acroApp
+  [GC]::Collect()
+  [GC]::WaitForPendingFinalizers()
+}`;
+
+  const res = await runPowerShellJson<AcrobatLiveJsResult>(
+    script,
+    { filePath, expectedPath, code },
+    20_000,
+  );
+  if (!res.ok) {
+    return { ok: false, error: res.error };
+  }
+  return res.data;
+}
+
+export async function applyAnnotationsLiveInAcrobat(
+  filePath: string,
+  specs: AcrobatAnnotSpec[],
+): Promise<AcrobatLiveApplyResult> {
+  if (process.platform !== 'win32') {
+    return { ok: true, unsupported: true, notOpen: true };
+  }
+  if (!Array.isArray(specs) || specs.length === 0) {
+    return { ok: true, appliedCount: 0, names: [], saved: true };
+  }
+
+  const expectedPath = windowsPathToAcrobatDiPath(path.resolve(filePath));
+  const code = [
+    `var exp=${jsonEscapeAscii(expectedPath)};`,
+    'if(exp && String(this.path).toLowerCase()!==String(exp).toLowerCase()){event.value="ERR:WRONG_DOC";}',
+    'else{',
+    `var s=${jsonEscapeAscii(specs)};`,
+    'var c=[];',
+    'try{',
+    'for(var i=0;i<s.length;i++){var a=this.addAnnot(s[i]);c.push(a);}',
+    'var names=[];',
+    'for(var k=0;k<c.length;k++){names.push(c[k]?String(c[k].name||""):"");}',
+    'event.value="OK:"+names.join("|");',
+    '}catch(e){',
+    'for(var j=0;j<c.length;j++){try{c[j].destroy();}catch(x){}}',
+    'event.value="ERR:"+e;',
+    '}',
+    '}',
+  ].join('');
+
+  const jsRes = await runAcrobatLiveJs(filePath, expectedPath, code);
+  if (!jsRes.ok) {
+    return { ok: false, error: jsRes.error };
+  }
+  if (jsRes.notOpen) {
+    return { ok: true, unsupported: jsRes.unsupported, notOpen: true };
+  }
+  const rawNames = jsRes.result ?? '';
+  const names = rawNames.length > 0 ? rawNames.split('|') : [];
+  return {
+    ok: true,
+    appliedCount: names.length,
+    names,
+    saved: Boolean(jsRes.saved),
+  };
+}
+
+export async function removeAnnotationsLiveInAcrobat(
+  filePath: string,
+  names: string[],
+): Promise<AcrobatLiveRemoveResult> {
+  if (process.platform !== 'win32') {
+    return { ok: true, unsupported: true, notOpen: true };
+  }
+  const cleanNames = Array.isArray(names)
+    ? names.map((n) => String(n || '').trim()).filter(Boolean)
+    : [];
+  if (cleanNames.length === 0) {
+    return { ok: true, removedCount: 0, saved: true };
+  }
+
+  const expectedPath = windowsPathToAcrobatDiPath(path.resolve(filePath));
+  const code = [
+    `var exp=${jsonEscapeAscii(expectedPath)};`,
+    'if(exp && String(this.path).toLowerCase()!==String(exp).toLowerCase()){event.value="ERR:WRONG_DOC";}',
+    'else{',
+    'var want={};',
+    `var n=${jsonEscapeAscii(cleanNames)};`,
+    'for(var i=0;i<n.length;i++){want[n[i]]=1;}',
+    'var all=this.getAnnots();',
+    'var cnt=0;',
+    'try{',
+    'if(all){for(var k=0;k<all.length;k++){if(want[all[k].name]){all[k].destroy();cnt++;}}}',
+    'event.value="OK:"+cnt;',
+    '}catch(e){',
+    'event.value="ERR:"+e;',
+    '}',
+    '}',
+  ].join('');
+
+  const jsRes = await runAcrobatLiveJs(filePath, expectedPath, code);
+  if (!jsRes.ok) {
+    return { ok: false, error: jsRes.error };
+  }
+  if (jsRes.notOpen) {
+    return { ok: true, unsupported: jsRes.unsupported, notOpen: true };
+  }
+  const removedCount = Number.parseInt(jsRes.result || '0', 10);
+  return {
+    ok: true,
+    removedCount: Number.isFinite(removedCount) ? removedCount : 0,
+    saved: Boolean(jsRes.saved),
+  };
 }
 
 function sleep(ms: number): Promise<void> {
@@ -737,13 +1065,12 @@ export async function replaceFileAtomicWithRetry(
 const fileMutexes = new Map<string, Promise<void>>();
 
 /**
- * Serializes mutations per PDF path and safely closes/reopens the file inside Adobe Acrobat
- * so Windows file locks and OneDrive sync races never corrupt the document.
+ * Serializes mutations per PDF path without closing or reopening Adobe Acrobat.
  */
-export async function withAcrobatReloadLock<T extends object>(
+export async function withAcrobatFileMutex<T>(
   filePath: string,
-  mutateFn: () => Promise<T>,
-): Promise<T & { reloaded: boolean; reopenedPage?: number }> {
+  fn: () => Promise<T>,
+): Promise<T> {
   const key = normalizeWinKey(filePath);
   const prev = fileMutexes.get(key) || Promise.resolve();
   let release!: () => void;
@@ -756,6 +1083,24 @@ export async function withAcrobatReloadLock<T extends object>(
   );
 
   await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (fileMutexes.get(key) === gate) {
+      fileMutexes.delete(key);
+    }
+  }
+}
+
+/**
+ * Safely closes/reopens the file inside Adobe Acrobat around mutateFn.
+ * Caller must already hold withAcrobatFileMutex(filePath, ...).
+ */
+export async function withAcrobatReloadUnlocked<T extends object>(
+  filePath: string,
+  mutateFn: () => Promise<T>,
+): Promise<T & { reloaded: boolean; reopenedPage?: number }> {
   let closedState: AcrobatReloadCloseResult = { ok: true, wasOpen: false };
   try {
     closedState = await saveAndCloseAcrobatDoc(filePath);
@@ -771,7 +1116,12 @@ export async function withAcrobatReloadLock<T extends object>(
     let reopenedPage: number | undefined;
     if (closedState.wasOpen) {
       const targetPath = closedState.filePath || filePath;
-      const openRes = await reopenAcrobatDoc(targetPath, closedState.savedPage || 0);
+      const openRes = await reopenAcrobatDoc(
+        targetPath,
+        closedState.savedPage || 0,
+        closedState.savedZoomType,
+        closedState.savedZoom,
+      );
       if (openRes.ok) {
         reloaded = true;
         reopenedPage = openRes.page;
@@ -781,16 +1131,29 @@ export async function withAcrobatReloadLock<T extends object>(
   } catch (err) {
     if (closedState.wasOpen) {
       try {
-        await reopenAcrobatDoc(closedState.filePath || filePath, closedState.savedPage || 0);
+        await reopenAcrobatDoc(
+          closedState.filePath || filePath,
+          closedState.savedPage || 0,
+          closedState.savedZoomType,
+          closedState.savedZoom,
+        );
       } catch {
         // preserve original mutation error
       }
     }
     throw err;
-  } finally {
-    release();
-    if (fileMutexes.get(key) === gate) {
-      fileMutexes.delete(key);
-    }
   }
+}
+
+/**
+ * Serializes mutations per PDF path and safely closes/reopens the file inside Adobe Acrobat
+ * so Windows file locks and OneDrive sync races never corrupt the document.
+ */
+export async function withAcrobatReloadLock<T extends object>(
+  filePath: string,
+  mutateFn: () => Promise<T>,
+): Promise<T & { reloaded: boolean; reopenedPage?: number }> {
+  return withAcrobatFileMutex(filePath, () =>
+    withAcrobatReloadUnlocked(filePath, mutateFn),
+  );
 }

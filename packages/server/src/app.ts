@@ -87,6 +87,7 @@ import {
   addPdfAnnotations,
   deletePdfAnnotations,
   editPdfBodyText,
+  extractPdfSelection,
   extractPdfTables,
   getPdfOutline,
   insertPdfImage,
@@ -97,6 +98,7 @@ import {
   renderPdfPage,
   restorePdfSnapshot,
   searchPdfText,
+  undoPdfAnnotations,
   type PdfAnnotationInput,
   type PdfBodyTextEditInput,
 } from './system/pdfEngine.js';
@@ -122,7 +124,9 @@ export function createApp(): Hono {
   let currentSelection: SelectionStateSnapshot | null = null;
   let lastSelectionTimestamp = 0;
   const selectionListeners = new Set<(snap: SelectionStateSnapshot) => void>();
-  const focusTaskpaneListeners = new Set<(payload: { host: OfficeHostType; ts: number }) => void>();
+  const focusTaskpaneListeners = new Set<
+    (payload: { host: OfficeHostType; ts: number; expandOnly?: boolean }) => void
+  >();
 
   interface BubbleClient {
     host?: OfficeHostType;
@@ -166,7 +170,11 @@ export function createApp(): Hono {
     }
   };
 
-  const broadcastFocusTaskpane = (payload: { host: OfficeHostType; ts: number }) => {
+  const broadcastFocusTaskpane = (payload: {
+    host: OfficeHostType;
+    ts: number;
+    expandOnly?: boolean;
+  }) => {
     for (const listener of focusTaskpaneListeners) {
       try {
         listener(payload);
@@ -217,9 +225,11 @@ export function createApp(): Hono {
     '/api/pdf/outline',
     '/api/pdf/read-pages',
     '/api/pdf/search',
+    '/api/pdf/extract-selection',
     '/api/pdf/annotations/read',
     '/api/pdf/annotations/add',
     '/api/pdf/annotations/delete',
+    '/api/pdf/annotations/undo',
     '/api/pdf/edit-body-text',
     '/api/pdf/render-page',
     '/api/pdf/extract-tables',
@@ -895,7 +905,11 @@ export function createApp(): Hono {
       const listener = (snap: SelectionStateSnapshot) => {
         void sendSnap(snap);
       };
-      const focusListener = (payload: { host: OfficeHostType; ts: number }) => {
+      const focusListener = (payload: {
+        host: OfficeHostType;
+        ts: number;
+        expandOnly?: boolean;
+      }) => {
         if (closed) return;
         void stream
           .writeSSE({
@@ -1043,6 +1057,13 @@ export function createApp(): Hono {
       broadcastFocusTaskpane({ host: 'pdf', ts: now });
     } else {
       broadcastBubbleAction(ev);
+      if (targetHost === 'pdf') {
+        broadcastFocusTaskpane({
+          host: 'pdf',
+          ts: Date.now(),
+          expandOnly: action === 'comment',
+        });
+      }
     }
     return c.json({ ok: true, event: ev, listenerCount: bubbleClients.size, queued });
   });
@@ -2141,6 +2162,32 @@ export function createApp(): Hono {
     return c.json(res, res.ok ? 200 : 400);
   });
 
+  app.post('/api/pdf/extract-selection', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      filePath?: string;
+      fileName?: string;
+      page?: number;
+      x0?: number;
+      y0?: number;
+      x1?: number;
+      y1?: number;
+      clickCount?: number;
+    };
+    const res = await extractPdfSelection({
+      filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
+      fileName: typeof body.fileName === 'string' ? body.fileName : undefined,
+      page: typeof body.page === 'number' ? body.page : 1,
+      x0: typeof body.x0 === 'number' ? body.x0 : 0,
+      y0: typeof body.y0 === 'number' ? body.y0 : 0,
+      x1: typeof body.x1 === 'number' ? body.x1 : 0,
+      y1: typeof body.y1 === 'number' ? body.y1 : 0,
+      clickCount: typeof body.clickCount === 'number' ? body.clickCount : 1,
+    });
+    return c.json(res, res.ok ? 200 : 400);
+  });
+
   app.post('/api/pdf/annotations/read', async (c) => {
     const denied = checkPdfLocalOrigin(c);
     if (denied) return c.json({ ok: false, error: denied }, 403);
@@ -2322,6 +2369,40 @@ export function createApp(): Hono {
         pages: Array.isArray(body.pages) ? body.pages.map(Number) : undefined,
         angle: typeof body.angle === 'number' ? body.angle : undefined,
         outputPath: typeof body.outputPath === 'string' ? body.outputPath : undefined,
+      });
+      return c.json(res, res.ok ? 200 : 400);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ ok: false, error: message }, 500);
+    }
+  });
+
+  app.post('/api/pdf/annotations/undo', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      snapshotId?: string;
+      annotIds?: unknown;
+      filePath?: string;
+    };
+    if (!body.snapshotId || typeof body.snapshotId !== 'string' || !body.snapshotId.trim()) {
+      return c.json({ ok: false, error: '缺少 snapshotId' }, 400);
+    }
+    if (!Array.isArray(body.annotIds) || body.annotIds.length === 0) {
+      return c.json({ ok: false, error: 'annotIds 必须是非空数组' }, 400);
+    }
+    const annotIds = body.annotIds
+      .filter((x): x is string => typeof x === 'string')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (annotIds.length === 0) {
+      return c.json({ ok: false, error: 'annotIds 必须是非空字符串数组' }, 400);
+    }
+    try {
+      const res = await undoPdfAnnotations({
+        snapshotId: body.snapshotId.trim(),
+        annotIds,
+        filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
       });
       return c.json(res, res.ok ? 200 : 400);
     } catch (err) {

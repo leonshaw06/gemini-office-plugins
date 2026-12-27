@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -50,9 +51,11 @@ test('/api/pdf/* routes strictly reject cross-origin and cross-site requests', a
     ['/api/pdf/outline', 'POST'],
     ['/api/pdf/read-pages', 'POST'],
     ['/api/pdf/search', 'POST'],
+    ['/api/pdf/extract-selection', 'POST'],
     ['/api/pdf/annotations/read', 'POST'],
     ['/api/pdf/annotations/add', 'POST'],
     ['/api/pdf/annotations/delete', 'POST'],
+    ['/api/pdf/annotations/undo', 'POST'],
     ['/api/pdf/edit-body-text', 'POST'],
     ['/api/pdf/render-page', 'POST'],
     ['/api/pdf/extract-tables', 'POST'],
@@ -140,6 +143,74 @@ test('selection and bubble actions support pdf host with offline buffering and f
   assert.ok(text.includes('event: ready'));
   assert.ok(text.includes('event: action'));
   assert.ok(text.includes('关键违约责任条款内容'));
+});
+
+test('connected PDF sidebar still emits focus_taskpane on ask/comment bubble actions', async () => {
+  const app = createApp();
+
+  // Connect a PDF sidebar SSE client (simulating a collapsed/hidden sidebar that stayed connected)
+  const bubbleAbort = new AbortController();
+  const bubbleRes = await app.request('/api/bubble/events?host=pdf&clientId=test_pdf_hidden', {
+    signal: bubbleAbort.signal,
+  });
+  assert.equal(bubbleRes.status, 200);
+  const bubbleReader = bubbleRes.body!.getReader();
+  // Drain initial ready event so registration is active
+  await bubbleReader.read();
+
+  // Connect a selection/focus SSE listener (simulating GeminiPdfSidebar.exe)
+  const selAbort = new AbortController();
+  const selRes = await app.request('/api/selection/events', {
+    signal: selAbort.signal,
+  });
+  assert.equal(selRes.status, 200);
+  const selReader = selRes.body!.getReader();
+  const decoder = new TextDecoder();
+  await selReader.read();
+
+  const askRes = await app.request('/api/bubble/action', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      host: 'pdf',
+      action: 'ask',
+      prompt: '解释这段文字',
+      selection: { source: 'pdf:page:2', label: '第 2 页', text: 'Despite these advances' },
+    }),
+  });
+  assert.equal(askRes.status, 200);
+  const askJson = (await askRes.json()) as { ok: boolean; queued?: boolean };
+  assert.equal(askJson.ok, true);
+  assert.equal(askJson.queued, false);
+
+  const commentRes = await app.request('/api/bubble/action', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      host: 'pdf',
+      action: 'comment',
+      prompt: '补充背景引用',
+      selection: { source: 'pdf:page:2', label: '第 2 页', text: 'Despite these advances' },
+    }),
+  });
+  assert.equal(commentRes.status, 200);
+
+  let selEvents = '';
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline && !selEvents.includes('"expandOnly":true')) {
+    const chunk = await selReader.read();
+    if (chunk.done) break;
+    selEvents += decoder.decode(chunk.value, { stream: true });
+  }
+
+  await bubbleReader.cancel().catch(() => {});
+  await selReader.cancel().catch(() => {});
+  bubbleAbort.abort();
+  selAbort.abort();
+
+  assert.ok(selEvents.includes('event: focus_taskpane'));
+  assert.ok(selEvents.includes('"expandOnly":false'));
+  assert.ok(selEvents.includes('"expandOnly":true'));
 });
 
 test('PyMuPDF end-to-end pipeline: read, search, annotate, direct body edit, render, tables, insert image, manage pages, backup/restore', async (t) => {
@@ -245,23 +316,110 @@ doc.close()
   assert.ok(searchRes.totalMatches >= 1);
   assert.equal(searchRes.matches[0]!.page, 1);
 
-  // 2. Add, read (with highlightedText), and cascade-delete annotations
+  // 1b. Character-accurate out-of-process selection extraction (drag, double-click, blank margin rejection)
+  const appForSel = createApp();
+  const selDrag = await appForSel.request('/api/pdf/extract-selection', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      filePath: pdfPath,
+      page: 1,
+      x0: 48,
+      y0: 110,
+      x1: 280,
+      y1: 152,
+      clickCount: 1,
+    }),
+  });
+  assert.equal(selDrag.status, 200);
+  const selDragJson = (await selDrag.json()) as {
+    ok: boolean;
+    hasSelection: boolean;
+    text: string;
+    rect?: number[];
+  };
+  assert.equal(selDragJson.ok, true);
+  assert.equal(selDragJson.hasSelection, true);
+  assert.ok(selDragJson.text.includes('Payment is due within 30 days'));
+  assert.ok(selDragJson.text.includes('十五日'));
+  assert.equal(Array.isArray(selDragJson.rect) && selDragJson.rect.length === 4, true);
+
+  const selBlank = await appForSel.request('/api/pdf/extract-selection', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      filePath: pdfPath,
+      page: 1,
+      x0: 5,
+      y0: 10,
+      x1: 18,
+      y1: 25,
+      clickCount: 1,
+    }),
+  });
+  const selBlankJson = (await selBlank.json()) as { ok: boolean; hasSelection: boolean };
+  assert.equal(selBlankJson.ok, true);
+  assert.equal(selBlankJson.hasSelection, false);
+
+  // 2. Plan-only mode (must not modify PDF bytes)
+  const shaBeforePlan = crypto.createHash('sha256').update(fs.readFileSync(pdfPath)).digest('hex');
+  const planItems = [
+    { kind: 'highlight', page: 1, searchText: '30 days', comment: '核对账期' },
+    { kind: 'note', page: 1, searchText: 'Contract Draft', comment: '标题审阅意见' },
+    { kind: 'strikeout', page: 1, searchText: 'DeleteMeToken', comment: '建议删去' },
+    {
+      kind: 'replace',
+      page: 1,
+      searchText: '十五日内',
+      replacementText: '三十日内',
+      comment: '延长交付周期',
+    },
+  ];
+  const planAnnot = await runPdfWorker<{
+    ok: boolean;
+    addedCount: number;
+    addedIds: string[];
+    acroSpecs: Array<{
+      type: string;
+      page: number;
+      rect: number[];
+      quads?: number[][];
+      author: string;
+      name: string;
+    }>;
+  }>({
+    command: 'add_annotations',
+    filePath: pdfPath,
+    author: 'Gemini Test',
+    planOnly: true,
+    annotations: planItems,
+  });
+  assert.equal(planAnnot.ok, true);
+  assert.equal(planAnnot.addedCount, 5);
+  assert.equal(planAnnot.acroSpecs.length, 5);
+  const specTypes = new Set(planAnnot.acroSpecs.map((s) => s.type));
+  for (const expectedType of ['Highlight', 'Text', 'StrikeOut', 'Caret']) {
+    assert.ok(specTypes.has(expectedType), `Missing spec type: ${expectedType}`);
+  }
+  for (const spec of planAnnot.acroSpecs) {
+    assert.equal(spec.rect.length, 4);
+    assert.equal(spec.author, 'Gemini Test');
+    if (['Highlight', 'Underline', 'Squiggly', 'StrikeOut'].includes(spec.type)) {
+      assert.ok(Array.isArray(spec.quads) && spec.quads.length > 0);
+      for (const q of spec.quads!) {
+        assert.equal(q.length, 8);
+      }
+    }
+  }
+  const shaAfterPlan = crypto.createHash('sha256').update(fs.readFileSync(pdfPath)).digest('hex');
+  assert.equal(shaAfterPlan, shaBeforePlan);
+
+  // 2b. Add, read (with highlightedText), and cascade-delete annotations
   const addAnnot = await runPdfWorker<{ ok: boolean; addedCount: number; addedIds: string[] }>({
     command: 'add_annotations',
     filePath: pdfPath,
     author: 'Gemini Test',
-    annotations: [
-      { kind: 'highlight', page: 1, searchText: '30 days', comment: '核对账期' },
-      { kind: 'note', page: 1, searchText: 'Contract Draft', comment: '标题审阅意见' },
-      { kind: 'strikeout', page: 1, searchText: 'DeleteMeToken', comment: '建议删去' },
-      {
-        kind: 'replace',
-        page: 1,
-        searchText: '十五日内',
-        replacementText: '三十日内',
-        comment: '延长交付周期',
-      },
-    ],
+    annotations: planItems,
   });
   assert.equal(addAnnot.ok, true);
   // highlight (1) + note (1) + strikeout (1) + replace (strikeout + caret = 2) = 5
