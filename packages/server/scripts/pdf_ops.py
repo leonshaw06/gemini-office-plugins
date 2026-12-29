@@ -24,6 +24,7 @@ from pdf_common import (
     is_strict_int,
     merge_rects_by_line,
     open_pdf_or_raise,
+    page_content_rect,
     page_text_reading_order,
     parse_hex_color,
     parse_strict_bool,
@@ -36,6 +37,7 @@ from pdf_common import (
     rgb_to_hex,
     sample_background_color,
     save_doc_atomic,
+    set_annot_unique_nm,
     validate_page_list,
     validate_page_rect,
 )
@@ -144,14 +146,22 @@ def cmd_form_read(req: Dict[str, Any]) -> Dict[str, Any]:
                             opts.append(str(item))
                 flags = int(getattr(w, "field_flags", 0) or 0)
                 val = getattr(w, "field_value", None)
+                ftype_str = str(getattr(w, "field_type_string", "") or "")
                 entry: Dict[str, Any] = {
                     "name": str(getattr(w, "field_name", "") or ""),
-                    "type": str(getattr(w, "field_type_string", "") or ""),
+                    "type": ftype_str,
                     "value": "" if val is None else str(val),
                     "page": pno + 1,
                     "rect": rect_to_list(w.rect),
                     "readOnly": bool(flags & 1),
                 }
+                if "radio" in ftype_str.lower() or "checkbox" in ftype_str.lower():
+                    try:
+                        on_st = w.on_state() if hasattr(w, "on_state") else None
+                        if on_st:
+                            entry["onState"] = str(on_st)
+                    except Exception:
+                        pass
                 if opts is not None:
                     entry["options"] = opts
                 fields.append(entry)
@@ -191,6 +201,20 @@ def cmd_form_fill(req: Dict[str, Any]) -> Dict[str, Any]:
     matched_names = set()
 
     try:
+        # Pre-collect valid on_state options per radio group so we can validate & uncheck siblings cleanly
+        radio_group_states: Dict[str, List[str]] = {}
+        for pno in range(len(doc)):
+            for w in doc[pno].widgets() or []:
+                ftype_pre = str(getattr(w, "field_type_string", "") or "").lower()
+                if "radiobutton" in ftype_pre or "radio" in ftype_pre:
+                    rname = str(getattr(w, "field_name", "") or "")
+                    on_s = str(w.on_state() if hasattr(w, "on_state") else "")
+                    if rname and on_s:
+                        radio_group_states.setdefault(rname, [])
+                        if on_s not in radio_group_states[rname]:
+                            radio_group_states[rname].append(on_s)
+        invalid_radio_reported = set()
+
         for pno in range(len(doc)):
             page = doc[pno]
             try:
@@ -219,14 +243,28 @@ def cmd_form_fill(req: Dict[str, Any]) -> Dict[str, Any]:
                         updated.append({"name": name, "page": pno + 1, "value": str(w.field_value)})
                     elif "radiobutton" in ftype or "radio" in ftype:
                         on_st = str(w.on_state() if hasattr(w, "on_state") else "")
-                        if str(raw_val) == on_st and on_st:
+                        valid_states = radio_group_states.get(name, [])
+                        s_raw = str(raw_val)
+                        is_clear = s_raw.lower() in ("off", "false", "0", "")
+                        if not is_clear and valid_states and s_raw not in valid_states:
+                            if name not in invalid_radio_reported:
+                                invalid_radio_reported.add(name)
+                                failed.append({
+                                    "name": name,
+                                    "page": pno + 1,
+                                    "error": f"单选框值「{s_raw}」无效，可选项为：{valid_states[:20]}",
+                                })
+                            continue
+                        if not is_clear and s_raw == on_st and on_st:
                             w.field_value = on_st
                             w.update()
                             updated.append({"name": name, "page": pno + 1, "value": on_st})
-                        elif str(raw_val).lower() in ("off", "false", "0", ""):
+                        else:
+                            # Explicitly uncheck sibling radio widgets (or clear all when Off)
                             w.field_value = "Off"
                             w.update()
-                            updated.append({"name": name, "page": pno + 1, "value": "Off"})
+                            if is_clear:
+                                updated.append({"name": name, "page": pno + 1, "value": "Off"})
                     elif "combobox" in ftype or "listbox" in ftype:
                         opts_raw = getattr(w, "choice_values", None) or []
                         valid_opts: List[str] = []
@@ -444,8 +482,9 @@ def cmd_redact(req: Dict[str, Any]) -> Dict[str, Any]:
 
             for pno1 in page_list:
                 page = doc[pno1 - 1]
+                crect = page_content_rect(page)
                 if raw_rect is not None:
-                    valid_r, r_err, _ = validate_page_rect(raw_rect, page.rect, "rect")
+                    valid_r, r_err, _ = validate_page_rect(raw_rect, crect, "rect")
                     if r_err or valid_r is None:
                         rep = {
                             "index": t_idx,
@@ -460,7 +499,7 @@ def cmd_redact(req: Dict[str, Any]) -> Dict[str, Any]:
                         invalid_targets.append(rep)
                         t_rect_invalid = True
                         break
-                    r = valid_r & page.rect
+                    r = valid_r & crect
                     candidates_by_page.setdefault(pno1, []).append({
                         "targetIndex": t_idx,
                         "priority": REDACT_PRIORITY["rect"],
@@ -703,7 +742,8 @@ def cmd_redact(req: Dict[str, Any]) -> Dict[str, Any]:
         # Re-open output file and verify every matched search target & redacted rect was genuinely removed
         remaining_hits: List[Dict[str, Any]] = []
         checked_regions = 0
-        verify_doc = open_pdf_or_raise(final_out)
+        src_pw = get_request_password(file_path)
+        verify_doc = open_pdf_or_raise(final_out, password=src_pw)
         try:
             seen_search_checks = set()
             for pno1, stxt in verified_search_checks:
@@ -862,8 +902,20 @@ def cmd_compare(req: Dict[str, Any]) -> Dict[str, Any]:
     try:
         new_total = len(new_doc)
         old_total = len(old_doc)
-        sp = max(1, int(req.get("startPage") or 1))
-        ep_req = req.get("endPage")
+        max_total = max(new_total, old_total)
+        if max_total == 0:
+            return {"ok": True, "mode": "page", "newPageCount": 0, "oldPageCount": 0, "totalChanges": 0, "changes": []}
+        sp, sp_err = parse_strict_int(req, "startPage", default=1, min_val=1, max_val=max_total)
+        if sp_err or sp is None:
+            return {"ok": False, "error": sp_err or f"startPage 超出范围 (1–{max_total})"}
+        ep_val: Optional[int] = None
+        if "endPage" in req and req.get("endPage") is not None:
+            ep_val, ep_err = parse_strict_int(req, "endPage", default=max_total, min_val=1, max_val=max_total)
+            if ep_err or ep_val is None:
+                return {"ok": False, "error": ep_err or f"endPage 超出范围 (1–{max_total})"}
+            if ep_val < sp:
+                return {"ok": False, "error": f"endPage ({ep_val}) 不能小于 startPage ({sp})"}
+        ep_req = ep_val
 
         same_count = new_total == old_total
         changes: List[Dict[str, Any]] = []
@@ -928,13 +980,36 @@ def cmd_translate_extract(req: Dict[str, Any]) -> Dict[str, Any]:
     file_path = str(req.get("filePath") or "")
     has_pages_arg = "pages" in req and req.get("pages") is not None
     raw_pages = req.get("pages")
+    has_range_arg = (
+        ("startPage" in req and req.get("startPage") is not None)
+        or ("endPage" in req and req.get("endPage") is not None)
+    )
     doc = open_pdf_or_raise(file_path)
     try:
         total = len(doc)
+        if total == 0:
+            return {"ok": False, "error": "文档没有页面"}
         if has_pages_arg:
             pages, pages_err = validate_page_list(raw_pages, total, "pages")
             if pages_err or not pages:
                 return {"ok": False, "error": pages_err or "pages 参数无效"}
+        elif has_range_arg:
+            sp, sp_err = parse_strict_int(req, "startPage", required=False, default=1, min_val=1, max_val=total)
+            if sp_err or sp is None:
+                return {"ok": False, "error": sp_err or f"startPage 超出有效范围 (1–{total})"}
+            if "endPage" in req and req.get("endPage") is not None:
+                ep, ep_err = parse_strict_int(req, "endPage", required=True, min_val=1, max_val=total)
+                if ep_err or ep is None:
+                    return {"ok": False, "error": ep_err or f"endPage 超出有效范围 (1–{total})"}
+                if ep < sp:
+                    return {"ok": False, "error": f"endPage={ep} 不能小于 startPage={sp}"}
+            else:
+                win_raw = req.get("defaultPageWindow")
+                win = int(win_raw) if isinstance(win_raw, int) and not isinstance(win_raw, bool) and win_raw >= 1 else 5
+                ep = min(total, sp + min(30, win) - 1)
+            if ep - sp + 1 > 30:
+                ep = sp + 29
+            pages = list(range(sp, ep + 1))
         else:
             pages = list(range(1, min(total, 30) + 1))
 
@@ -1286,18 +1361,19 @@ def cmd_translate_apply(req: Dict[str, Any]) -> Dict[str, Any]:
                 graphics=fitz.PDF_REDACT_LINE_ART_NONE,
             )
 
+            crect = page_content_rect(page)
             for item in prepared:
                 r = item["rect"]
                 box_right = (
-                    min(page.rect.width - 12.0, r.x1 + 4.0)
+                    min(crect.x1 - 12.0, r.x1 + 4.0)
                     if r.width >= 40.0
-                    else min(page.rect.width - 12.0, max(r.x1, r.x0 + 80.0))
+                    else min(crect.x1 - 12.0, max(r.x1, r.x0 + 80.0))
                 )
                 box = fitz.Rect(
-                    r.x0,
-                    max(0.0, r.y0 - 1.0),
-                    box_right,
-                    min(page.rect.height - 12.0, max(r.y1 + item["fontSize"] * 0.8, r.y0 + item["fontSize"] * 1.6)),
+                    max(crect.x0, r.x0),
+                    max(crect.y0, r.y0 - 1.0),
+                    max(max(crect.x0, r.x0) + 12.0, box_right),
+                    min(crect.y1 - 12.0, max(r.y1 + item["fontSize"] * 0.8, r.y0 + item["fontSize"] * 1.6)),
                 )
                 font_path, _ = pick_font_file(
                     item["text"],
@@ -1327,7 +1403,14 @@ def cmd_translate_apply(req: Dict[str, Any]) -> Dict[str, Any]:
                 "untranslatedPages": untranslated_pages,
             }
 
-        out_doc.save(final_out, garbage=3, deflate=True)
+        tr_save_kwargs: Dict[str, Any] = {"garbage": 3, "deflate": True}
+        if getattr(src_doc, "_gemini_was_encrypted", False):
+            src_pw = get_request_password(file_path)
+            if src_pw:
+                tr_save_kwargs["encryption"] = fitz.PDF_ENCRYPT_AES_256
+                tr_save_kwargs["user_pw"] = src_pw
+                tr_save_kwargs["owner_pw"] = src_pw
+        out_doc.save(final_out, **tr_save_kwargs)
         out_pages = len(out_doc)
         return {
             "ok": True,
@@ -1549,8 +1632,20 @@ def cmd_structure(req: Dict[str, Any]) -> Dict[str, Any]:
             return {"ok": True, "action": "set_toc", "tocCount": len(toc_clean)}
 
         if action == "read_links":
-            sp = max(1, min(total, int(req.get("startPage") or 1))) if total > 0 else 1
-            ep = max(sp, min(total, int(req.get("endPage") or total))) if total > 0 else 1
+            if total == 0:
+                doc.close()
+                return {"ok": True, "action": "read_links", "total": 0, "links": []}
+            sp, sp_err = parse_strict_int(req, "startPage", default=1, min_val=1, max_val=total)
+            if sp_err or sp is None:
+                doc.close()
+                return {"ok": False, "error": sp_err or f"startPage 超出范围 (1–{total})"}
+            ep, ep_err = parse_strict_int(req, "endPage", default=total, min_val=1, max_val=total)
+            if ep_err or ep is None:
+                doc.close()
+                return {"ok": False, "error": ep_err or f"endPage 超出范围 (1–{total})"}
+            if ep < sp:
+                doc.close()
+                return {"ok": False, "error": f"endPage ({ep}) 不能小于 startPage ({sp})"}
             links_out: List[Dict[str, Any]] = []
             for pno1 in range(sp, ep + 1):
                 page = doc[pno1 - 1]
@@ -1830,6 +1925,19 @@ def cmd_export(req: Dict[str, Any]) -> Dict[str, Any]:
             from pdf2docx import Converter  # type: ignore
         except ImportError:
             return {"ok": False, "error": "未安装 pdf2docx，请先执行：pip install pdf2docx"}
+        # Verify file exists, is readable, and password is unlocked before converting
+        check_doc = open_pdf_or_raise(file_path)
+        try:
+            total_pages = len(check_doc)
+        finally:
+            check_doc.close()
+        raw_pages = req.get("pages")
+        pages_zero_based: Optional[List[int]] = None
+        if raw_pages is not None:
+            valid_pages, p_err = validate_page_list(raw_pages, total_pages, "pages")
+            if p_err or not valid_pages:
+                return {"ok": False, "error": p_err or "pages 无效"}
+            pages_zero_based = [p - 1 for p in valid_pages]
         if not output_path:
             stem, _ = os.path.splitext(file_path)
             output_path = f"{stem}.docx"
@@ -1837,7 +1945,10 @@ def cmd_export(req: Dict[str, Any]) -> Dict[str, Any]:
         pw = get_request_password(file_path)
         cv = Converter(file_path, password=pw) if pw else Converter(file_path)
         try:
-            cv.convert(final_out)
+            if pages_zero_based is not None:
+                cv.convert(final_out, pages=pages_zero_based)
+            else:
+                cv.convert(final_out)
         finally:
             cv.close()
         return {"ok": True, "action": "to_docx", "outputPath": final_out}
@@ -1934,6 +2045,13 @@ def cmd_review(req: Dict[str, Any]) -> Dict[str, Any]:
     try:
         total_pages = len(doc)
         if action == "summary":
+            filter_page: Optional[int] = None
+            if target_page_filter is not None:
+                if not is_strict_int(target_page_filter) or int(target_page_filter) < 1 or int(target_page_filter) > total_pages:
+                    doc.close()
+                    return {"ok": False, "error": f"无效的 page={target_page_filter!r}（有效范围 1–{total_pages}）"}
+                filter_page = int(target_page_filter)
+
             name_counts, nm_counts = build_doc_annot_id_counts(doc)
             xref_to_id: Dict[int, str] = {}
             xref_to_page: Dict[int, int] = {}
@@ -1949,7 +2067,7 @@ def cmd_review(req: Dict[str, Any]) -> Dict[str, Any]:
                     xref_to_page[annot.xref] = pno1
                     raw_list.append((pno1, page, annot, atype, xref_id))
 
-            # Collect latest state per parent xref
+            # Collect latest state per parent xref across full document
             state_by_parent: Dict[int, str] = {}
             for _pno1, _page, annot, _atype, _xref_id in raw_list:
                 irt = _read_annot_irt_xref(doc, annot)
@@ -1957,9 +2075,10 @@ def cmd_review(req: Dict[str, Any]) -> Dict[str, Any]:
                 if irt > 0 and st:
                     state_by_parent[irt] = st
 
-            total_rows = len(raw_list)
+            filtered_list = [item for item in raw_list if filter_page is None or item[0] == filter_page]
+            total_rows = len(filtered_list)
             rows: List[Dict[str, Any]] = []
-            for idx_r, (pno1, page, annot, atype, xref_id) in enumerate(raw_list):
+            for idx_r, (pno1, page, annot, atype, xref_id) in enumerate(filtered_list):
                 if idx_r < offset or len(rows) >= limit:
                     continue
                 info = annot.info or {}
@@ -2067,19 +2186,20 @@ def cmd_review(req: Dict[str, Any]) -> Dict[str, Any]:
             if not text:
                 doc.close()
                 return {"ok": False, "error": "回复内容 text 不能为空"}
+            f_crect = page_content_rect(found_page)
             pt = fitz.Point(
-                min(found_page.rect.width - 20.0, found_annot.rect.x1 + 4.0),
-                max(16.0, found_annot.rect.y0),
+                min(f_crect.x1 - 20.0, max(f_crect.x0 + 4.0, found_annot.rect.x1 + 4.0)),
+                min(f_crect.y1 - 20.0, max(f_crect.y0 + 16.0, found_annot.rect.y0)),
             )
             rep = found_page.add_text_annot(pt, text, icon="Comment")
             rep_id = f"gemini_reply_{int(time.time() * 1000)}"
             rep.set_info(title=author, subject="批注回复", content=text)
-            rep.set_name(rep_id)
             if hasattr(rep, "set_irt_xref"):
                 rep.set_irt_xref(found_annot.xref)
             else:
                 doc.xref_set_key(rep.xref, "IRT", f"{found_annot.xref} 0 R")
             rep.update()
+            set_annot_unique_nm(doc, rep, rep_id)
             reply_xref = rep.xref
             tmp_path = save_doc_atomic(doc, file_path, garbage=1)
             doc.close()
@@ -2103,14 +2223,14 @@ def cmd_review(req: Dict[str, Any]) -> Dict[str, Any]:
                     "ok": False,
                     "error": f"status 必须是 {sorted(VALID_REVIEW_STATUSES)} 之一",
                 }
+            f_crect = page_content_rect(found_page)
             pt = fitz.Point(
-                min(found_page.rect.width - 20.0, found_annot.rect.x0),
-                max(16.0, found_annot.rect.y0),
+                min(f_crect.x1 - 20.0, max(f_crect.x0 + 4.0, found_annot.rect.x0)),
+                min(f_crect.y1 - 20.0, max(f_crect.y0 + 16.0, found_annot.rect.y0)),
             )
             st_annot = found_page.add_text_annot(pt, f"{status} set by {author}", icon="Note")
             st_id = f"gemini_state_{int(time.time() * 1000)}"
             st_annot.set_info(title=author, subject="Review", content=f"{status} set by {author}")
-            st_annot.set_name(st_id)
             if hasattr(st_annot, "set_irt_xref"):
                 st_annot.set_irt_xref(found_annot.xref)
             else:
@@ -2120,6 +2240,7 @@ def cmd_review(req: Dict[str, Any]) -> Dict[str, Any]:
             # Hidden flag (bit 2 = 2)
             st_annot.set_flags(int(st_annot.flags or 0) | 2)
             st_annot.update()
+            set_annot_unique_nm(doc, st_annot, st_id)
             st_xref = st_annot.xref
             tmp_path = save_doc_atomic(doc, file_path, garbage=1)
             doc.close()

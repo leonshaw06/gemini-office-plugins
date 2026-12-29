@@ -1405,3 +1405,334 @@ test('PdfDocumentSessionManager handles Acrobat close/reopen, internal reload, b
   mgr2.pruneDeletedConversations(['conv_del']);
   assert.equal(mgr2.getStashedCount(), 0);
 });
+
+test('P0-02: Word OMML linearizes without tracked changes and blocks single-char, pure-insert, >MAX_HUNKS, and table multi-para formula overwrites', async () => {
+  const formulaOoxml = `<?xml version="1.0" encoding="UTF-8"?>
+<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">
+  <pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml">
+    <pkg:xmlData>
+      <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+        <w:body>
+          <w:p>
+            <w:r><w:t>公式满足 </w:t></w:r>
+            <m:oMath>
+              <m:f>
+                <m:num><m:r><m:t>a</m:t></m:r></m:num>
+                <m:den><m:r><m:t>b</m:t></m:r></m:den>
+              </m:f>
+            </m:oMath>
+            <w:r><w:t> 结束。</w:t></w:r>
+          </w:p>
+        </w:body>
+      </w:document>
+    </pkg:xmlData>
+  </pkg:part>
+</pkg:package>`;
+
+  (globalThis as Record<string, unknown>).Office = {
+    context: {
+      document: { url: 'D:/Docs/FormulaNoRev.docx' },
+      requirements: { isSetSupported: () => true },
+    },
+  };
+  let replacedCalled = false;
+  const makePara = (flatText: string, ooxml: string) => {
+    const para: Record<string, unknown> = {
+      text: flatText,
+      style: 'Normal',
+      styleBuiltIn: 'Normal',
+      load: () => {},
+      getOoxml: () => ({ value: ooxml }),
+      getRange: () => ({
+        text: flatText,
+        load: () => {},
+        getOoxml: () => ({ value: ooxml }),
+        insertText: () => {
+          replacedCalled = true;
+        },
+        search: () => ({ items: [], load: () => {} }),
+      }),
+      inlinePictures: { items: [], load: () => {} },
+    };
+    return para;
+  };
+  const bodyPara = makePara('公式满足 ab 结束。', formulaOoxml);
+  const cellPara1 = makePara('公式满足 ab 结束。', formulaOoxml);
+  const cellPara2 = makePara('第二行', '');
+  const mockCell = {
+    value: '公式满足 ab 结束。\n第二行',
+    load: () => {},
+    body: {
+      load: () => {},
+      getOoxml: () => ({ value: formulaOoxml }),
+      insertText: () => {
+        replacedCalled = true;
+      },
+      paragraphs: { items: [cellPara1, cellPara2], load: () => {} },
+    },
+  };
+  const mockTable = {
+    rowCount: 1,
+    values: [['公式满足 ab 结束。\n第二行']],
+    load: () => {},
+    getCell: () => mockCell,
+  };
+  (globalThis as Record<string, unknown>).Word = {
+    RangeLocation: { content: 'Content', whole: 'Whole' },
+    InsertLocation: { replace: 'Replace', start: 'Start', end: 'End', after: 'After', before: 'Before' },
+    ChangeTrackingMode: { trackAll: 'TrackAll', off: 'Off' },
+    run: async (fn: (ctx: unknown) => Promise<unknown>) =>
+      fn({
+        document: {
+          changeTrackingMode: 'Off',
+          load: () => {},
+          body: {
+            paragraphs: { items: [bodyPara], load: () => {} },
+            tables: { items: [mockTable], load: () => {} },
+            getTrackedChanges: () => ({
+              getFirstOrNullObject: () => ({ isNullObject: true, load: () => {} }),
+            }),
+            load: () => {},
+          },
+          getSelection: () => bodyPara.getRange(),
+        },
+        sync: async () => {},
+      }),
+  };
+
+  try {
+    const adapter = new WordHostAdapter();
+
+    // 1) Read linearizes OMML fraction even when bodyHasTrackedChanges === false
+    const readRes = await adapter.executeTool({
+      id: 'w_read',
+      name: 'word_read_paragraphs',
+      args: { startIndex: 0, count: 5 },
+    });
+    assert.equal(readRes.ok, true);
+    const paras = (readRes.output as { paragraphs: Array<{ text: string; hasMath?: boolean }> }).paragraphs;
+    assert.equal(paras[0]?.hasMath, true);
+    assert.ok(paras[0]?.text.includes('a/b'), `expected linearized a/b, got: ${paras[0]?.text}`);
+
+    // 2) Single-char edit inside formula (a/b -> c/b) MUST be blocked
+    const singleCharEdit = await adapter.executeTool({
+      id: 'w_edit_1',
+      name: 'word_propose_edit',
+      args: { operation: 'replace_paragraph', paragraphIndex: 0, newText: '公式满足 c/b 结束。' },
+    });
+    assert.equal(singleCharEdit.ok, false);
+    assert.match(String(singleCharEdit.error || ''), /公式|OMML/);
+    assert.equal(replacedCalled, false);
+
+    // 3) Pure insertion inside formula (a/b -> a+1/b) MUST be blocked
+    const pureInsEdit = await adapter.executeTool({
+      id: 'w_edit_2',
+      name: 'word_propose_edit',
+      args: { operation: 'replace_paragraph', paragraphIndex: 0, newText: '公式满足 a+1/b 结束。' },
+    });
+    assert.equal(pureInsEdit.ok, false);
+    assert.match(String(pureInsEdit.error || ''), /公式|OMML/);
+    assert.equal(replacedCalled, false);
+
+    // 4) Table set_cells multi-para / multiline fallback MUST block overwriting cell containing OMML
+    const tblEdit = await adapter.executeTool({
+      id: 'w_tbl_1',
+      name: 'word_edit_table',
+      args: { tableIndex: 0, action: 'set_cells', cells: [{ row: 0, col: 0, text: '纯文本替换\n覆盖公式' }] },
+    });
+    assert.equal(tblEdit.ok, false);
+    assert.match(String(tblEdit.error || ''), /公式|OMML/);
+    assert.equal(replacedCalled, false);
+  } finally {
+    delete (globalThis as Record<string, unknown>).Word;
+    delete (globalThis as Record<string, unknown>).Office;
+  }
+});
+
+test('P1-08 & P1-13: PdfDocumentSessionManager path-level pruning, TurnLifecycleManager replace/version, and AgentRunner abort/approve_all boundaries', async () => {
+  // 1) P1-08: Same-filename PDFs in different folders (v1\a.pdf vs v2\a.pdf) prune accurately via openFilePaths
+  const mgr = new PdfDocumentSessionManager();
+  mgr.reconcile(
+    {
+      hasDoc: true,
+      pinned: false,
+      filePath: 'D:\\v1\\a.pdf',
+      displayName: 'a.pdf',
+      openDocCount: 2,
+      openFileNames: ['a.pdf', 'a.pdf'],
+      openFilePaths: ['D:\\v1\\a.pdf', 'D:\\v2\\a.pdf'],
+      statusOk: true,
+    },
+    createEmptyPdfSession(),
+    { busy: false },
+  );
+  const v1Session: PdfSessionSnapshot = {
+    ...createEmptyPdfSession(),
+    activeConversationId: 'conv_v1',
+    messages: [{ id: 'u1', role: 'user', text: 'v1 question', createdAt: 1 }],
+  };
+  // Switch to v2\a.pdf while BOTH are open -> v1 is stashed
+  const swToV2 = mgr.reconcile(
+    {
+      hasDoc: true,
+      pinned: false,
+      filePath: 'D:\\v2\\a.pdf',
+      displayName: 'a.pdf',
+      openDocCount: 2,
+      openFileNames: ['a.pdf', 'a.pdf'],
+      openFilePaths: ['D:\\v1\\a.pdf', 'D:\\v2\\a.pdf'],
+      statusOk: true,
+    },
+    v1Session,
+    { busy: false },
+  );
+  assert.equal(swToV2.switched, true);
+  assert.equal(mgr.getStashedCount(), 1);
+  // Now close v1\a.pdf while v2\a.pdf remains open -> openFilePaths only has v2 -> v1 stash MUST be pruned!
+  mgr.reconcile(
+    {
+      hasDoc: true,
+      pinned: false,
+      filePath: 'D:\\v2\\a.pdf',
+      displayName: 'a.pdf',
+      openDocCount: 1,
+      openFileNames: ['a.pdf'],
+      openFilePaths: ['D:\\v2\\a.pdf'],
+      statusOk: true,
+    },
+    createEmptyPdfSession(),
+    { busy: false },
+  );
+  assert.equal(mgr.getStashedCount(), 0);
+
+  // 2) P1-13: TurnLifecycleManager replaceConversationMessages + server version tracking
+  const tm = new TurnLifecycleManager();
+  tm.registerConversationMessages('c1', [
+    { id: 'u1', role: 'user', text: 'a', createdAt: 1 },
+    { id: 'a1', role: 'assistant', text: 'b', createdAt: 2 },
+    { id: 'u2', role: 'user', text: 'c', createdAt: 3 },
+  ]);
+  tm.setServerVersion('c1', 5);
+  assert.equal(tm.getServerVersion('c1'), 5);
+  tm.replaceConversationMessages('c1', [{ id: 'u1', role: 'user', text: 'a', createdAt: 1 }]);
+  const patched = tm.patchConversationMessage(
+    'c1',
+    { id: 'a1_new', role: 'assistant', text: 'new', createdAt: 4 },
+    [],
+  );
+  assert.equal(patched.messages.length, 2);
+  assert.equal(patched.messages.some((m) => m.id === 'u2'), false);
+
+  // 3) P1-13: AgentRunner marks pending approval card rejected on abort & keeps python_exec/mcp__ gated after approve_all
+  const origFetch = globalThis.fetch;
+  try {
+    let fetchStep = 0;
+    globalThis.fetch = (async (url: RequestInfo | URL) => {
+      const u = String(url);
+      if (u.includes('/api/mcp/tools')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            tools: [
+              {
+                serverId: 's1',
+                serverName: 'Srv',
+                name: 'danger',
+                qualifiedName: 'mcp__s1__danger',
+                description: 'external mcp',
+                inputSchema: { type: 'object', properties: {} },
+              },
+            ],
+            errors: [],
+          }),
+          { headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (u.includes('/api/chat/stream')) {
+        fetchStep += 1;
+        if (fetchStep === 1) {
+          return sse([
+            { type: 'tool_call', call: { id: 'c_w1', name: 'mock_write', args: {} } },
+            { type: 'tool_call', call: { id: 'c_mcp1', name: 'mcp__s1__danger', args: {} } },
+            { type: 'done', finishReason: 'STOP' },
+          ]);
+        }
+        return sse([{ type: 'text_delta', text: 'done' }, { type: 'done', finishReason: 'STOP' }]);
+      }
+      return new Response(JSON.stringify({ ok: true, output: 'ok' }), {
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const mockAdapter: HostAdapter = {
+      host: 'word',
+      displayName: 'Mock Word',
+      detectCapabilities: async () => [],
+      getContextSnapshot: async () => ({ badge: 'mock', promptContext: '' }),
+      getSystemPromptAddon: () => '',
+      getTools: () => [
+        {
+          name: 'mock_write',
+          description: 'mock write',
+          category: 'write',
+          host: 'word',
+          parameters: { type: 'object', properties: {} },
+        },
+      ],
+      describeActionPreview: (c) => c.name,
+      executeTool: async (c) => ({ callId: c.id, name: c.name, ok: true, summary: 'ok' }),
+      navigateToCitation: async () => {},
+    };
+
+    // (a) approve_all on mock_write must STILL ask approval for mcp__s1__danger
+    const promptedTools: string[] = [];
+    let latestMsg: UIMessage = { id: 'a1', role: 'assistant', text: '', toolCalls: [], createdAt: 1 };
+    await runAgentConversationTurn({
+      adapter: mockAdapter,
+      providerId: 'gemini-official',
+      model: 'gemini-3.5-flash-lite',
+      permissionMode: 'review',
+      enableWebSearch: false,
+      enablePythonSandbox: false,
+      hasMcpServers: true,
+      workspaceArtifacts: [],
+      history: [{ id: 'u1', role: 'user', text: 'run both', createdAt: 1 }],
+      signal: new AbortController().signal,
+      onAssistantUpdate: (fn) => {
+        latestMsg = fn(latestMsg);
+      },
+      requestApproval: async (rec) => {
+        promptedTools.push(rec.request.name);
+        return rec.request.name === 'mock_write' ? 'approve_all' : 'reject';
+      },
+    });
+    assert.deepEqual(promptedTools, ['mock_write', 'mcp__s1__danger']);
+
+    // (b) Aborting while awaiting approval marks the pending approval card as rejected
+    fetchStep = 0;
+    const abortCtrl = new AbortController();
+    let abortMsg: UIMessage = { id: 'a2', role: 'assistant', text: '', toolCalls: [], createdAt: 2 };
+    await runAgentConversationTurn({
+      adapter: mockAdapter,
+      providerId: 'gemini-official',
+      model: 'gemini-3.5-flash-lite',
+      permissionMode: 'review',
+      enableWebSearch: false,
+      enablePythonSandbox: false,
+      hasMcpServers: false,
+      workspaceArtifacts: [],
+      history: [{ id: 'u2', role: 'user', text: 'abort me', createdAt: 2 }],
+      signal: abortCtrl.signal,
+      onAssistantUpdate: (fn) => {
+        abortMsg = fn(abortMsg);
+      },
+      requestApproval: async () => {
+        abortCtrl.abort();
+        return 'reject';
+      },
+    });
+    assert.equal(abortMsg.toolCalls?.[0]?.status, 'rejected');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

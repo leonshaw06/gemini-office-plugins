@@ -4,18 +4,26 @@ import os from 'node:os';
 import path from 'node:path';
 import type { OfficeHostType, WorkspaceArtifact } from '@gemini-office/shared';
 
-const WORKSPACE_DIR = path.join(os.homedir(), '.gemini-office');
-const WORKSPACE_FILE = path.join(WORKSPACE_DIR, 'workspace.json');
+function getWorkspaceFile(): string {
+  const customFile = process.env.GEMINI_OFFICE_WORKSPACE_PATH?.trim();
+  if (customFile) return path.resolve(customFile);
+  const customDir = process.env.GEMINI_OFFICE_DATA_DIR?.trim();
+  const baseDir = customDir ? path.resolve(customDir) : path.join(os.homedir(), '.gemini-office');
+  return path.join(baseDir, 'workspace.json');
+}
 
 let artifactsCache: WorkspaceArtifact[] | null = null;
+let cachedWorkspacePath: string | null = null;
 
 function readFromDisk(): WorkspaceArtifact[] {
-  if (artifactsCache) return artifactsCache;
-  if (fs.existsSync(WORKSPACE_FILE)) {
+  const wsFile = getWorkspaceFile();
+  if (artifactsCache && cachedWorkspacePath === wsFile) return artifactsCache;
+  if (fs.existsSync(wsFile)) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(WORKSPACE_FILE, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(wsFile, 'utf8'));
       if (Array.isArray(parsed)) {
         artifactsCache = parsed as WorkspaceArtifact[];
+        cachedWorkspacePath = wsFile;
         return artifactsCache;
       }
     } catch {
@@ -23,13 +31,18 @@ function readFromDisk(): WorkspaceArtifact[] {
     }
   }
   artifactsCache = [];
+  cachedWorkspacePath = wsFile;
   return artifactsCache;
 }
 
 function writeToDisk(items: WorkspaceArtifact[]): void {
+  const wsFile = getWorkspaceFile();
   artifactsCache = items;
-  fs.mkdirSync(WORKSPACE_DIR, { recursive: true });
-  fs.writeFileSync(WORKSPACE_FILE, JSON.stringify(items, null, 2), 'utf8');
+  cachedWorkspacePath = wsFile;
+  fs.mkdirSync(path.dirname(wsFile), { recursive: true });
+  const tmpFile = `${wsFile}.${crypto.randomUUID().slice(0, 6)}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(items, null, 2), 'utf8');
+  fs.renameSync(tmpFile, wsFile);
 }
 
 export function listArtifacts(): WorkspaceArtifact[] {

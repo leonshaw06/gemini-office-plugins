@@ -42,105 +42,130 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function isNestedMixedCellField(toolName: string, fieldPath: string): boolean {
+  if (toolName === 'ppt_generate_native_slides') {
+    return /^slides\[\d+\]\.table\.(rows|headers)$/.test(fieldPath);
+  }
+  return false;
+}
+
 function validateValueAgainstProperty(
   value: unknown,
   prop: JsonSchemaProperty,
   fieldPath: string,
   allowMixedCellScalar: boolean,
-): string | null {
+  toolName: string,
+): { error: string } | { error: null; value: unknown } {
   if (value === undefined || value === null) {
-    return `参数 ${fieldPath} 不能为空`;
+    return { error: `参数 ${fieldPath} 不能为空` };
   }
 
   if (prop.enum && prop.enum.length > 0) {
     if (typeof value !== 'string' || !prop.enum.includes(value)) {
-      return `参数 ${fieldPath} 必须是以下允许值之一：${prop.enum.join(' / ')}（收到 ${JSON.stringify(value)}）`;
+      return {
+        error: `参数 ${fieldPath} 必须是以下允许值之一：${prop.enum.join(' / ')}（收到 ${JSON.stringify(value)}）`,
+      };
     }
-    return null;
+    return { error: null, value };
   }
 
   switch (prop.type) {
     case 'string':
-      if (typeof value === 'string') return null;
+      if (typeof value === 'string') return { error: null, value };
       if (
         allowMixedCellScalar &&
         (typeof value === 'number' || typeof value === 'boolean')
       ) {
-        return null;
+        return { error: null, value };
       }
-      return `参数 ${fieldPath} 必须为字符串`;
+      return { error: `参数 ${fieldPath} 必须为字符串` };
 
     case 'boolean':
       if (typeof value !== 'boolean') {
-        return `参数 ${fieldPath} 必须为布尔值`;
+        return { error: `参数 ${fieldPath} 必须为布尔值` };
       }
-      return null;
+      return { error: null, value };
 
     case 'number':
       if (typeof value !== 'number' || !Number.isFinite(value)) {
-        return `参数 ${fieldPath} 必须为有限数字`;
+        return { error: `参数 ${fieldPath} 必须为有限数字` };
       }
-      return null;
+      return { error: null, value };
 
     case 'integer':
       if (typeof value !== 'number' || !Number.isInteger(value)) {
-        return `参数 ${fieldPath} 必须为整数`;
+        return { error: `参数 ${fieldPath} 必须为整数` };
       }
-      return null;
+      return { error: null, value };
 
     case 'array': {
       if (!Array.isArray(value)) {
-        return `参数 ${fieldPath} 必须为数组`;
+        return { error: `参数 ${fieldPath} 必须为数组` };
       }
+      const nextMixed = allowMixedCellScalar || isNestedMixedCellField(toolName, fieldPath);
       if (prop.items) {
+        const itemIsStructural = prop.items.type === 'array' || prop.items.type === 'object';
+        const sanitizedItems: unknown[] = [];
         for (let i = 0; i < value.length; i++) {
           const item = value[i];
-          if (allowMixedCellScalar && (item === null || item === undefined)) {
+          if (nextMixed && !itemIsStructural && (item === null || item === undefined)) {
+            sanitizedItems.push(item);
             continue;
           }
-          const err = validateValueAgainstProperty(
+          const res = validateValueAgainstProperty(
             item,
             prop.items,
             `${fieldPath}[${i}]`,
-            allowMixedCellScalar,
+            nextMixed,
+            toolName,
           );
-          if (err) return err;
+          if (res.error !== null) return res;
+          sanitizedItems.push(res.value);
         }
+        return { error: null, value: sanitizedItems };
       }
-      return null;
+      return { error: null, value };
     }
 
     case 'object': {
       if (!isPlainObject(value)) {
-        return `参数 ${fieldPath} 必须为对象`;
+        return { error: `参数 ${fieldPath} 必须为对象` };
       }
       if ('_raw' in value) {
-        return `参数 ${fieldPath} 包含未解析的原始文本（可能被截断）`;
+        return { error: `参数 ${fieldPath} 包含未解析的原始文本（可能被截断）` };
       }
-      if (prop.required) {
-        for (const reqKey of prop.required) {
-          if (value[reqKey] === undefined || value[reqKey] === null) {
-            return `参数 ${fieldPath}.${reqKey} 为必填项`;
-          }
+      const requiredSet = new Set(Array.isArray(prop.required) ? prop.required : []);
+      for (const reqKey of requiredSet) {
+        if (value[reqKey] === undefined || value[reqKey] === null) {
+          return { error: `参数 ${fieldPath}.${reqKey} 为必填项` };
         }
       }
       if (prop.properties) {
+        const sanitizedObj: Record<string, unknown> = { ...value };
         for (const [k, subSchema] of Object.entries(prop.properties)) {
           if (value[k] === undefined) continue;
-          const err = validateValueAgainstProperty(
+          if (value[k] === null && !requiredSet.has(k)) {
+            delete sanitizedObj[k];
+            continue;
+          }
+          const subPath = `${fieldPath}.${k}`;
+          const res = validateValueAgainstProperty(
             value[k],
             subSchema,
-            `${fieldPath}.${k}`,
-            false,
+            subPath,
+            isNestedMixedCellField(toolName, subPath),
+            toolName,
           );
-          if (err) return err;
+          if (res.error !== null) return res;
+          sanitizedObj[k] = res.value;
         }
+        return { error: null, value: sanitizedObj };
       }
-      return null;
+      return { error: null, value };
     }
 
     default:
-      return null;
+      return { error: null, value };
   }
 }
 
@@ -174,14 +199,13 @@ export function validateToolCallArgs(
     return { ok: true, args: { ...rawArgs } };
   }
 
-  if (Array.isArray(schema.required)) {
-    for (const reqKey of schema.required) {
-      if (rawArgs[reqKey] === undefined || rawArgs[reqKey] === null) {
-        return {
-          ok: false,
-          error: `工具 ${def.name} 缺少必填参数「${reqKey}」`,
-        };
-      }
+  const requiredSet = new Set(Array.isArray(schema.required) ? schema.required : []);
+  for (const reqKey of requiredSet) {
+    if (rawArgs[reqKey] === undefined || rawArgs[reqKey] === null) {
+      return {
+        ok: false,
+        error: `工具 ${def.name} 缺少必填参数「${reqKey}」`,
+      };
     }
   }
 
@@ -201,16 +225,18 @@ export function validateToolCallArgs(
     const sanitizedArgs: Record<string, unknown> = {};
     for (const [key, propSchema] of Object.entries(schema.properties)) {
       if (rawArgs[key] === undefined) continue;
-      const err = validateValueAgainstProperty(
+      if (rawArgs[key] === null && !requiredSet.has(key)) continue;
+      const res = validateValueAgainstProperty(
         rawArgs[key],
         propSchema,
         key,
         Boolean(mixedFields?.has(key)),
+        def.name,
       );
-      if (err) {
-        return { ok: false, error: `工具 ${def.name} 参数校验失败：${err}` };
+      if (res.error !== null) {
+        return { ok: false, error: `工具 ${def.name} 参数校验失败：${res.error}` };
       }
-      sanitizedArgs[key] = rawArgs[key];
+      sanitizedArgs[key] = res.value;
     }
     return { ok: true, args: sanitizedArgs };
   }

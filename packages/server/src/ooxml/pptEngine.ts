@@ -321,12 +321,98 @@ function addContainedImage(
   });
 }
 
+function normalizeHexColor(hex: string, fallback = '111827'): string {
+  const cleaned = String(hex || '').trim().replace(/^#/, '').toUpperCase();
+  if (/^[0-9A-F]{6}$/.test(cleaned)) return cleaned;
+  return fallback;
+}
+
+function relativeLuminance(hex: string): number {
+  const h = normalizeHexColor(hex, 'FFFFFF');
+  const r = parseInt(h.slice(0, 2), 16) / 255;
+  const g = parseInt(h.slice(2, 4), 16) / 255;
+  const b = parseInt(h.slice(4, 6), 16) / 255;
+  const toLin = (c: number) => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+  return 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+}
+
+function contrastRatio(hexA: string, hexB: string): number {
+  const l1 = relativeLuminance(hexA);
+  const l2 = relativeLuminance(hexB);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+function pickReadableColor(
+  bgHex: string,
+  preferredHex: string,
+  minRatio = 4.5,
+  darkFallback = '111827',
+  lightFallback = 'F8FAFC',
+): string {
+  const bg = normalizeHexColor(bgHex, 'FFFFFF');
+  const pref = normalizeHexColor(preferredHex, darkFallback);
+  if (contrastRatio(bg, pref) >= minRatio) {
+    return pref;
+  }
+  const cDark = contrastRatio(bg, darkFallback);
+  const cLight = contrastRatio(bg, lightFallback);
+  return cLight >= cDark ? lightFallback : darkFallback;
+}
+
+function deriveSlidePalette(theme: PptThemeInfo) {
+  const slideBg = normalizeHexColor(theme.colors.lt1, 'FFFFFF');
+  const isDarkSlide = relativeLuminance(slideBg) < 0.25;
+  const rawLt2 = normalizeHexColor(theme.colors.lt2, isDarkSlide ? '1E293B' : 'F8FAFC');
+
+  // Ensure card / panel / zebra-row surfaces remain distinct and harmonious on both light & dark themes
+  let surfaceBg = rawLt2;
+  if (isDarkSlide) {
+    const lt2Lum = relativeLuminance(rawLt2);
+    if (lt2Lum > 0.35 || contrastRatio(slideBg, rawLt2) < 1.15) {
+      surfaceBg = '1E293B';
+    }
+  } else {
+    const lt2Lum = relativeLuminance(rawLt2);
+    if (lt2Lum < 0.55) {
+      surfaceBg = 'F8FAFC';
+    }
+  }
+
+  const borderColor = isDarkSlide ? '334155' : 'E2E8F0';
+  const tableBorderColor = isDarkSlide ? '475569' : 'CBD5E1';
+  const slideText = pickReadableColor(slideBg, theme.colors.dk1, 4.5);
+  const slideSubtext = pickReadableColor(slideBg, theme.colors.dk2, 3.8, '475569', 'CBD5E1');
+  const surfaceText = pickReadableColor(surfaceBg, theme.colors.dk1, 4.5);
+  const surfaceSubtext = pickReadableColor(surfaceBg, theme.colors.dk2, 3.8, '475569', 'CBD5E1');
+  const accent1 = normalizeHexColor(theme.colors.accent1, '1D4ED8');
+  const tableHeaderText = pickReadableColor(accent1, theme.colors.lt1, 4.5, '111827', 'FFFFFF');
+  const surfaceAccent = pickReadableColor(surfaceBg, accent1, 3.5, accent1, '38BDF8');
+
+  return {
+    slideBg,
+    isDarkSlide,
+    surfaceBg,
+    borderColor,
+    tableBorderColor,
+    slideText,
+    slideSubtext,
+    surfaceText,
+    surfaceSubtext,
+    accent1,
+    tableHeaderText,
+    surfaceAccent,
+  };
+}
+
 function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
   const slide = pptx.addSlide();
   const W = theme.slideWidthInches;
   const H = theme.slideHeightInches;
   const padX = W * 0.055;
   const contentW = W - padX * 2;
+  const palette = deriveSlidePalette(theme);
   const accents = [
     theme.colors.accent1,
     theme.colors.accent2,
@@ -336,7 +422,7 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
     theme.colors.accent6,
   ];
 
-  slide.background = { color: theme.colors.lt1 };
+  slide.background = { color: palette.slideBg };
 
   const layout =
     spec.layout ||
@@ -364,7 +450,7 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
       fill: { color: theme.colors.accent1 },
       line: { type: 'none' },
     });
-    slide.addText(spec.title, {
+    slide.addText(String(spec.title || ''), {
       x: padX + 0.3,
       y: H * 0.3,
       w: contentW - 0.5,
@@ -372,7 +458,7 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
       fontFace: theme.fonts.major,
       fontSize: 34,
       bold: true,
-      color: theme.colors.dk1,
+      color: palette.slideText,
       valign: 'bottom',
     });
     if (spec.subtitle) {
@@ -383,7 +469,7 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
         h: 0.9,
         fontFace: theme.fonts.minor,
         fontSize: 16,
-        color: theme.colors.dk2,
+        color: palette.slideSubtext,
         valign: 'top',
       });
     }
@@ -423,7 +509,7 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
     line: { type: 'none' },
   });
 
-  slide.addText(spec.title, {
+  slide.addText(String(spec.title || ''), {
     x: padX,
     y: 0.32,
     w: contentW,
@@ -431,7 +517,7 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
     fontFace: theme.fonts.major,
     fontSize: 22,
     bold: true,
-    color: theme.colors.dk1,
+    color: palette.slideText,
     valign: 'middle',
   });
 
@@ -444,7 +530,7 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
       h: 0.38,
       fontFace: theme.fonts.minor,
       fontSize: 12.5,
-      color: theme.colors.dk2,
+      color: palette.slideSubtext,
     });
     bodyY = 1.42;
   }
@@ -482,8 +568,8 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
       w: rightW,
       h: bodyH,
       rectRadius: 0.12,
-      fill: { color: theme.colors.lt2 },
-      line: { color: 'E2E8F0', pt: 0.75 },
+      fill: { color: palette.surfaceBg },
+      line: { color: palette.borderColor, pt: 0.75 },
     });
 
     const insightBullets =
@@ -499,7 +585,7 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
       fontFace: theme.fonts.major,
       fontSize: 14,
       bold: true,
-      color: theme.colors.accent1,
+      color: palette.surfaceAccent,
     });
 
     slide.addText(
@@ -514,36 +600,46 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
         h: bodyH - 0.8,
         fontFace: theme.fonts.minor,
         fontSize: 12.5,
-        color: theme.colors.dk1,
+        color: palette.surfaceText,
         valign: 'top',
       },
     );
-  } else if (layout === 'table' && spec.table) {
+  } else if (layout === 'table' && spec.table && Array.isArray(spec.table.headers) && spec.table.headers.length > 0) {
+    const headers = spec.table.headers.map((h) => String(h ?? ''));
+    const colCount = headers.length;
+    const safeBodyRows: unknown[][] = (Array.isArray(spec.table.rows) ? (spec.table.rows as unknown[]) : []).filter(
+      (r): r is unknown[] => Array.isArray(r),
+    );
     const rows: PptxGenJS.TableRow[] = [
-      spec.table.headers.map((h) => ({
+      headers.map((h) => ({
         text: h,
         options: {
           bold: true,
-          color: theme.colors.lt1,
-          fill: { color: theme.colors.accent1 },
+          color: palette.tableHeaderText,
+          fill: { color: palette.accent1 },
           fontFace: theme.fonts.major,
           fontSize: 11.5,
           align: 'left' as const,
           valign: 'middle' as const,
         },
       })),
-      ...spec.table.rows.map((r, rIdx) =>
-        r.map((cell) => ({
-          text: String(cell),
+      ...safeBodyRows.map((r, rIdx) => {
+        const rowFill = rIdx % 2 === 1 ? palette.surfaceBg : palette.slideBg;
+        const rowText = rIdx % 2 === 1 ? palette.surfaceText : palette.slideText;
+        const normalizedRow = Array.from({ length: colCount }, (_, cIdx) =>
+          cIdx < r.length && r[cIdx] !== null && r[cIdx] !== undefined ? String(r[cIdx]) : '',
+        );
+        return normalizedRow.map((cell) => ({
+          text: cell,
           options: {
-            color: theme.colors.dk1,
-            fill: { color: rIdx % 2 === 1 ? theme.colors.lt2 : theme.colors.lt1 },
+            color: rowText,
+            fill: { color: rowFill },
             fontFace: theme.fonts.minor,
             fontSize: 11,
             valign: 'middle' as const,
           },
-        })),
-      ),
+        }));
+      }),
     ];
 
     slide.addTable(rows, {
@@ -551,7 +647,7 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
       y: spec.table.y ?? bodyY,
       w: spec.table.w ?? contentW,
       h: spec.table.h ?? Math.min(bodyH, 0.45 * rows.length + 0.2),
-      border: { type: 'solid', pt: 0.5, color: 'CBD5E1' },
+      border: { type: 'solid', pt: 0.5, color: palette.tableBorderColor },
       margin: [0.06, 0.1, 0.06, 0.1],
     });
   } else if (layout === 'cards' && spec.cards && spec.cards.length > 0) {
@@ -562,7 +658,8 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
 
     cards.forEach((card, i) => {
       const cx = padX + i * (cardW + gap);
-      const accentColor = accents[(card.accentIndex ?? i) % accents.length] || theme.colors.accent1;
+      const accentColor = accents[(card.accentIndex ?? i) % accents.length] || palette.accent1;
+      const metricColor = pickReadableColor(palette.surfaceBg, accentColor, 3.5, '1D4ED8', '38BDF8');
 
       slide.addShape(pptx.ShapeType.roundRect, {
         x: cx,
@@ -570,8 +667,8 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
         w: cardW,
         h: cardH,
         rectRadius: 0.1,
-        fill: { color: theme.colors.lt2 },
-        line: { color: 'E2E8F0', pt: 0.75 },
+        fill: { color: palette.surfaceBg },
+        line: { color: palette.borderColor, pt: 0.75 },
       });
 
       slide.addShape(pptx.ShapeType.rect, {
@@ -593,7 +690,7 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
           fontFace: theme.fonts.major,
           fontSize: 28,
           bold: true,
-          color: accentColor,
+          color: metricColor,
         });
         innerY += 0.75;
       }
@@ -606,7 +703,7 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
         fontFace: theme.fonts.major,
         fontSize: 15,
         bold: true,
-        color: theme.colors.dk1,
+        color: palette.surfaceText,
       });
 
       slide.addText(card.body, {
@@ -616,7 +713,7 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
         h: cardH - (innerY - bodyY) - 0.7,
         fontFace: theme.fonts.minor,
         fontSize: 12,
-        color: theme.colors.dk2,
+        color: palette.surfaceSubtext,
         valign: 'top',
       });
     });
@@ -636,8 +733,8 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
         w: colW,
         h: bodyH,
         rectRadius: 0.1,
-        fill: { color: theme.colors.lt2 },
-        line: { color: 'E2E8F0', pt: 0.75 },
+        fill: { color: palette.surfaceBg },
+        line: { color: palette.borderColor, pt: 0.75 },
       });
       slide.addShape(pptx.ShapeType.rect, {
         x: col.x,
@@ -659,7 +756,7 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
           h: bodyH - 0.45,
           fontFace: theme.fonts.minor,
           fontSize: 13.5,
-          color: theme.colors.dk1,
+          color: palette.surfaceText,
           valign: 'top',
         },
       );
@@ -679,7 +776,7 @@ function renderSlide(pptx: PptxGenJS, spec: PptSlideSpec, theme: PptThemeInfo) {
         h: bodyH - 0.1,
         fontFace: theme.fonts.minor,
         fontSize: 15,
-        color: theme.colors.dk1,
+        color: palette.slideText,
         valign: 'top',
       },
     );
@@ -831,21 +928,52 @@ interface CandidateBlip {
   crop?: ExtractedShapeImage['crop'];
 }
 
+function getPptChildrenByLocalName(
+  obj: Record<string, unknown> | undefined,
+  localName: string,
+): Record<string, unknown>[] {
+  if (!obj) return [];
+  const out: Record<string, unknown>[] = [];
+  const suffix = `:${localName}`;
+  for (const [k, v] of Object.entries(obj)) {
+    if (k.startsWith('@_')) continue;
+    if (k === localName || k.endsWith(suffix)) {
+      for (const item of asArray(v as Record<string, unknown> | Record<string, unknown>[] | undefined)) {
+        if (item && typeof item === 'object') out.push(item);
+      }
+    }
+  }
+  return out;
+}
+
+function getPptChildByLocalName(
+  obj: Record<string, unknown> | undefined,
+  localName: string,
+): Record<string, unknown> | undefined {
+  return getPptChildrenByLocalName(obj, localName)[0];
+}
+
 function collectShapeBlips(container: Record<string, unknown> | undefined, out: CandidateBlip[]): void {
   if (!container) return;
 
-  const inspectNode = (node: Record<string, unknown>, nvKey: string) => {
-    const nv = node[nvKey] as Record<string, unknown> | undefined;
-    const cNvPr = nv?.['p:cNvPr'] as Record<string, unknown> | undefined;
+  const inspectNode = (node: Record<string, unknown>, nvLocal: string) => {
+    const nv = getPptChildByLocalName(node, nvLocal);
+    const cNvPr = getPptChildByLocalName(nv, 'cNvPr');
     const id = cNvPr?.['@_id'] !== undefined ? String(cNvPr['@_id']) : '';
     const name = typeof cNvPr?.['@_name'] === 'string' ? cNvPr['@_name'] : '';
 
-    const blipFill = (node['p:blipFill'] ||
-      (node['p:spPr'] as Record<string, unknown> | undefined)?.['a:blipFill']) as
-      | Record<string, unknown>
-      | undefined;
-    const blip = blipFill?.['a:blip'] as Record<string, unknown> | undefined;
-    const embedId = typeof blip?.['@_r:embed'] === 'string' ? blip['@_r:embed'] : '';
+    const spPr = getPptChildByLocalName(node, 'spPr');
+    const blipFill = getPptChildByLocalName(node, 'blipFill') || getPptChildByLocalName(spPr, 'blipFill');
+    const blip = getPptChildByLocalName(blipFill, 'blip');
+    let embedId = typeof blip?.['@_r:embed'] === 'string' ? blip['@_r:embed'] : '';
+    if (!embedId && blip) {
+      for (const [k, v] of Object.entries(blip)) {
+        if (k.startsWith('@_') && k.endsWith(':embed') && typeof v === 'string' && v) {
+          embedId = v;
+          break;
+        }
+      }
+    }
 
     if (embedId) {
       out.push({
@@ -857,17 +985,28 @@ function collectShapeBlips(container: Record<string, unknown> | undefined, out: 
     }
   };
 
-  for (const pic of asArray(container['p:pic'] as Record<string, unknown> | Record<string, unknown>[] | undefined)) {
-    inspectNode(pic, 'p:nvPicPr');
+  for (const pic of getPptChildrenByLocalName(container, 'pic')) {
+    inspectNode(pic, 'nvPicPr');
   }
-  for (const sp of asArray(container['p:sp'] as Record<string, unknown> | Record<string, unknown>[] | undefined)) {
-    inspectNode(sp, 'p:nvSpPr');
+  for (const sp of getPptChildrenByLocalName(container, 'sp')) {
+    inspectNode(sp, 'nvSpPr');
   }
-  for (const cxn of asArray(container['p:cxnSp'] as Record<string, unknown> | Record<string, unknown>[] | undefined)) {
-    inspectNode(cxn, 'p:nvCxnSpPr');
+  for (const cxn of getPptChildrenByLocalName(container, 'cxnSp')) {
+    inspectNode(cxn, 'nvCxnSpPr');
   }
-  for (const grp of asArray(container['p:grpSp'] as Record<string, unknown> | Record<string, unknown>[] | undefined)) {
+  for (const grp of getPptChildrenByLocalName(container, 'grpSp')) {
     collectShapeBlips(grp, out);
+  }
+  for (const alt of getPptChildrenByLocalName(container, 'AlternateContent')) {
+    const before = out.length;
+    for (const choice of getPptChildrenByLocalName(alt, 'Choice')) {
+      collectShapeBlips(choice, out);
+    }
+    if (out.length === before) {
+      for (const fallback of getPptChildrenByLocalName(alt, 'Fallback')) {
+        collectShapeBlips(fallback, out);
+      }
+    }
   }
 }
 
@@ -891,27 +1030,38 @@ export async function extractShapeImageFromPptx(
   });
 
   // Resolve real slide XML path using presentation.xml + presentation.xml.rels
-  let slidePath = `ppt/slides/slide${slideIdx}.xml`;
+  let slidePath: string | null = `ppt/slides/slide${slideIdx}.xml`;
   const presFile = zip.file('ppt/presentation.xml');
   const presRelsFile = zip.file('ppt/_rels/presentation.xml.rels');
   if (presFile && presRelsFile) {
     const presDoc = parser.parse(await presFile.async('string')) as Record<string, unknown>;
-    const pres = presDoc['p:presentation'] as Record<string, unknown> | undefined;
-    const sldIdLst = pres?.['p:sldIdLst'] as Record<string, unknown> | undefined;
-    const sldIds = asArray(
-      sldIdLst?.['p:sldId'] as Record<string, unknown> | Record<string, unknown>[] | undefined,
-    );
-    const targetSld = sldIds[slideIdx - 1];
-    const rId = typeof targetSld?.['@_r:id'] === 'string' ? targetSld['@_r:id'] : '';
-    if (rId) {
+    const pres = getPptChildByLocalName(presDoc, 'presentation');
+    const sldIdLst = getPptChildByLocalName(pres, 'sldIdLst');
+    const sldIds = getPptChildrenByLocalName(sldIdLst, 'sldId');
+    if (sldIds.length > 0) {
+      // Never fall back to an orphaned ppt/slides/slideN.xml when presentation.xml defines slide order
+      if (slideIdx > sldIds.length) {
+        return null;
+      }
+      const targetSld = sldIds[slideIdx - 1];
+      let rId = typeof targetSld?.['@_r:id'] === 'string' ? targetSld['@_r:id'] : '';
+      if (!rId && targetSld) {
+        for (const [k, v] of Object.entries(targetSld)) {
+          if (k.startsWith('@_') && k.endsWith(':id') && typeof v === 'string' && v) {
+            rId = v;
+            break;
+          }
+        }
+      }
+      if (!rId) return null;
       const presRels = parseRelationshipsMap(parser, await presRelsFile.async('string'));
       const rawTarget = presRels.get(rId);
-      if (rawTarget) {
-        slidePath = resolveZipRelativePath('ppt', rawTarget);
-      }
+      if (!rawTarget) return null;
+      slidePath = resolveZipRelativePath('ppt', rawTarget);
     }
   }
 
+  if (!slidePath) return null;
   const slideFile = zip.file(slidePath);
   if (!slideFile) return null;
   const lastSlash = slidePath.lastIndexOf('/');

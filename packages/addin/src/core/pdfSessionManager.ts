@@ -149,7 +149,12 @@ function cloneSessionForStash(
   };
 }
 
-function buildOpenBaseSet(pdfState: PdfStateInfo): Set<string> | null {
+interface OpenPdfTracker {
+  baseSet: Set<string>;
+  pathSet: Set<string> | null;
+}
+
+function buildOpenTracker(pdfState: PdfStateInfo): OpenPdfTracker | null {
   if (pdfState.pinned || pdfState.reopening || pdfState.statusOk === false) {
     return null;
   }
@@ -161,21 +166,40 @@ function buildOpenBaseSet(pdfState: PdfStateInfo): Set<string> | null {
   ) {
     return null;
   }
-  const set = new Set<string>();
+  const baseSet = new Set<string>();
   for (const raw of pdfState.openFileNames) {
     const trimmed = raw.trim().toLowerCase();
     if (!trimmed) continue;
-    set.add(trimmed);
+    baseSet.add(trimmed);
     const stripped = stripPdfExtension(trimmed);
-    if (stripped) set.add(stripped);
+    if (stripped) baseSet.add(stripped);
   }
-  return set.size > 0 ? set : null;
+  if (baseSet.size === 0) return null;
+
+  let pathSet: Set<string> | null = null;
+  if (
+    Array.isArray(pdfState.openFilePaths) &&
+    pdfState.openFilePaths.length >= pdfState.openDocCount
+  ) {
+    const paths = new Set<string>();
+    for (const raw of pdfState.openFilePaths) {
+      const norm = normalizePdfFilePath(raw);
+      if (norm) paths.add(norm);
+    }
+    if (paths.size >= pdfState.openDocCount) {
+      pathSet = paths;
+    }
+  }
+  return { baseSet, pathSet };
 }
 
-function isDocKeyInOpenSet(docKey: string, openSet: Set<string>): boolean {
+function isDocKeyInOpenTracker(docKey: string, tracker: OpenPdfTracker): boolean {
+  if (docKey.startsWith('path:') && tracker.pathSet) {
+    return tracker.pathSet.has(docKey.slice(5));
+  }
   const base = extractBasenameFromDocKey(docKey);
   if (!base) return false;
-  return openSet.has(base) || openSet.has(stripPdfExtension(base));
+  return tracker.baseSet.has(base) || tracker.baseSet.has(stripPdfExtension(base));
 }
 
 /**
@@ -267,10 +291,10 @@ export class PdfDocumentSessionManager {
       return { switched: false };
     }
 
-    const openSet = buildOpenBaseSet(pdfState);
-    if (openSet) {
+    const openTracker = buildOpenTracker(pdfState);
+    if (openTracker) {
       for (const k of Array.from(this.stashedSessions.keys())) {
-        if (!isDocKeyInOpenSet(k, openSet)) {
+        if (!isDocKeyInOpenTracker(k, openTracker)) {
           this.stashedSessions.delete(k);
         }
       }
@@ -297,7 +321,7 @@ export class PdfDocumentSessionManager {
     const shouldStashPrev =
       !this.activeDocClosed &&
       hasMeaningfulPdfSession(prevSessionForStash) &&
-      (!openSet || isDocKeyInOpenSet(prevDocKey, openSet));
+      (!openTracker || isDocKeyInOpenTracker(prevDocKey, openTracker));
 
     if (shouldStashPrev) {
       this.putStash(prevDocKey, prevSessionForStash);

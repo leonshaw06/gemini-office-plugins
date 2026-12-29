@@ -167,10 +167,19 @@ export interface GroundingSource {
   uri: string;
 }
 
+export interface ThinkingBlock {
+  type: 'thinking' | 'redacted_thinking';
+  thinking?: string;
+  signature?: string;
+  data?: string;
+}
+
 export interface WireMessage {
   role: 'user' | 'assistant' | 'tool';
   text?: string;
   thinking?: string;
+  /** Signed/redacted reasoning blocks required for multi-turn tool calls (e.g. Anthropic Extended Thinking) */
+  thinkingBlocks?: ThinkingBlock[];
   attachments?: AttachmentItem[];
   toolCalls?: ToolCallRequest[];
   toolResults?: ToolCallResult[];
@@ -200,6 +209,7 @@ export interface GeneratedImageItem {
 
 export type StreamEvent =
   | { type: 'thinking_delta'; text: string }
+  | { type: 'thinking_block'; block: ThinkingBlock }
   | { type: 'text_delta'; text: string }
   | { type: 'image'; image: GeneratedImageItem }
   | { type: 'tool_call'; call: ToolCallRequest }

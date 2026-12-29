@@ -18,6 +18,7 @@ export interface AcrobatActiveDocResult {
   dirty?: boolean;
   openDocCount?: number;
   openFileNames?: string[];
+  openFilePaths?: string[];
   error?: string;
 }
 
@@ -410,7 +411,7 @@ function Find-AcroAvDocByPath($acroApp, [string]$targetWinPath) {
       }
       return @{ av = $av; pd = $pd; js = $js; winPath = $winPath }
     }
-    if (-not $leafFallback -and $targetLeaf -and $fn -and $fn.Equals($targetLeaf, [System.StringComparison]::OrdinalIgnoreCase)) {
+    if (-not $leafFallback -and (-not $winPath) -and $targetLeaf -and $fn -and $fn.Equals($targetLeaf, [System.StringComparison]::OrdinalIgnoreCase)) {
       $leafFallback = @{ av = $av; pd = $pd; js = $js; winPath = $winPath }
     } else {
       Release-ComObj $js
@@ -434,7 +435,7 @@ export async function getActiveAcrobatDoc(): Promise<AcrobatActiveDocResult> {
 
   const script = `${PS_COMMON_HELPERS}
 if (-not (Test-AcrobatHasVisibleWindow)) {
-  Write-Output (@{ ok = $true; acrobatRunning = $false; hasActiveDoc = $false; openDocCount = 0; openFileNames = @() } | ConvertTo-Json -Compress)
+  Write-Output (@{ ok = $true; acrobatRunning = $false; hasActiveDoc = $false; openDocCount = 0; openFileNames = @(); openFilePaths = @() } | ConvertTo-Json -Compress)
   exit 0
 }
 $acroApp = $null
@@ -447,30 +448,42 @@ try {
   $openCount = 0
   try { $openCount = [int]$acroApp.GetNumAVDocs() } catch { $openCount = 0 }
   $openFileNames = New-Object System.Collections.Generic.List[string]
+  $openFilePaths = New-Object System.Collections.Generic.List[string]
   for ($oi = 0; $oi -lt $openCount; $oi++) {
     $oav = $null
     $opd = $null
+    $ojs = $null
     try {
       $oav = $acroApp.GetAVDoc($oi)
       if ($null -ne $oav) {
         $ofn = ''
+        $owin = ''
         try {
           $opd = $oav.GetPDDoc()
-          if ($null -ne $opd) { $ofn = ([string]$opd.GetFileName()).Trim() }
+          if ($null -ne $opd) {
+            $ofn = ([string]$opd.GetFileName()).Trim()
+            try {
+              $ojs = $opd.GetJSObject()
+              $odi = [string](Get-AcroJsProp $ojs 'path')
+              $owin = Convert-AcroDiToWin $odi
+            } catch {}
+          }
         } catch {}
         if (-not $ofn) {
           try { $ofn = ([string]$oav.GetTitle()).Trim() } catch {}
         }
         if ($ofn) { $openFileNames.Add($ofn) }
+        if ($owin) { $openFilePaths.Add($owin) }
       }
     } catch {} finally {
+      Release-ComObj $ojs
       Release-ComObj $opd
       Release-ComObj $oav
     }
   }
   $av = Resolve-ActiveOrVisibleAvDoc $acroApp
   if ($null -eq $av) {
-    Write-Output (@{ ok = $true; acrobatRunning = $true; hasActiveDoc = $false; openDocCount = $openCount; openFileNames = @($openFileNames.ToArray()) } | ConvertTo-Json -Compress)
+    Write-Output (@{ ok = $true; acrobatRunning = $true; hasActiveDoc = $false; openDocCount = $openCount; openFileNames = @($openFileNames.ToArray()); openFilePaths = @($openFilePaths.ToArray()) } | ConvertTo-Json -Compress)
     exit 0
   }
   $pd = $av.GetPDDoc()
@@ -523,6 +536,7 @@ try {
     dirty = $dirty
     openDocCount = $openCount
     openFileNames = @($openFileNames.ToArray())
+    openFilePaths = @($openFilePaths.ToArray())
   } | ConvertTo-Json -Compress)
 } catch {
   Write-Output (@{
@@ -940,6 +954,9 @@ try {
     }
   }
 
+  # Bring target tab to front so AFormAut.App executes JS against the matching document (even when it was a background tab)
+  try { [void]$av.BringToFront() } catch {}
+
   $aform = New-Object -ComObject AFormAut.App
   $res = [string]$aform.Fields.ExecuteThisJavascript([string]$req.code)
   Release-ComObj $aform
@@ -1016,7 +1033,7 @@ export async function applyAnnotationsLiveInAcrobat(
     `var s=${jsonEscapeAscii(specs)};`,
     'var c=[];',
     'try{',
-    'for(var i=0;i<s.length;i++){var a=this.addAnnot(s[i]);c.push(a);}',
+    'for(var i=0;i<s.length;i++){var a=this.addAnnot(s[i]);if(!a){throw new Error("addAnnot returned null at index "+i);}c.push(a);}',
     'var names=[];',
     'for(var k=0;k<c.length;k++){names.push(c[k]?String(c[k].name||""):"");}',
     'event.value="OK:"+names.join("|");',
@@ -1111,10 +1128,13 @@ async function waitForFileWritable(filePath: string, maxWaitMs = 4500): Promise<
       await sleep(120);
     } finally {
       if (renamed) {
-        try {
-          fs.renameSync(probePath, filePath);
-        } catch {
-          // best effort restore
+        for (let attempt = 0; attempt < 10; attempt++) {
+          try {
+            fs.renameSync(probePath, filePath);
+            break;
+          } catch {
+            if (attempt < 9) await sleep(80);
+          }
         }
       }
     }
@@ -1437,22 +1457,20 @@ export async function withAcrobatReloadUnlocked<T extends object>(
   let docClosedByUs = false;
   const existingPending = pendingReopens.get(key);
 
-  inFlightReloads.set(key, {
-    filePath,
-    closedState: existingPending?.closedState ?? { ok: true, wasOpen: true, filePath },
-    registeredAt: Date.now(),
-  });
-
   try {
     if (existingPending) {
       clearTimeout(existingPending.timer);
       pendingReopens.delete(key);
       closedState = { ...existingPending.closedState, ok: true, wasOpen: true };
       docClosedByUs = true;
+      inFlightReloads.set(key, {
+        filePath: closedState.filePath || filePath,
+        closedState,
+        registeredAt: Date.now(),
+      });
     } else {
       closedState = await reloadHooks.saveAndClose(filePath);
       if (!closedState.ok) {
-        inFlightReloads.delete(key);
         throw new Error(closedState.error || '无法安全保存或关闭 Acrobat 中打开的文档');
       }
       if (closedState.wasOpen) {
@@ -1466,8 +1484,6 @@ export async function withAcrobatReloadUnlocked<T extends object>(
         if (!writable) {
           throw new Error('目标 PDF 文件处于只读或被其他程序占用状态，无法安全写入。');
         }
-      } else {
-        inFlightReloads.delete(key);
       }
     }
 

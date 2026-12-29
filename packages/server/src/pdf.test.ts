@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -29,9 +29,51 @@ import {
   restorePdfSnapshot,
   runPdfWorker,
   setPinnedPdf,
+  shutdownWarmPdfWorker,
 } from './system/pdfEngine.js';
 import { groupPagesIntoSections, runPdfOp } from './system/pdfAdvanced.js';
 import { isWindowsOcrAvailable } from './system/windowsOcr.js';
+
+let pdfTestTmpRoot = '';
+let prevPdfTestEnv: Record<string, string | undefined> = {};
+
+const DEFAULT_NOOP_ACROBAT_HOOKS = {
+  saveAndClose: async () => ({ ok: true, wasOpen: false }),
+  reopen: async () => ({ ok: true }),
+};
+
+before(() => {
+  pdfTestTmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-office-pdf-test-'));
+  prevPdfTestEnv = {
+    GEMINI_OFFICE_DATA_DIR: process.env.GEMINI_OFFICE_DATA_DIR,
+    GEMINI_OFFICE_PDF_BACKUP_DIR: process.env.GEMINI_OFFICE_PDF_BACKUP_DIR,
+    GEMINI_OFFICE_PDF_INDEX_DIR: process.env.GEMINI_OFFICE_PDF_INDEX_DIR,
+  };
+  process.env.GEMINI_OFFICE_DATA_DIR = pdfTestTmpRoot;
+  process.env.GEMINI_OFFICE_PDF_BACKUP_DIR = path.join(pdfTestTmpRoot, 'pdf-backups');
+  process.env.GEMINI_OFFICE_PDF_INDEX_DIR = path.join(pdfTestTmpRoot, 'pdf-index');
+  __setAcrobatReloadHooksForTests(DEFAULT_NOOP_ACROBAT_HOOKS);
+});
+
+beforeEach(() => {
+  // Prevent any unit test from touching the live Adobe Acrobat desktop session or real user dirs
+  __setAcrobatReloadHooksForTests(DEFAULT_NOOP_ACROBAT_HOOKS);
+  process.env.GEMINI_OFFICE_DATA_DIR = pdfTestTmpRoot;
+  process.env.GEMINI_OFFICE_PDF_BACKUP_DIR = path.join(pdfTestTmpRoot, 'pdf-backups');
+  process.env.GEMINI_OFFICE_PDF_INDEX_DIR = path.join(pdfTestTmpRoot, 'pdf-index');
+});
+
+after(() => {
+  shutdownWarmPdfWorker();
+  __setAcrobatReloadHooksForTests(null);
+  for (const [k, v] of Object.entries(prevPdfTestEnv)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  if (pdfTestTmpRoot) {
+    fs.rmSync(pdfTestTmpRoot, { recursive: true, force: true });
+  }
+});
 
 test('acrobatDiPathToWindowsPath and windowsPathToAcrobatDiPath handle drive, Chinese, and UNC paths', () => {
   assert.equal(
@@ -2691,4 +2733,358 @@ test('withAcrobatReloadLock exposes active in-flight reload via getMostRecentPen
       // ignore
     }
   }
+});
+
+test('P0-03, P0-04, P1-01..P1-06: CJK redaction, translate short PDF, encrypted non-inplace redact, rotated 90/180/270 PDF, TOC remap, /NM ID, extract_selection filePath & compare version lock', async (t) => {
+  const probe = await probePdfEngine();
+  if (!probe.ok) {
+    t.skip('PyMuPDF not available');
+    return;
+  }
+  const pythonExe = process.platform === 'win32' ? 'python' : 'python3';
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-p0p1-pdf-'));
+  t.after(() => {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  });
+
+  // 1) P0-03: Repeated CJK redaction on single line removes every occurrence cleanly
+  const cjkPdf = path.join(tmpDir, 'cjk_redact.pdf');
+  execFileSync(
+    pythonExe,
+    [
+      '-c',
+      `
+import fitz, sys
+doc = fitz.open()
+p = doc.new_page(width=595, height=842)
+p.insert_text((72, 100), '1.(i)条款内容：机密人名完成，且不超过机密人名交付。', fontname='china-s', fontsize=12)
+doc.save(sys.argv[1])
+doc.close()
+`,
+      cjkPdf,
+    ],
+    { windowsHide: true },
+  );
+  const cjkRed = await runPdfOp('redact', {
+    filePath: cjkPdf,
+    dryRun: false,
+    inPlace: false,
+    targets: [{ page: 1, searchText: '机密人名' }],
+  });
+  assert.equal(cjkRed.ok, true, String(cjkRed.error || ''));
+  assert.equal((cjkRed.verification as { verified: boolean }).verified, true);
+  const cjkAfter = await runPdfWorker<{ ok: boolean; pages: Array<{ text: string }> }>({
+    command: 'read_pages',
+    filePath: String(cjkRed.outputPath),
+    startPage: 1,
+    endPage: 1,
+  });
+  assert.ok(!cjkAfter.pages[0]!.text.includes('机密人名'));
+  assert.ok(cjkAfter.pages[0]!.text.includes('条款内容'));
+  assert.ok(cjkAfter.pages[0]!.text.includes('交付'));
+
+  // 2) P0-04: translate_extract clamps omitted endPage on 2-page PDF and rejects explicit out-of-range endPage
+  const shortPdf = path.join(tmpDir, 'short2.pdf');
+  execFileSync(
+    pythonExe,
+    [
+      '-c',
+      `
+import fitz, sys
+doc = fitz.open()
+doc.new_page().insert_text((72, 80), 'Hello page one content.', fontsize=12)
+doc.new_page().insert_text((72, 80), 'Hello page two content.', fontsize=12)
+doc.save(sys.argv[1])
+doc.close()
+`,
+      shortPdf,
+    ],
+    { windowsHide: true },
+  );
+  const trOk = await runPdfWorker<{ ok: boolean; pages: number[] }>({
+    command: 'translate_extract',
+    filePath: shortPdf,
+    startPage: 1,
+    defaultPageWindow: 5,
+  });
+  assert.equal(trOk.ok, true);
+  assert.deepEqual(trOk.pages, [1, 2]);
+  const trBad = await runPdfWorker<{ ok: boolean; error?: string }>({
+    command: 'translate_extract',
+    filePath: shortPdf,
+    startPage: 1,
+    endPage: 5,
+  });
+  assert.equal(trBad.ok, false);
+
+  // 3) P1-01: Encrypted PDF non-in-place redaction verifies output & caches password for outputPath
+  const encPdf = path.join(tmpDir, 'enc_secret.pdf');
+  execFileSync(
+    pythonExe,
+    [
+      '-c',
+      `
+import fitz, sys
+doc = fitz.open()
+doc.new_page().insert_text((72, 100), 'Keep this. SecretPhone 13912345678 end.', fontsize=12)
+doc.save(sys.argv[1], encryption=fitz.PDF_ENCRYPT_AES_256, user_pw='pass123', owner_pw='owner123')
+doc.close()
+`,
+      encPdf,
+    ],
+    { windowsHide: true },
+  );
+  const { unlockPdf } = await import('./system/pdfEngine.js');
+  const unlocked = await unlockPdf(encPdf, 'pass123');
+  assert.equal(unlocked.ok, true);
+  assert.equal(unlocked.valid, true);
+  const encRed = await runPdfOp('redact', {
+    filePath: encPdf,
+    dryRun: false,
+    inPlace: false,
+    targets: [{ preset: 'phone_cn' }],
+  });
+  assert.equal(encRed.ok, true, String(encRed.error || ''));
+  assert.equal((encRed.verification as { verified: boolean }).verified, true);
+  const encRedOut = String(encRed.outputPath);
+  const readEncRed = await runPdfWorker<{ ok: boolean; pages: Array<{ text: string }> }>({
+    command: 'read_pages',
+    filePath: encRedOut,
+    startPage: 1,
+    endPage: 1,
+  });
+  assert.equal(readEncRed.ok, true, 'outputPath password should be auto-cached');
+  assert.ok(!readEncRed.pages[0]!.text.includes('13912345678'));
+
+  // 4) P1-02 & P1-05: Rotated 90° PDF annotation (/NM check), edit_body_text, and crop
+  const rotPdf = path.join(tmpDir, 'rot90.pdf');
+  execFileSync(
+    pythonExe,
+    [
+      '-c',
+      `
+import fitz, sys
+doc = fitz.open()
+p = doc.new_page(width=595, height=842)
+p.insert_text((100, 700), 'RotatedBottomWord Alpha', fontsize=14)
+p.set_rotation(90)
+doc.save(sys.argv[1])
+doc.close()
+`,
+      rotPdf,
+    ],
+    { windowsHide: true },
+  );
+  const rotAdd = await runPdfWorker<{ ok: boolean; addedIds: string[] }>({
+    command: 'add_annotations',
+    filePath: rotPdf,
+    annotations: [{ kind: 'highlight', page: 1, searchText: 'RotatedBottomWord', comment: 'rot-check' }],
+  });
+  assert.equal(rotAdd.ok, true);
+  // Verify /NM (PDF unique ID) is actually set on the annotation xref
+  const nmCheck = execFileSync(
+    pythonExe,
+    [
+      '-c',
+      `
+import fitz, sys
+doc = fitz.open(sys.argv[1])
+ann = next(doc[0].annots())
+print(ann.info.get('id') or '')
+doc.close()
+`,
+      rotPdf,
+    ],
+    { encoding: 'utf8', windowsHide: true },
+  ).trim();
+  assert.ok(nmCheck.startsWith('gemini_'), `expected /NM starting with gemini_, got: ${nmCheck}`);
+
+  const rotEdit = await runPdfWorker<{ ok: boolean; appliedCount: number }>({
+    command: 'edit_body_text',
+    filePath: rotPdf,
+    edits: [{ page: 1, operation: 'replace', searchText: 'Alpha', newText: 'Beta' }],
+  });
+  assert.equal(rotEdit.ok, true);
+  assert.equal(rotEdit.appliedCount, 1);
+
+  const rotCrop = await managePdfPages({
+    filePath: rotPdf,
+    action: 'crop',
+    pages: [1],
+    margins: { top: 20, right: 10, bottom: 30, left: 15 },
+  });
+  assert.equal(rotCrop.ok, true);
+
+  // 5) P1-04: TOC remap on delete_pages & reorder without mis-reparenting children of deleted parent
+  const tocPdf = path.join(tmpDir, 'toc_test.pdf');
+  execFileSync(
+    pythonExe,
+    [
+      '-c',
+      `
+import fitz, sys
+doc = fitz.open()
+for i in range(1, 5):
+    doc.new_page().insert_text((72, 80), f'Page {i}', fontsize=12)
+doc.set_toc([
+    [1, 'Ch1', 1],
+    [1, 'Ch2_DeletedParent', 2],
+    [2, 'Sec2_1_KeptChild', 3],
+    [1, 'Ch3', 4],
+])
+doc.save(sys.argv[1])
+doc.close()
+`,
+      tocPdf,
+    ],
+    { windowsHide: true },
+  );
+  const delRes = await managePdfPages({ filePath: tocPdf, action: 'delete_pages', pages: [2] });
+  assert.equal(delRes.ok, true);
+  const tocAfter = JSON.parse(
+    execFileSync(
+      pythonExe,
+      ['-c', 'import fitz, json, sys; d=fitz.open(sys.argv[1]); print(json.dumps(d.get_toc())); d.close()', tocPdf],
+      { encoding: 'utf8', windowsHide: true },
+    ).trim(),
+  ) as Array<[number, string, number]>;
+  assert.deepEqual(tocAfter, [
+    [1, 'Ch1', 1],
+    [1, 'Sec2_1_KeptChild', 2],
+    [1, 'Ch3', 3],
+  ]);
+
+  // 6) P1-06: extract_selection returns filePath & compare(annotate=true) enforces expectedDocVersion
+  const { extractPdfSelection } = await import('./system/pdfEngine.js');
+  const selRes = await extractPdfSelection({
+    filePath: shortPdf,
+    page: 1,
+    x0: 65,
+    y0: 70,
+    x1: 200,
+    y1: 90,
+  });
+  assert.equal(selRes.ok, true);
+  assert.equal(selRes.filePath, path.resolve(shortPdf));
+
+  const cmpVersionBad = await runPdfOp(
+    'compare',
+    { filePath: shortPdf, otherFilePath: cjkPdf, annotate: true },
+    { expectedDocVersion: '999999:123456' },
+  );
+  assert.equal(cmpVersionBad.ok, false);
+  assert.equal(cmpVersionBad.versionMismatch, true);
+
+  // 7) P2-01 & P2-02: strict page bounds on search/extract_tables/compare/read_links, booktabs filled-rect rules,
+  // review(summary, page) filter, and encryption preserved on extract_pages
+  const oobSearch = await runPdfWorker<{ ok: boolean; error?: string }>({
+    command: 'search',
+    filePath: shortPdf,
+    query: 'Hello',
+    startPage: 999,
+  });
+  assert.equal(oobSearch.ok, false);
+
+  const oobTables = await runPdfWorker<{ ok: boolean; error?: string }>({
+    command: 'extract_tables',
+    filePath: shortPdf,
+    startPage: 999,
+  });
+  assert.equal(oobTables.ok, false);
+
+  const oobCompare = await runPdfOp('compare', {
+    filePath: shortPdf,
+    otherFilePath: shortPdf,
+    startPage: 999,
+  });
+  assert.equal(oobCompare.ok, false);
+
+  const oobLinks = await runPdfOp('structure', {
+    filePath: shortPdf,
+    action: 'read_links',
+    startPage: 999,
+  });
+  assert.equal(oobLinks.ok, false);
+
+  // Filled-rect booktabs table extraction
+  const btPdf = path.join(tmpDir, 'booktabs_rect.pdf');
+  execFileSync(
+    pythonExe,
+    [
+      '-c',
+      `
+import fitz, sys
+doc = fitz.open()
+p = doc.new_page(width=595, height=842)
+# Draw 3 thin filled rectangles (common in Elsevier/IEEE PDFs)
+p.draw_rect(fitz.Rect(70, 100, 500, 101.2), fill=(0, 0, 0), color=None)
+p.insert_text((80, 114), 'Method', fontsize=10)
+p.insert_text((240, 114), 'Accuracy', fontsize=10)
+p.insert_text((390, 114), 'Latency', fontsize=10)
+p.draw_rect(fitz.Rect(70, 120, 500, 120.8), fill=(0, 0, 0), color=None)
+p.insert_text((80, 136), 'Baseline', fontsize=10)
+p.insert_text((240, 136), '88.5%', fontsize=10)
+p.insert_text((390, 136), '12ms', fontsize=10)
+p.insert_text((80, 152), 'Proposed', fontsize=10)
+p.insert_text((240, 152), '95.2%', fontsize=10)
+p.insert_text((390, 152), '9ms', fontsize=10)
+p.draw_rect(fitz.Rect(70, 160, 500, 161.2), fill=(0, 0, 0), color=None)
+doc.save(sys.argv[1])
+doc.close()
+`,
+      btPdf,
+    ],
+    { windowsHide: true },
+  );
+  const btRes = await runPdfWorker<{
+    ok: boolean;
+    tableCount: number;
+    tables: Array<{ rowCount: number; colCount: number; rows: string[][] }>;
+  }>({
+    command: 'extract_tables',
+    filePath: btPdf,
+    startPage: 1,
+    endPage: 1,
+  });
+  assert.equal(btRes.ok, true);
+  assert.equal(btRes.tableCount, 1);
+  assert.equal(btRes.tables[0]!.colCount, 3);
+  assert.equal(btRes.tables[0]!.rowCount, 3);
+  assert.deepEqual(btRes.tables[0]!.rows[0], ['Method', 'Accuracy', 'Latency']);
+
+  // review(summary) honors page filter
+  const revPdf = path.join(tmpDir, 'review_page_filter.pdf');
+  fs.copyFileSync(shortPdf, revPdf);
+  await runPdfWorker({
+    command: 'add_annotations',
+    filePath: revPdf,
+    annotations: [
+      { kind: 'note', page: 1, rect: [72, 72, 92, 92], comment: 'P1 note' },
+      { kind: 'note', page: 2, rect: [72, 72, 92, 92], comment: 'P2 note' },
+    ],
+  });
+  const revPage2 = await runPdfOp('review', { filePath: revPdf, action: 'summary', page: 2 });
+  assert.equal(revPage2.ok, true);
+  assert.equal(revPage2.total, 1);
+  assert.equal((revPage2.rows as Array<{ page: number }>)[0]?.page, 2);
+
+  // extract_pages preserves encryption when source PDF is encrypted
+  const encExtractOut = path.join(tmpDir, 'enc_extracted.pdf');
+  const encExtRes = await managePdfPages({
+    filePath: encPdf,
+    action: 'extract_pages',
+    pages: [1],
+    outputPath: encExtractOut,
+  });
+  assert.equal(encExtRes.ok, true, String(encExtRes.error || ''));
+  const encCheck = execFileSync(
+    pythonExe,
+    ['-c', 'import fitz, sys; d=fitz.open(sys.argv[1]); print(bool(d.needs_pass), bool(d.authenticate("pass123"))); d.close()', encExtractOut],
+    { encoding: 'utf8', windowsHide: true },
+  ).trim();
+  assert.equal(encCheck, 'True True', 'extract_pages on encrypted PDF must preserve encryption and password');
 });

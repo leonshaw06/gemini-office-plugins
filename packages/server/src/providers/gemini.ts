@@ -395,6 +395,7 @@ export const geminiProvider: LLMProviderAdapter = {
       return config;
     };
 
+    let emittedAnyChunk = false;
     const runStream = async (includeThinking: boolean) => {
       const stream = await ai.models.generateContentStream({
         model,
@@ -406,7 +407,7 @@ export const geminiProvider: LLMProviderAdapter = {
       let finishReason: string | undefined;
 
       for await (const chunk of stream) {
-        if (signal.aborted) break;
+        if (signal.aborted) return;
 
         const candidate = chunk.candidates?.[0];
         if (candidate?.finishReason) {
@@ -416,14 +417,17 @@ export const geminiProvider: LLMProviderAdapter = {
         const parts = candidate?.content?.parts || [];
         for (const part of parts) {
           if (part.thought && part.text) {
+            emittedAnyChunk = true;
             emit({ type: 'thinking_delta', text: part.text });
           } else if (part.text) {
+            emittedAnyChunk = true;
             emit({ type: 'text_delta', text: part.text });
           }
 
           if (!part.thought && part.inlineData) {
             const image = toGeneratedImageItem(part.inlineData);
             if (image) {
+              emittedAnyChunk = true;
               emit({ type: 'image', image });
             }
           }
@@ -434,12 +438,14 @@ export const geminiProvider: LLMProviderAdapter = {
               rawArgs !== undefined &&
               (typeof rawArgs !== 'object' || rawArgs === null || Array.isArray(rawArgs))
             ) {
+              emittedAnyChunk = true;
               emit({
                 type: 'error',
                 message: `工具调用「${part.functionCall.name}」参数格式无效（非 JSON 对象），已中止执行。`,
               });
-              continue;
+              return;
             }
+            emittedAnyChunk = true;
             emit({
               type: 'tool_call',
               call: {
@@ -465,8 +471,17 @@ export const geminiProvider: LLMProviderAdapter = {
         }
       }
 
+      if (signal.aborted) return;
+
       if (seenSources.size > 0) {
         emit({ type: 'grounding', sources: Array.from(seenSources.values()) });
+      }
+      if (!finishReason) {
+        emit({
+          type: 'error',
+          message: 'Gemini 响应流异常中断（未收到 finishReason 结束标记），已保留已生成内容并中止本次续调。',
+        });
+        return;
       }
       emit({ type: 'done', finishReason });
     };
@@ -474,9 +489,11 @@ export const geminiProvider: LLMProviderAdapter = {
     try {
       await runStream(true);
     } catch (err) {
+      if (signal.aborted) return;
       const msg = err instanceof Error ? err.message : String(err);
-      // Graceful fallback when a specific Gemini model or proxy rejects thinkingConfig
+      // Graceful fallback when a specific Gemini model or proxy rejects thinkingConfig BEFORE streaming started
       if (
+        !emittedAnyChunk &&
         req.thinkingLevel &&
         req.thinkingLevel !== 'off' &&
         /thinking|budget|level|unsupported|invalid_argument/i.test(msg)

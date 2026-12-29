@@ -9,6 +9,7 @@ import {
   type GroundingSource,
   type PendingQuoteItem,
   type PermissionMode,
+  type ThinkingBlock,
   type ThinkingLevel,
   type ToolCallRequest,
   type ToolCallResult,
@@ -387,6 +388,7 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
 
     let turnText = '';
     let turnThinking = '';
+    const turnThinkingBlocks: ThinkingBlock[] = [];
     const turnToolCalls: ToolCallRequest[] = [];
     const turnImageIds: string[] = [];
     let streamError: string | null = null;
@@ -415,6 +417,8 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
             ...prev,
             thinking: (prev.thinking || '') + ev.text,
           }));
+        } else if (ev.type === 'thinking_block') {
+          turnThinkingBlocks.push(ev.block);
         } else if (ev.type === 'text_delta') {
           turnText += ev.text;
           opts.onAssistantUpdate((prev) => ({
@@ -527,6 +531,7 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
       role: 'assistant',
       text: turnText || undefined,
       thinking: turnThinking || undefined,
+      thinkingBlocks: turnThinkingBlocks.length > 0 ? turnThinkingBlocks : undefined,
       toolCalls: turnToolCalls,
     });
 
@@ -767,8 +772,13 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
         if (opts.signal.aborted) return;
       }
 
+      const requiresExplicitApproval =
+        effectiveCall.name === 'python_exec' || effectiveCall.name.startsWith('mcp__');
       const initialStatus: ToolStatus =
-        category === 'write' && !approveAllRemaining ? 'pending_approval' : 'running';
+        category === 'write' &&
+        (!approveAllRemaining || (opts.permissionMode !== 'auto' && requiresExplicitApproval))
+          ? 'pending_approval'
+          : 'running';
 
       const recordId = `rec_${++recordSeq}_${effectiveCall.id}`;
       const record: UIMessageToolRecord = {
@@ -795,7 +805,10 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
 
       if (initialStatus === 'pending_approval') {
         const decision = await opts.requestApproval(record);
-        if (opts.signal.aborted) return;
+        if (opts.signal.aborted) {
+          updateRecord({ status: 'rejected' });
+          return;
+        }
         if (decision === 'reject') {
           const rejectedResult: ToolCallResult = {
             callId: effectiveCall.id,

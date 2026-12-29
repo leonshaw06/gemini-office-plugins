@@ -45,9 +45,18 @@ def _path_hash(file_path: str) -> str:
     return hashlib.sha1(norm_path_key(file_path).encode("utf-8")).hexdigest()[:24]
 
 
-def _compute_index_key(file_path: str) -> str:
+def _compute_index_key(file_path: str, index_dir: str = "") -> str:
     st = os.stat(file_path)
-    raw = f"{norm_path_key(file_path)}|{st.st_size}|{st.st_mtime_ns}"
+    ocr_sig = ""
+    if index_dir:
+        ocr_p = _ocr_store_path(index_dir, file_path)
+        if os.path.isfile(ocr_p):
+            try:
+                ost = os.stat(ocr_p)
+                ocr_sig = f"|ocr:{ost.st_size}:{ost.st_mtime_ns}"
+            except Exception:
+                ocr_sig = ""
+    raw = f"{norm_path_key(file_path)}|{st.st_size}|{st.st_mtime_ns}{ocr_sig}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:24]
 
 
@@ -183,7 +192,7 @@ def _cleanup_stale_indexes(index_dir: str, path_hash: str, keep_filename: str) -
 
 def _load_or_build_index(file_path: str, index_dir: str, force: bool = False) -> Tuple[Dict[str, Any], bool]:
     path_hash = _path_hash(file_path)
-    index_key = _compute_index_key(file_path)
+    index_key = _compute_index_key(file_path, index_dir)
     idx_path = _index_json_path(index_dir, file_path, index_key)
     if not force and os.path.isfile(idx_path):
         try:
@@ -383,17 +392,20 @@ def cmd_ocr_render(req: Dict[str, Any]) -> Dict[str, Any]:
     doc = open_pdf_or_raise(file_path)
     try:
         total = len(doc)
+        if total == 0:
+            return {"ok": True, "pageCount": 0, "rendered": [], "skippedPages": []}
         target_pages: List[int] = []
-        if isinstance(raw_pages, list) and len(raw_pages) > 0:
+        if raw_pages is not None:
+            if not isinstance(raw_pages, list) or len(raw_pages) == 0:
+                return {"ok": False, "error": "pages 必须是非空正整数页码数组"}
+            bad = [p for p in raw_pages if not (isinstance(p, int) and not isinstance(p, bool)) or p < 1 or p > total]
+            if bad:
+                return {"ok": False, "error": f"pages 包含无效或越界页码：{bad}（文档共 {total} 页）"}
             seen = set()
-            for p in raw_pages:
-                try:
-                    pn = int(p)
-                except Exception:
-                    continue
-                if 1 <= pn <= total and pn not in seen:
+            for pn in raw_pages:
+                if pn not in seen:
                     seen.add(pn)
-                    target_pages.append(pn)
+                    target_pages.append(int(pn))
                     if len(target_pages) >= MAX_OCR_PAGES_PER_CALL:
                         break
         else:
@@ -553,6 +565,8 @@ def cmd_ocr_apply(req: Dict[str, Any]) -> Dict[str, Any]:
             doc.close()
 
         _save_ocr_store(index_dir, file_path, store)
+        # Invalidate any previously cached BM25 index JSON so subsequent query/summarize picks up new OCR text
+        _cleanup_stale_indexes(index_dir, _path_hash(file_path), "")
         return {
             "ok": True,
             "pages": pages_out,

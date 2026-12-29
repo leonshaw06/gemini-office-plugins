@@ -161,11 +161,11 @@ function collectWordDrawings(node: unknown, out: DrawingCandidate[], counter: { 
   }
   const obj = node as Record<string, unknown>;
 
-  for (const key of ['wp:inline', 'wp:anchor'] as const) {
-    for (const item of asArray(obj[key] as Record<string, unknown> | Record<string, unknown>[] | undefined)) {
-      const isInline = key === 'wp:inline';
+  for (const localName of ['inline', 'anchor'] as const) {
+    for (const item of getChildrenByLocalName(obj, localName)) {
+      const isInline = localName === 'inline';
       if (isInline) counter.inline += 1;
-      const docPr = item['wp:docPr'] as Record<string, unknown> | undefined;
+      const docPr = getChildByLocalName(item, 'docPr');
       const id = docPr?.['@_id'] !== undefined ? String(docPr['@_id']) : '';
       const name = typeof docPr?.['@_name'] === 'string' ? docPr['@_name'] : '';
       const blipHit = findBlipDeep(item);
@@ -182,8 +182,24 @@ function collectWordDrawings(node: unknown, out: DrawingCandidate[], counter: { 
     }
   }
 
+  for (const alt of getChildrenByLocalName(obj, 'AlternateContent')) {
+    const beforeOut = out.length;
+    const beforeInline = counter.inline;
+    for (const choice of getChildrenByLocalName(alt, 'Choice')) {
+      collectWordDrawings(choice, out, counter);
+    }
+    if (out.length === beforeOut) {
+      counter.inline = beforeInline;
+      for (const fallback of getChildrenByLocalName(alt, 'Fallback')) {
+        collectWordDrawings(fallback, out, counter);
+      }
+    }
+  }
+
   for (const [k, v] of Object.entries(obj)) {
-    if (k === 'wp:inline' || k === 'wp:anchor') continue;
+    if (k.startsWith('@_')) continue;
+    const local = k.includes(':') ? k.slice(k.indexOf(':') + 1) : k;
+    if (local === 'inline' || local === 'anchor' || local === 'AlternateContent') continue;
     if (v && typeof v === 'object') {
       collectWordDrawings(v, out, counter);
     }

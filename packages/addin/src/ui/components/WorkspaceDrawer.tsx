@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AtSign,
   FileText,
@@ -10,8 +10,9 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { OfficeHostType, WorkspaceArtifact } from '@gemini-office/shared';
+import type { CitationTarget, OfficeHostType, WorkspaceArtifact } from '@gemini-office/shared';
 import { deleteWorkspaceArtifact, pushWorkspaceArtifact } from '../../core/api';
+import { MarkdownWithCitations } from './MarkdownWithCitations';
 
 interface WorkspaceDrawerProps {
   host: OfficeHostType;
@@ -19,6 +20,7 @@ interface WorkspaceDrawerProps {
   selectionText?: string;
   onRefresh: () => Promise<void>;
   onInsertReference: (artifact: WorkspaceArtifact) => void;
+  onCitationClick?: (target: CitationTarget) => void;
   onClose: () => void;
 }
 
@@ -64,9 +66,18 @@ export const WorkspaceDrawer: React.FC<WorkspaceDrawerProps> = ({
   selectionText,
   onRefresh,
   onInsertReference,
+  onCitationClick,
   onClose,
 }) => {
   const [pushing, setPushing] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   const handlePushSelection = async () => {
     if (!selectionText?.trim()) return;
@@ -168,9 +179,14 @@ export const WorkspaceDrawer: React.FC<WorkspaceDrawerProps> = ({
                   </button>
                 </div>
 
-                <p className="text-[13px] text-black line-clamp-3 whitespace-pre-wrap">
-                  {item.content}
-                </p>
+                <div className="max-h-32 overflow-y-auto rounded bg-white/80 border border-slate-200/80 px-2 py-1.5 text-[12.5px] leading-snug [&_.md-content]:text-[12.5px]">
+                  <MarkdownWithCitations
+                    text={item.content.slice(0, 1200)}
+                    onCitationClick={(target) => {
+                      onCitationClick?.(target);
+                    }}
+                  />
+                </div>
 
                 <button
                   type="button"

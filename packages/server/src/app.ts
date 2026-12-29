@@ -28,7 +28,7 @@ import {
 import { generateGeminiImage, getProviderAdapter } from './providers/index.js';
 import { fetchWebPageMarkdown, runPluggableWebSearch } from './system/webTools.js';
 import { mcpManager } from './system/mcpClient.js';
-import { probePythonRuntime, runPythonInSandbox } from './system/pythonSandbox.js';
+import { isSafePythonExecutablePath, probePythonRuntime, runPythonInSandbox } from './system/pythonSandbox.js';
 import {
   clearArtifacts,
   deleteArtifact,
@@ -277,22 +277,54 @@ let lastPdfExtract: {
     return { deliveredCount: 0, ambiguousTarget: true };
   };
 
+  const allowedLocalPorts = new Set<string>([
+    String(process.env.PORT || '3443'),
+    ...(process.env.GEMINI_OFFICE_DEV_HTTP === '1' || process.env.GEMINI_OFFICE_HTTP_PORT
+      ? [String(process.env.GEMINI_OFFICE_HTTP_PORT || '3444')]
+      : []),
+  ]);
+
+  const isLoopbackHost = (hostname: string): boolean => {
+    const h = hostname.trim().toLowerCase();
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+  };
+
   const isTrustedLocalOrigin = (rawOrigin: string): boolean => {
     try {
       const parsed = new URL(rawOrigin);
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
         return false;
       }
-      const hostname = parsed.hostname;
-      return (
-        hostname === 'localhost' ||
-        hostname === '127.0.0.1' ||
-        hostname === '::1' ||
-        hostname === '[::1]'
-      );
+      if (!isLoopbackHost(parsed.hostname)) {
+        return false;
+      }
+      const effectivePort = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+      return allowedLocalPorts.has(effectivePort);
     } catch {
       return false;
     }
+  };
+
+  const isTrustedHostHeader = (rawHost?: string): boolean => {
+    if (!rawHost || !rawHost.trim()) return true;
+    const h = rawHost.trim().toLowerCase();
+    // IPv6 bracketed host: [::1] or [::1]:3443
+    if (h.startsWith('[')) {
+      const endBracket = h.indexOf(']');
+      if (endBracket < 0) return false;
+      const addr = h.slice(0, endBracket + 1);
+      if (addr !== '[::1]') return false;
+      const rest = h.slice(endBracket + 1);
+      if (!rest) return true;
+      if (!rest.startsWith(':')) return false;
+      return allowedLocalPorts.has(rest.slice(1));
+    }
+    const colonIdx = h.lastIndexOf(':');
+    const hostPart = colonIdx >= 0 ? h.slice(0, colonIdx) : h;
+    const portPart = colonIdx >= 0 ? h.slice(colonIdx + 1) : '';
+    if (!isLoopbackHost(hostPart)) return false;
+    if (!portPart) return true;
+    return allowedLocalPorts.has(portPart);
   };
 
   const corsMiddleware = cors({
@@ -349,7 +381,11 @@ let lastPdfExtract: {
   const validateLocalSameOrigin = (headers: {
     fetchSite?: string;
     origin?: string;
+    host?: string;
   }): string | null => {
+    if (headers.host && !isTrustedHostHeader(headers.host)) {
+      return 'Host header not allowed';
+    }
     if (headers.fetchSite && headers.fetchSite.toLowerCase() === 'cross-site') {
       return 'Cross-site access denied';
     }
@@ -363,11 +399,13 @@ let lastPdfExtract: {
     const denied = validateLocalSameOrigin({
       fetchSite: c.req.header('sec-fetch-site'),
       origin: c.req.header('origin'),
+      host: c.req.header('host'),
     });
     if (denied) {
       return c.json({ ok: false, error: denied }, 403);
     }
-    if (LOCAL_ONLY_PATHS.has(c.req.path)) {
+    const isMutatingConfig = c.req.path === '/api/config' && c.req.method !== 'GET';
+    if (LOCAL_ONLY_PATHS.has(c.req.path) || isMutatingConfig) {
       return next();
     }
     return corsMiddleware(c, next);
@@ -509,6 +547,7 @@ let lastPdfExtract: {
           typeof body.patchMessageId === 'string' && body.patchMessageId.trim()
             ? body.patchMessageId.trim()
             : undefined,
+        replaceHistory: body.replaceHistory === true,
       });
       return c.json({ ok: true, conversation: saved });
     } catch (err) {
@@ -589,7 +628,9 @@ let lastPdfExtract: {
 
     return streamSSE(c, async (stream) => {
       const controller = new AbortController();
+      let streamClosed = false;
       stream.onAbort(() => {
+        streamClosed = true;
         controller.abort();
       });
 
@@ -597,14 +638,22 @@ let lastPdfExtract: {
       let flushPromise: Promise<void> = Promise.resolve();
 
       const emit = (ev: StreamEvent) => {
+        if (streamClosed || controller.signal.aborted) return;
         queue.push(ev);
         flushPromise = flushPromise.then(async () => {
-          while (queue.length > 0) {
+          while (queue.length > 0 && !streamClosed) {
             const next = queue.shift()!;
-            await stream.writeSSE({
-              event: next.type,
-              data: JSON.stringify(next),
-            });
+            try {
+              await stream.writeSSE({
+                event: next.type,
+                data: JSON.stringify(next),
+              });
+            } catch {
+              streamClosed = true;
+              queue.length = 0;
+              controller.abort();
+              break;
+            }
           }
         });
       };
@@ -613,7 +662,7 @@ let lastPdfExtract: {
         await adapter.streamChat(profile, requestWithDefaults, emit, controller.signal);
         await flushPromise;
       } catch (err) {
-        if (!controller.signal.aborted) {
+        if (!streamClosed && !controller.signal.aborted) {
           const message = err instanceof Error ? err.message : String(err);
           emit({ type: 'error', message });
           await flushPromise;
@@ -754,11 +803,48 @@ let lastPdfExtract: {
     const denied = validateLocalSameOrigin({
       fetchSite: c.req.header('sec-fetch-site'),
       origin: c.req.header('origin'),
+      host: c.req.header('host'),
     });
     if (denied) return c.json({ ok: false, error: denied }, 403);
     const config = loadConfig();
-    const customPath = c.req.query('pythonPath')?.trim() || config.pythonPath;
-    const status = await probePythonRuntime(customPath);
+    const queryPath = c.req.query('pythonPath')?.trim();
+    if (queryPath && queryPath !== (config.pythonPath || '').trim()) {
+      return c.json(
+        {
+          ok: false,
+          executable: queryPath,
+          packages: {},
+          error: '出于安全限制，GET /api/tools/python/status 不允许指定任意可执行路径，请改用同源 POST 探测。',
+        },
+        403,
+      );
+    }
+    const status = await probePythonRuntime(config.pythonPath);
+    return c.json(status);
+  });
+
+  app.post('/api/tools/python/status', async (c) => {
+    const denied = validateLocalSameOrigin({
+      fetchSite: c.req.header('sec-fetch-site'),
+      origin: c.req.header('origin'),
+      host: c.req.header('host'),
+    });
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const config = loadConfig();
+    const body = (await c.req.json().catch(() => ({}))) as { pythonPath?: string };
+    const requestedPath = typeof body.pythonPath === 'string' ? body.pythonPath.trim() : undefined;
+    if (requestedPath && !isSafePythonExecutablePath(requestedPath)) {
+      return c.json(
+        {
+          ok: false,
+          executable: requestedPath,
+          packages: {},
+          error: `不允许的 Python 解释器路径：${requestedPath}（可执行文件名必须为 python / python3 / py）`,
+        },
+        400,
+      );
+    }
+    const status = await probePythonRuntime(requestedPath || config.pythonPath);
     return c.json(status);
   });
 
@@ -1429,8 +1515,13 @@ let lastPdfExtract: {
 
   // PowerPoint OOXML & PptxGenJS endpoints
   app.post('/api/ppt/parse-theme', async (c) => {
-    const body = (await c.req.json()) as { base64Pptx?: string };
-    if (!body.base64Pptx) {
+    let body: { base64Pptx?: string };
+    try {
+      body = (await c.req.json()) as { base64Pptx?: string };
+    } catch {
+      return c.json({ ok: false, error: '请求体必须是有效的 JSON' }, 400);
+    }
+    if (!body?.base64Pptx || typeof body.base64Pptx !== 'string') {
       return c.json({ ok: false, error: '缺少 base64Pptx 数据' }, 400);
     }
     try {
@@ -1443,7 +1534,15 @@ let lastPdfExtract: {
   });
 
   app.post('/api/ppt/build-slides', async (c) => {
-    const body = (await c.req.json()) as PptBuildRequest;
+    let body: PptBuildRequest;
+    try {
+      body = (await c.req.json()) as PptBuildRequest;
+    } catch {
+      return c.json({ ok: false, error: '请求体必须是有效的 JSON' }, 400);
+    }
+    if (!body || !Array.isArray(body.slides) || body.slides.length === 0) {
+      return c.json({ ok: false, error: 'slides 必须是非空数组' }, 400);
+    }
     try {
       const base64 = await buildNativeSlidesBase64(body);
       return c.json({
@@ -2530,12 +2629,24 @@ let lastPdfExtract: {
     const body = (await c.req.json().catch(() => ({}))) as {
       filePath?: string;
       query?: string;
-      startPage?: number;
-      endPage?: number;
-      maxMatches?: number;
+      startPage?: unknown;
+      endPage?: unknown;
+      maxMatches?: unknown;
     };
     if (!body.query || !String(body.query).trim()) {
       return c.json({ ok: false, error: 'query 不能为空' }, 400);
+    }
+    if (body.startPage !== undefined && (typeof body.startPage !== 'number' || !Number.isSafeInteger(body.startPage) || body.startPage < 1)) {
+      return c.json({ ok: false, error: `无效的 startPage=${String(body.startPage)}` }, 400);
+    }
+    if (body.endPage !== undefined && (typeof body.endPage !== 'number' || !Number.isSafeInteger(body.endPage) || body.endPage < 1)) {
+      return c.json({ ok: false, error: `无效的 endPage=${String(body.endPage)}` }, 400);
+    }
+    if (typeof body.startPage === 'number' && typeof body.endPage === 'number' && body.endPage < body.startPage) {
+      return c.json({ ok: false, error: `endPage (${body.endPage}) 不能小于 startPage (${body.startPage})` }, 400);
+    }
+    if (body.maxMatches !== undefined && (typeof body.maxMatches !== 'number' || !Number.isSafeInteger(body.maxMatches) || body.maxMatches < 1)) {
+      return c.json({ ok: false, error: `无效的 maxMatches=${String(body.maxMatches)}` }, 400);
     }
     const res = await searchPdfText({
       filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
@@ -2751,17 +2862,36 @@ let lastPdfExtract: {
     if (denied) return c.json({ ok: false, error: denied }, 403);
     const body = (await c.req.json().catch(() => ({}))) as {
       filePath?: string;
-      page?: number;
-      dpi?: number;
-      rect?: [number, number, number, number];
-      cropNormalized?: { x: number; y: number; w: number; h: number };
+      page?: unknown;
+      dpi?: unknown;
+      rect?: unknown;
+      cropNormalized?: unknown;
     };
+    if (body.page !== undefined && (typeof body.page !== 'number' || !Number.isSafeInteger(body.page) || body.page < 1)) {
+      return c.json({ ok: false, error: `无效的 page=${String(body.page)}（必须为 >= 1 的整数）` }, 400);
+    }
+    if (body.dpi !== undefined && (typeof body.dpi !== 'number' || !Number.isFinite(body.dpi) || body.dpi < 36 || body.dpi > 600)) {
+      return c.json({ ok: false, error: `无效的 dpi=${String(body.dpi)}（必须在 36–600 之间）` }, 400);
+    }
+    let validatedRect: [number, number, number, number] | undefined;
+    if (body.rect !== undefined) {
+      if (
+        !Array.isArray(body.rect) ||
+        body.rect.length !== 4 ||
+        body.rect.some((v) => typeof v !== 'number' || !Number.isFinite(v)) ||
+        (body.rect[2] as number) <= (body.rect[0] as number) ||
+        (body.rect[3] as number) <= (body.rect[1] as number)
+      ) {
+        return c.json({ ok: false, error: 'rect 必须是有效的 4 元数字数组 [x0, y0, x1, y1]（满足 x1 > x0 且 y1 > y0）' }, 400);
+      }
+      validatedRect = body.rect as [number, number, number, number];
+    }
     const res = await renderPdfPage({
       filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
       page: typeof body.page === 'number' ? body.page : 1,
       dpi: typeof body.dpi === 'number' ? body.dpi : 150,
-      rect: Array.isArray(body.rect) && body.rect.length === 4 ? body.rect : undefined,
-      cropNormalized: body.cropNormalized,
+      rect: validatedRect,
+      cropNormalized: body.cropNormalized as { x: number; y: number; w: number; h: number } | undefined,
     });
     return c.json(res, res.ok ? 200 : 400);
   });
@@ -2771,9 +2901,18 @@ let lastPdfExtract: {
     if (denied) return c.json({ ok: false, error: denied }, 403);
     const body = (await c.req.json().catch(() => ({}))) as {
       filePath?: string;
-      startPage?: number;
-      endPage?: number;
+      startPage?: unknown;
+      endPage?: unknown;
     };
+    if (body.startPage !== undefined && (typeof body.startPage !== 'number' || !Number.isSafeInteger(body.startPage) || body.startPage < 1)) {
+      return c.json({ ok: false, error: `无效的 startPage=${String(body.startPage)}` }, 400);
+    }
+    if (body.endPage !== undefined && (typeof body.endPage !== 'number' || !Number.isSafeInteger(body.endPage) || body.endPage < 1)) {
+      return c.json({ ok: false, error: `无效的 endPage=${String(body.endPage)}` }, 400);
+    }
+    if (typeof body.startPage === 'number' && typeof body.endPage === 'number' && body.endPage < body.startPage) {
+      return c.json({ ok: false, error: `endPage (${body.endPage}) 不能小于 startPage (${body.startPage})` }, 400);
+    }
     const res = await extractPdfTables({
       filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
       startPage: typeof body.startPage === 'number' ? body.startPage : 1,
@@ -2787,24 +2926,43 @@ let lastPdfExtract: {
     if (denied) return c.json({ ok: false, error: denied }, 403);
     const body = (await c.req.json().catch(() => ({}))) as {
       filePath?: string;
-      page?: number;
-      newPage?: boolean;
+      page?: unknown;
+      newPage?: unknown;
       imageBase64?: string;
       mimeType?: string;
-      rect?: [number, number, number, number];
+      rect?: unknown;
       expectedDocVersion?: string;
     };
     if (!body.imageBase64 || typeof body.imageBase64 !== 'string') {
       return c.json({ ok: false, error: '缺少 imageBase64 图片数据' }, 400);
     }
+    if (body.page !== undefined && (typeof body.page !== 'number' || !Number.isSafeInteger(body.page) || body.page < 1)) {
+      return c.json({ ok: false, error: `无效的 page=${String(body.page)}（必须为 >= 1 的整数）` }, 400);
+    }
+    if (body.newPage !== undefined && typeof body.newPage !== 'boolean') {
+      return c.json({ ok: false, error: 'newPage 必须为布尔值' }, 400);
+    }
+    let validatedRect: [number, number, number, number] | undefined;
+    if (body.rect !== undefined) {
+      if (
+        !Array.isArray(body.rect) ||
+        body.rect.length !== 4 ||
+        body.rect.some((v) => typeof v !== 'number' || !Number.isFinite(v)) ||
+        (body.rect[2] as number) <= (body.rect[0] as number) ||
+        (body.rect[3] as number) <= (body.rect[1] as number)
+      ) {
+        return c.json({ ok: false, error: 'rect 必须是有效的 4 元数字数组 [x0, y0, x1, y1]（满足 x1 > x0 且 y1 > y0）' }, 400);
+      }
+      validatedRect = body.rect as [number, number, number, number];
+    }
     try {
       const res = await insertPdfImage({
         filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
         page: typeof body.page === 'number' ? body.page : 1,
-        newPage: Boolean(body.newPage),
+        newPage: body.newPage === true,
         imageBase64: body.imageBase64,
         mimeType: typeof body.mimeType === 'string' ? body.mimeType : undefined,
-        rect: Array.isArray(body.rect) && body.rect.length === 4 ? body.rect : undefined,
+        rect: validatedRect,
         expectedDocVersion:
           typeof body.expectedDocVersion === 'string' ? body.expectedDocVersion : undefined,
       });
@@ -2856,6 +3014,12 @@ let lastPdfExtract: {
         },
         400,
       );
+    }
+    if (body.afterPage !== undefined && (typeof body.afterPage !== 'number' || !Number.isSafeInteger(body.afterPage) || body.afterPage < 0)) {
+      return c.json({ ok: false, error: `无效的 afterPage=${String(body.afterPage)}（必须为 >= 0 的整数）` }, 400);
+    }
+    if (body.count !== undefined && (typeof body.count !== 'number' || !Number.isSafeInteger(body.count) || body.count < 1 || body.count > 50)) {
+      return c.json({ ok: false, error: `无效的 count=${String(body.count)}（必须为 1–50 的整数）` }, 400);
     }
     try {
       const res = await managePdfPages({
@@ -2928,9 +3092,12 @@ let lastPdfExtract: {
     if (!body.snapshotId || typeof body.snapshotId !== 'string') {
       return c.json({ ok: false, error: '缺少 snapshotId' }, 400);
     }
+    if (body.backupCurrent !== undefined && typeof body.backupCurrent !== 'boolean') {
+      return c.json({ ok: false, error: 'backupCurrent 必须为布尔值' }, 400);
+    }
     try {
       const res = await restorePdfSnapshot(body.snapshotId.trim(), {
-        backupCurrent: Boolean(body.backupCurrent),
+        backupCurrent: body.backupCurrent === true,
         expectedFilePath:
           typeof body.expectedFilePath === 'string' ? body.expectedFilePath : undefined,
       });
@@ -2943,26 +3110,58 @@ let lastPdfExtract: {
 
   // Static hosting for built Office Add-in (same-origin HTTPS in daily production mode)
   app.get('*', (c) => {
-    const reqPath = c.req.path === '/' ? '/taskpane.html' : c.req.path;
-    const normalized = path.normalize(reqPath).replace(/^(\.\.[/\\])+/, '');
-    const fullPath = path.join(ADDIN_DIST_DIR, normalized);
-
-    if (!fullPath.startsWith(ADDIN_DIST_DIR)) {
+    const rawReqPath = c.req.path === '/' ? '/taskpane.html' : c.req.path;
+    const relReq = rawReqPath.replace(/^[/\\]+/, '');
+    if (relReq.includes('\0')) {
       return c.text('Forbidden', 403);
     }
 
-    if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
-      const ext = path.extname(fullPath).toLowerCase();
-      const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-      const data = fs.readFileSync(fullPath);
-      return new Response(data, {
-        status: 200,
-        headers: {
+    let realDistDir: string;
+    try {
+      realDistDir = fs.realpathSync(ADDIN_DIST_DIR);
+    } catch {
+      return c.text(
+        'Gemini Office Add-in 前端尚未构建。请先运行 `npm run build` 或使用 `npm run dev` 启动开发模式。',
+        404,
+      );
+    }
+
+    const fullPath = path.resolve(realDistDir, relReq);
+    const relCheck = path.relative(realDistDir, fullPath);
+    if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+      return c.text('Forbidden', 403);
+    }
+
+    if (fs.existsSync(fullPath)) {
+      let realFile: string;
+      try {
+        realFile = fs.realpathSync(fullPath);
+      } catch {
+        return c.text('Forbidden', 403);
+      }
+      const realRel = path.relative(realDistDir, realFile);
+      if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+        return c.text('Forbidden', 403);
+      }
+      if (fs.statSync(realFile).isFile()) {
+        const ext = path.extname(realFile).toLowerCase();
+        const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+        const data = fs.readFileSync(realFile);
+        const headers: Record<string, string> = {
           'Content-Type': contentType,
+          'X-Content-Type-Options': 'nosniff',
           'Cache-Control':
             ext === '.html' ? 'no-store, no-cache, must-revalidate' : 'public, max-age=3600',
-        },
-      });
+        };
+        if (ext === '.html') {
+          headers['Content-Security-Policy'] =
+            "default-src 'self'; script-src 'self' 'unsafe-inline' https://appsforoffice.microsoft.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://localhost:* http://localhost:* https://127.0.0.1:* http://127.0.0.1:*; object-src 'none'; base-uri 'self'";
+        }
+        return new Response(data, {
+          status: 200,
+          headers,
+        });
+      }
     }
 
     return c.text(

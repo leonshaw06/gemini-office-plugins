@@ -10,7 +10,7 @@ import {
   Ban,
 } from 'lucide-react';
 import type { ApprovalDecision, UIMessageToolRecord } from '../../core/agentRunner';
-import { ToolDiffPreview } from './ToolDiffPreview';
+import { hasCustomToolDiffPreview, ToolDiffPreview } from './ToolDiffPreview';
 
 interface ToolCallCardProps {
   record: UIMessageToolRecord;
@@ -23,8 +23,11 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
   onDecide,
   onPreviewImage,
 }) => {
+  const hasCustomPreview = hasCustomToolDiffPreview(record.request);
   const [expanded, setExpanded] = useState(record.status === 'pending_approval');
-  const [showRawArgs, setShowRawArgs] = useState(false);
+  const [showRawArgs, setShowRawArgs] = useState(
+    record.status === 'pending_approval' && !hasCustomPreview,
+  );
 
   const isPending = record.status === 'pending_approval';
   const isRunning = record.status === 'running';

@@ -406,4 +406,83 @@ describe('parseWordSingleParagraphOoxml', () => {
     assert.equal(paras[0]!.hasMath, true);
     assert.equal(paras[1]!.currentText, '第二段正文');
   });
+
+  it('P1-12 & P2-03: preserves deleted/nested-revised OMML formulas and compound bases, groupChr, bar pos=bot, default sepChr', () => {
+    // 1) Deleted OMML inside <w:del> with <w:delText>
+    const deletedEqXml = wrapFlatOpc(`
+      <w:p>
+        <w:r><w:t>旧公式：</w:t></w:r>
+        <w:del w:id="1">
+          <m:oMath>
+            <m:f>
+              <m:num><w:r><w:delText>a</w:delText></w:r></m:num>
+              <m:den><w:r><w:delText>b</w:delText></w:r></m:den>
+            </m:f>
+          </m:oMath>
+        </w:del>
+      </w:p>
+    `);
+    const pDel = parseWordSingleParagraphOoxml(deletedEqXml);
+    assert.ok(pDel);
+    assert.equal(pDel.currentText, '旧公式：');
+    assert.equal(pDel.deletedText, 'a/b');
+    assert.equal(pDel.originalText, '旧公式：a/b');
+
+    // 2) Inline tracked revisions nested INSIDE <m:oMath>
+    const nestedRevXml = wrapFlatOpc(`
+      <w:p>
+        <m:oMath>
+          <m:sSup>
+            <m:e><m:r><m:t>x</m:t></m:r></m:e>
+            <m:sup>
+              <w:del w:id="2"><m:r><w:delText>2</w:delText></m:r></w:del>
+              <w:ins w:id="3"><m:r><m:t>3</m:t></m:r></w:ins>
+            </m:sup>
+          </m:sSup>
+        </m:oMath>
+      </w:p>
+    `);
+    const pNested = parseWordSingleParagraphOoxml(nestedRevXml);
+    assert.ok(pNested);
+    assert.equal(pNested.revisionStatus, 'modified');
+    assert.equal(pNested.originalText, 'x^2');
+    assert.equal(pNested.currentText, 'x^3');
+    assert.equal(pNested.deletedText, 'x^2');
+    assert.equal(pNested.insertedText, 'x^3');
+
+    // 3) Compound base parens (a/b)^2, groupChr underbrace, <m:d> default '|', <m:bar pos="bot">
+    const richMathXml = wrapFlatOpc(`
+      <w:p>
+        <m:oMath>
+          <m:sSup>
+            <m:e>
+              <m:f>
+                <m:num><m:r><m:t>a</m:t></m:r></m:num>
+                <m:den><m:r><m:t>b</m:t></m:r></m:den>
+              </m:f>
+            </m:e>
+            <m:sup><m:r><m:t>2</m:t></m:r></m:sup>
+          </m:sSup>
+          <m:r><m:t>+</m:t></m:r>
+          <m:groupChr>
+            <m:groupChrPr><m:chr m:val="⏟"/><m:pos m:val="bot"/></m:groupChrPr>
+            <m:e><m:r><m:t>u+v</m:t></m:r></m:e>
+          </m:groupChr>
+          <m:r><m:t>+</m:t></m:r>
+          <m:d>
+            <m:e><m:r><m:t>x</m:t></m:r></m:e>
+            <m:e><m:r><m:t>y</m:t></m:r></m:e>
+          </m:d>
+          <m:r><m:t>+</m:t></m:r>
+          <m:bar>
+            <m:barPr><m:pos m:val="bot"/></m:barPr>
+            <m:e><m:r><m:t>z</m:t></m:r></m:e>
+          </m:bar>
+        </m:oMath>
+      </w:p>
+    `);
+    const pRich = parseWordSingleParagraphOoxml(richMathXml);
+    assert.ok(pRich);
+    assert.equal(pRich.currentText, '(a/b)^2+underbrace(u+v)+(x|y)+underline(z)');
+  });
 });

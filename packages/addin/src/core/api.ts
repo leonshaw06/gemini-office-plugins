@@ -170,6 +170,7 @@ export async function saveConversation(
     messages: UIMessage[];
     baseVersion?: number;
     patchMessageId?: string;
+    replaceHistory?: boolean;
   },
 ): Promise<ConversationRecord> {
   const res = await fetch(`/api/conversations/${encodeURIComponent(id)}`, {
@@ -376,8 +377,14 @@ export async function fetchPythonStatusApi(pythonPath?: string): Promise<{
   packages: Record<string, boolean>;
   error?: string;
 }> {
-  const qs = pythonPath?.trim() ? `?pythonPath=${encodeURIComponent(pythonPath.trim())}` : '';
-  const res = await fetch(`/api/tools/python/status${qs}`);
+  const trimmed = pythonPath?.trim();
+  const res = trimmed
+    ? await fetch('/api/tools/python/status', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pythonPath: trimmed }),
+      })
+    : await fetch('/api/tools/python/status');
   return (await res.json().catch(() => ({
     ok: false,
     executable: 'python',
@@ -927,6 +934,8 @@ export interface WordTableFormatComApiResponse {
   after?: WordTableLayoutInfo;
   previousLayout?: WordTableLayoutSnapshot;
   appliedActions?: string[];
+  warnings?: string[];
+  validationError?: boolean;
   error?: string;
 }
 
@@ -969,8 +978,12 @@ export async function formatWordTableComApi(
       return {
         ok: false,
         unsupported: res.status === 501,
+        validationError: res.status === 400,
         error: `调整表格布局接口异常 (HTTP ${res.status})`,
       };
+    }
+    if (!data.ok && res.status === 400) {
+      return { ...data, validationError: true };
     }
     return data;
   } catch (err) {
@@ -1115,6 +1128,7 @@ export interface PdfActiveDocResponse {
   dirty?: boolean;
   openDocCount?: number;
   openFileNames?: string[];
+  openFilePaths?: string[];
   error?: string;
 }
 

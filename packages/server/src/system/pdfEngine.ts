@@ -224,6 +224,7 @@ export async function getActivePdfDocWithPin(): Promise<
   if (active.ok && active.hasActiveDoc && active.filePath) {
     return {
       ...active,
+      currentPage: active.currentPage && active.currentPage >= 1 ? active.currentPage : 1,
       docVersion: getPdfFileVersion(active.filePath),
     };
   }
@@ -237,7 +238,7 @@ export async function getActivePdfDocWithPin(): Promise<
       filePath: pending.filePath,
       fileName,
       title: fileName,
-      currentPage: pending.closedState.savedPage || 1,
+      currentPage: Math.max(1, pending.closedState.savedPage || 1),
       reopening: true,
       docVersion: getPdfFileVersion(pending.filePath),
     };
@@ -267,6 +268,14 @@ export async function unlockPdf(
     pdfPasswordCache.set(normalizePdfCacheKey(resolved.filePath), password);
   }
   return { ...res, filePath: resolved.filePath };
+}
+
+export function copyCachedPdfPassword(srcPath: string, destPath: string): boolean {
+  const srcKey = normalizePdfCacheKey(srcPath);
+  const cached = pdfPasswordCache.get(srcKey);
+  if (cached === undefined) return false;
+  pdfPasswordCache.set(normalizePdfCacheKey(destPath), cached);
+  return true;
 }
 
 export async function lockPdf(explicitPath?: string): Promise<{ ok: boolean; cleared: boolean }> {
@@ -386,7 +395,7 @@ const warmPendingQueue: Array<{
   timer: NodeJS.Timeout;
 }> = [];
 
-function shutdownWarmPdfWorker(): void {
+export function shutdownWarmPdfWorker(): void {
   if (warmIdleTimer) {
     clearTimeout(warmIdleTimer);
     warmIdleTimer = null;
@@ -408,6 +417,10 @@ function shutdownWarmPdfWorker(): void {
     }
   }
 }
+
+process.once('exit', () => {
+  shutdownWarmPdfWorker();
+});
 
 function resetWarmIdleTimer(): void {
   if (warmIdleTimer) clearTimeout(warmIdleTimer);
@@ -453,6 +466,7 @@ function runWarmPdfWorker<T extends object>(
 
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', (chunk: string) => {
+        if (warmWorkerProc !== child) return;
         warmWorkerBuf += chunk;
         let nlIdx = warmWorkerBuf.indexOf('\n');
         while (nlIdx >= 0) {
@@ -471,6 +485,10 @@ function runWarmPdfWorker<T extends object>(
           }
           nlIdx = warmWorkerBuf.indexOf('\n');
         }
+      });
+
+      child.stderr.on('data', () => {
+        // Drain stderr so warnings never deadlock the daemon pipe
       });
 
       child.on('error', () => {
@@ -782,7 +800,12 @@ export async function addPdfAnnotations(req: {
           deletePdfBackupSnapshot(snap.snapshotId);
           return { ...diskRes, reloaded: false };
         }
-        return { ...diskRes, reloaded: false, snapshotId: snap.snapshotId };
+        return {
+          ...diskRes,
+          reloaded: false,
+          snapshotId: snap.snapshotId,
+          docVersion: getPdfFileVersion(resolved.filePath),
+        };
       }
 
       if (liveRes.ok && liveRes.saved) {
@@ -795,7 +818,26 @@ export async function addPdfAnnotations(req: {
           reloaded: false,
           saved: true,
           snapshotId: snap.snapshotId,
+          docVersion: getPdfFileVersion(resolved.filePath),
         };
+      }
+
+      // If live addAnnot succeeded in Acrobat memory but Save returned false, clean up those unsaved
+      // in-memory annotations BEFORE saveAndClose inside reload lock, otherwise saveAndClose would
+      // flush them to disk and PyMuPDF would write duplicates on top (and poison the backup snapshot).
+      if (liveRes.ok && !liveRes.saved) {
+        const dirtyNames = (liveRes.names || []).filter((n) => typeof n === 'string' && n.trim().length > 0);
+        if (dirtyNames.length > 0) {
+          const cleanup = await removeAnnotationsLiveInAcrobat(resolved.filePath, dirtyNames);
+          if (!cleanup.ok && !cleanup.notOpen) {
+            deletePdfBackupSnapshot(snap.snapshotId);
+            return {
+              ok: false,
+              error: `Acrobat 实时保存失败且清理内存批注失败（${cleanup.error || '未知错误'}），已中止回退以避免重复批注`,
+              liveError: 'Acrobat live Save returned false',
+            };
+          }
+        }
       }
 
       // Remove pre-live snapshot and take a fresh snapshot AFTER saveAndClose inside reload lock
@@ -836,6 +878,7 @@ export async function addPdfAnnotations(req: {
         saved: true,
         liveError: liveRes.ok ? 'Acrobat live Save returned false' : liveRes.error,
         snapshotId: fallbackSnapId,
+        docVersion: getPdfFileVersion(resolved.filePath),
       };
     } catch (err) {
       deletePdfBackupSnapshot(snap.snapshotId);
@@ -1214,18 +1257,32 @@ export async function extractPdfSelection(req: {
   clickCount?: number;
 }): Promise<Record<string, unknown>> {
   let targetPath = req.filePath?.trim();
-  if (!targetPath && req.fileName?.trim()) {
-    const cached = cachedPdfPathByFileName.get(req.fileName.trim().toLowerCase());
-    if (cached && fs.existsSync(cached)) {
-      targetPath = cached;
+  const reqFileName = req.fileName?.trim();
+  if (!targetPath) {
+    // Prefer pinned or currently active Acrobat document over basename cache so
+    // same-filename PDFs in different folders never stick to a stale path.
+    const liveResolved = await resolveActiveOrExplicitPdfPath(undefined);
+    if (liveResolved.ok) {
+      if (
+        !reqFileName ||
+        path.basename(liveResolved.filePath).toLowerCase() === reqFileName.toLowerCase()
+      ) {
+        targetPath = liveResolved.filePath;
+      }
+    }
+    if (!targetPath && reqFileName) {
+      const cached = cachedPdfPathByFileName.get(reqFileName.toLowerCase());
+      if (cached && fs.existsSync(cached)) {
+        targetPath = cached;
+      }
     }
   }
   const resolved = await resolveActiveOrExplicitPdfPath(targetPath);
   if (!resolved.ok) return { ok: false, error: resolved.error };
-  if (req.fileName?.trim()) {
-    cachedPdfPathByFileName.set(req.fileName.trim().toLowerCase(), resolved.filePath);
+  if (reqFileName) {
+    cachedPdfPathByFileName.set(reqFileName.toLowerCase(), resolved.filePath);
   }
-  return runWarmPdfWorker(
+  const res = await runWarmPdfWorker(
     {
       command: 'extract_selection',
       filePath: resolved.filePath,
@@ -1238,6 +1295,7 @@ export async function extractPdfSelection(req: {
     },
     4_000,
   );
+  return { ...res, filePath: resolved.filePath };
 }
 
 export async function undoPdfAnnotations(req: {
@@ -1275,7 +1333,7 @@ export async function undoPdfAnnotations(req: {
 
   const outcome = await withAcrobatFileMutex(snap.filePath, async () => {
     const live = await removeAnnotationsLiveInAcrobat(snap.filePath, cleanIds);
-    if (live.ok && !live.notOpen) {
+    if (live.ok && !live.notOpen && live.saved) {
       return {
         done: true as const,
         payload: {
@@ -1283,9 +1341,16 @@ export async function undoPdfAnnotations(req: {
           live: true,
           reloaded: false,
           removedCount: live.removedCount ?? 0,
-          saved: Boolean(live.saved),
+          saved: true,
           filePath: snap.filePath,
+          docVersion: getPdfFileVersion(snap.filePath),
         },
+      };
+    }
+    if (live.ok && !live.notOpen && !live.saved) {
+      return {
+        done: false as const,
+        liveError: 'Acrobat live Save returned false after undo; falling back to snapshot restore',
       };
     }
     if (live.notOpen) {

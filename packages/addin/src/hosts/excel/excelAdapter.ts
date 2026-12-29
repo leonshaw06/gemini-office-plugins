@@ -1883,28 +1883,39 @@ export class ExcelHostAdapter implements HostAdapter {
     }
     const a = call?.args || {};
     const explicitFromSheetArg =
-      typeof a.sheetName === 'string' && a.sheetName.trim() ? a.sheetName.trim() : undefined;
+      typeof a.sheetName === 'string' && a.sheetName.trim()
+        ? a.sheetName.trim()
+        : typeof a.sourceSheet === 'string' && a.sourceSheet.trim()
+          ? a.sourceSheet.trim()
+          : undefined;
     const addrStr =
       typeof a.startCell === 'string'
         ? a.startCell
         : typeof a.address === 'string'
           ? a.address
-          : undefined;
+          : typeof a.sourceAddress === 'string'
+            ? a.sourceAddress
+            : typeof a.tableRange === 'string'
+              ? a.tableRange
+              : undefined;
     const parsedAddr = addrStr ? parseSheetAndRange(addrStr) : { sheetName: undefined };
     const explicitSheet = explicitFromSheetArg || parsedAddr.sheetName;
+    const destSheet =
+      typeof a.destSheet === 'string' && a.destSheet.trim() ? a.destSheet.trim() : undefined;
     const docKey = getOfficeDocumentFileName() || 'workbook';
 
     try {
       const info = await Excel.run(async (context) => {
-        if (call?.name === 'excel_manage_sheet') {
+        if (call?.name === 'excel_manage_sheet' && a.action === 'add_sheet') {
           const active = context.workbook.worksheets.getActiveWorksheet();
           active.load('id,name');
           await context.sync();
           return {
             sheetName: explicitSheet || active.name,
-            sheetId: !explicitSheet && typeof active.id === 'string' && active.id ? active.id : undefined,
+            sheetId: undefined as string | undefined,
             activeName: active.name,
             explicit: Boolean(explicitSheet),
+            skipSheetCheck: true,
           };
         }
         const ws = explicitSheet
@@ -1917,6 +1928,7 @@ export class ExcelHostAdapter implements HostAdapter {
           sheetId: typeof ws.id === 'string' && ws.id ? ws.id : undefined,
           activeName: ws.name,
           explicit: Boolean(explicitSheet),
+          skipSheetCheck: false,
         };
       });
 
@@ -1929,17 +1941,29 @@ export class ExcelHostAdapter implements HostAdapter {
           'excel_format_range',
           'excel_add_conditional_format',
           'excel_sort_filter',
+          'excel_create_chart',
+          ...(call.name === 'excel_manage_sheet' && a.action !== 'add_sheet'
+            ? ['excel_manage_sheet']
+            : []),
         ].includes(call.name);
+
+      const frozenArgs: Record<string, unknown> | undefined = canFreezeSheet
+        ? { sheetName: info.sheetName }
+        : !info.explicit && call?.name === 'excel_create_pivot_table'
+          ? { sourceSheet: info.sheetName }
+          : undefined;
 
       return {
         targetId: `${docKey}::${info.sheetId || info.sheetName}`,
         label: info.sheetName,
-        ...(canFreezeSheet ? { frozenArgs: { sheetName: info.sheetName } } : {}),
+        ...(frozenArgs ? { frozenArgs } : {}),
         meta: {
           docKey,
           sheetName: info.sheetName,
           sheetId: info.sheetId,
+          destSheet,
           explicit: info.explicit,
+          skipSheetCheck: info.skipSheetCheck,
         },
       };
     } catch {
@@ -1963,13 +1987,12 @@ export class ExcelHostAdapter implements HostAdapter {
     if (typeof Excel === 'undefined' || !Excel?.run) {
       return { ok: false, reason: 'Excel 宿主不可用' };
     }
+    if (Boolean(meta.skipSheetCheck) || (call?.name === 'excel_manage_sheet' && call.args?.action === 'add_sheet')) {
+      return { ok: true };
+    }
     const isExplicit = Boolean(meta.explicit);
     const expectedSheetName = typeof meta.sheetName === 'string' ? meta.sheetName : lock.label || '';
     const expectedSheetId = typeof meta.sheetId === 'string' ? meta.sheetId : undefined;
-
-    if (call?.name === 'excel_manage_sheet') {
-      return { ok: true };
-    }
 
     return Excel.run(async (context) => {
       if (!isExplicit) {
@@ -2092,15 +2115,15 @@ export class ExcelHostAdapter implements HostAdapter {
         case 'excel_write_range':
           return await this.runSerializedWrite(() => this.execWriteRange(call, turnId));
         case 'excel_format_range':
-          return await this.runSerializedWrite(() => this.execFormatRange(call));
+          return await this.runSerializedWrite(() => this.execFormatRange(call, turnId));
         case 'excel_add_conditional_format':
-          return await this.runSerializedWrite(() => this.execConditionalFormat(call));
+          return await this.runSerializedWrite(() => this.execConditionalFormat(call, turnId));
         case 'excel_manage_sheet':
           return await this.runSerializedWrite(() => this.execManageSheet(call, turnId));
         case 'excel_create_chart':
-          return await this.runSerializedWrite(() => this.execCreateChart(call));
+          return await this.runSerializedWrite(() => this.execCreateChart(call, turnId));
         case 'excel_create_pivot_table':
-          return await this.runSerializedWrite(() => this.execCreatePivotTable(call));
+          return await this.runSerializedWrite(() => this.execCreatePivotTable(call, turnId));
         case 'excel_crop_image':
           return await this.runSerializedWrite(() => this.execCropImage(call, turnId));
         case 'excel_find_cells':
@@ -2108,7 +2131,7 @@ export class ExcelHostAdapter implements HostAdapter {
         case 'excel_modify_rows_cols':
           return await this.runSerializedWrite(() => this.execModifyRowsCols(call, turnId));
         case 'excel_sort_filter':
-          return await this.runSerializedWrite(() => this.execSortFilter(call));
+          return await this.runSerializedWrite(() => this.execSortFilter(call, turnId));
         default:
           return {
             callId: call.id,
@@ -2429,6 +2452,8 @@ export class ExcelHostAdapter implements HostAdapter {
         let maxScannedRowEnd = rStart;
         let maxScannedColEnd = cStart;
         let budgetExhausted = false;
+        let resumeRowOffset: number | undefined;
+        let resumeColOffset: number | undefined;
 
         for (let rOff = rStart; rOff < rLimit && !budgetExhausted; rOff += ROW_CHUNK) {
           const rChunk = Math.min(ROW_CHUNK, rLimit - rOff);
@@ -2436,6 +2461,8 @@ export class ExcelHostAdapter implements HostAdapter {
             const cChunk = Math.min(COL_CHUNK, cLimit - cOff);
             if (cellsBudgetRemaining <= 0) {
               budgetExhausted = true;
+              resumeRowOffset = rOff;
+              resumeColOffset = cOff;
               break;
             }
             const isFullUsed =
@@ -2475,13 +2502,22 @@ export class ExcelHostAdapter implements HostAdapter {
           }
         }
 
-        const sheetComplete =
+        const reachedSheetEnd =
           !budgetExhausted &&
-          rStart === 0 &&
-          cStart === 0 &&
           maxScannedRowEnd >= used.rowCount &&
           maxScannedColEnd >= used.columnCount;
-        if (!sheetComplete) allComplete = false;
+        const sheetComplete = reachedSheetEnd && rStart === 0 && cStart === 0;
+        if (!reachedSheetEnd) allComplete = false;
+        const nextRowOffset = budgetExhausted
+          ? resumeRowOffset
+          : maxScannedRowEnd < used.rowCount
+            ? maxScannedRowEnd
+            : undefined;
+        const nextColOffset = budgetExhausted
+          ? (resumeColOffset !== undefined && resumeColOffset > cStart ? resumeColOffset : undefined)
+          : maxScannedColEnd < used.columnCount
+            ? maxScannedColEnd
+            : undefined;
         coverage.push({
           sheet: ws.name,
           usedRows: used.rowCount,
@@ -2491,20 +2527,24 @@ export class ExcelHostAdapter implements HostAdapter {
           scannedRows: Math.max(0, maxScannedRowEnd - rStart),
           scannedCols: Math.max(0, maxScannedColEnd - cStart),
           complete: sheetComplete,
-          ...(maxScannedRowEnd < used.rowCount ? { nextRowOffset: maxScannedRowEnd } : {}),
-          ...(maxScannedColEnd < used.columnCount ? { nextColOffset: maxScannedColEnd } : {}),
+          ...(nextRowOffset !== undefined ? { nextRowOffset } : {}),
+          ...(nextColOffset !== undefined ? { nextColOffset } : {}),
         });
       }
 
       const resultsTruncated = totalFoundInScannedArea > found.length;
+      const hasMorePages = !allComplete;
+      const allCoveredFromOrigin = coverage.every((c) => c.complete);
       return {
         missingSheet: undefined,
         errors: found,
         errorCount: totalFoundInScannedArea,
         returnedErrors: found.length,
-        scanComplete: allComplete,
+        scanComplete: allCoveredFromOrigin,
+        reachedSheetEnd: allComplete,
+        hasMorePages,
         resultsTruncated,
-        truncated: !allComplete || resultsTruncated,
+        truncated: hasMorePages || resultsTruncated,
         coverage,
       };
     });
@@ -2518,11 +2558,11 @@ export class ExcelHostAdapter implements HostAdapter {
       };
     }
 
-    const summary = !result.scanComplete
+    const summary = result.hasMorePages
       ? `仅扫描部分区域（未扫完全表）：当前范围发现 ${result.errorCount} 处公式错误，请按 coverage 翻页继续扫描`
       : result.errorCount === 0
-        ? '全表扫描完成，未发现任何公式错误'
-        : `全表扫描完成，发现 ${result.errorCount} 处公式错误${result.resultsTruncated ? `（展示前 ${result.returnedErrors} 处）` : ''}`;
+        ? (result.scanComplete ? '全表扫描完成，未发现任何公式错误' : '当前分页已扫描至工作表末尾，未发现公式错误')
+        : `${result.scanComplete ? '全表扫描完成' : '当前分页已扫描至工作表末尾'}，发现 ${result.errorCount} 处公式错误${result.resultsTruncated ? `（展示前 ${result.returnedErrors} 处）` : ''}`;
 
     return {
       callId: call.id,
@@ -2911,16 +2951,21 @@ export class ExcelHostAdapter implements HostAdapter {
     };
   }
 
-  private async execFormatRange(call: ToolCallRequest): Promise<ToolCallResult> {
+  private async execFormatRange(call: ToolCallRequest, turnId?: string): Promise<ToolCallResult> {
     const sheetName = call.args.sheetName ? String(call.args.sheetName) : undefined;
     const address = String(call.args.address || '').trim();
     if (!address) {
       return { callId: call.id, name: call.name, ok: false, error: 'address 不能为空' };
     }
     const parsed = parseSheetAndRange(address);
+    const conflictErr = checkSheetNameConflict(sheetName, parsed.sheetName);
+    if (conflictErr) {
+      return { callId: call.id, name: call.name, ok: false, error: conflictErr };
+    }
 
-    await Excel.run(async (context) => {
+    const resolvedSheet = await Excel.run(async (context) => {
       const ws = getWorksheet(context, parsed.sheetName || sheetName);
+      ws.load('name');
       const range = ws.getRange(parsed.rangeAddress);
 
       if (typeof call.args.bold === 'boolean') range.format.font.bold = call.args.bold;
@@ -2957,25 +3002,60 @@ export class ExcelHostAdapter implements HostAdapter {
         range.format.autofitColumns();
       }
       await context.sync();
+      return ws.name;
     });
+
+    this.pushUndo(
+      {
+        kind: 'non-restorable',
+        opName: 'excel_format_range',
+        label: `格式化 ${resolvedSheet}!${parsed.rangeAddress}`,
+        reason: '样式格式化不可由插件自动撤销，请使用 Excel 原生 Ctrl+Z',
+      },
+      turnId,
+    );
 
     return {
       callId: call.id,
       name: call.name,
       ok: true,
-      summary: `已完成 ${address} 样式格式化`,
-      output: { address },
+      summary: `已完成 ${resolvedSheet}!${parsed.rangeAddress} 样式格式化`,
+      output: { sheetName: resolvedSheet, address: parsed.rangeAddress },
     };
   }
 
-  private async execConditionalFormat(call: ToolCallRequest): Promise<ToolCallResult> {
+  private async execConditionalFormat(
+    call: ToolCallRequest,
+    turnId?: string,
+  ): Promise<ToolCallResult> {
     const sheetName = call.args.sheetName ? String(call.args.sheetName) : undefined;
     const address = String(call.args.address || '').trim();
     const kind = String(call.args.kind || '');
     const parsed = parseSheetAndRange(address);
+    const conflictErr = checkSheetNameConflict(sheetName, parsed.sheetName);
+    if (conflictErr) {
+      return { callId: call.id, name: call.name, ok: false, error: conflictErr };
+    }
+    if (kind === 'greaterThan' || kind === 'lessThan') {
+      const rawThresh = call.args.threshold;
+      if (
+        rawThresh === undefined ||
+        rawThresh === null ||
+        (typeof rawThresh === 'string' && !rawThresh.trim()) ||
+        !Number.isFinite(Number(rawThresh))
+      ) {
+        return {
+          callId: call.id,
+          name: call.name,
+          ok: false,
+          error: `条件格式 ${kind} 必须提供有效的数值阈值 threshold`,
+        };
+      }
+    }
 
-    await Excel.run(async (context) => {
+    const resolvedSheet = await Excel.run(async (context) => {
       const ws = getWorksheet(context, parsed.sheetName || sheetName);
+      ws.load('name');
       const range = ws.getRange(parsed.rangeAddress);
 
       if (kind === 'colorScale') {
@@ -2991,7 +3071,7 @@ export class ExcelHostAdapter implements HostAdapter {
       } else if (kind === 'greaterThan' || kind === 'lessThan') {
         const cf = range.conditionalFormats.add(Excel.ConditionalFormatType.cellValue);
         cf.cellValue.rule = {
-          formula1: String(call.args.threshold ?? 0),
+          formula1: String(Number(call.args.threshold)),
           operator:
             kind === 'greaterThan'
               ? Excel.ConditionalCellValueOperator.greaterThan
@@ -3004,14 +3084,25 @@ export class ExcelHostAdapter implements HostAdapter {
         throw new Error(`不支持的条件格式类型: ${kind}`);
       }
       await context.sync();
+      return ws.name;
     });
+
+    this.pushUndo(
+      {
+        kind: 'non-restorable',
+        opName: 'excel_add_conditional_format',
+        label: `添加条件格式 (${kind}) → ${resolvedSheet}!${parsed.rangeAddress}`,
+        reason: '条件格式不可由插件自动撤销，请使用 Excel 原生 Ctrl+Z',
+      },
+      turnId,
+    );
 
     return {
       callId: call.id,
       name: call.name,
       ok: true,
       summary: `已添加 ${kind} 条件格式`,
-      output: { address, kind },
+      output: { sheetName: resolvedSheet, address: parsed.rangeAddress, kind },
     };
   }
 
@@ -3020,6 +3111,18 @@ export class ExcelHostAdapter implements HostAdapter {
     const sheetName = call.args.sheetName ? String(call.args.sheetName) : undefined;
     const newName = call.args.newName ? String(call.args.newName) : undefined;
     const tableRange = call.args.tableRange ? String(call.args.tableRange) : undefined;
+
+    let parsedTableRange: { sheetName?: string; rangeAddress: string } | null = null;
+    if (action === 'create_table') {
+      if (!tableRange || !tableRange.trim()) {
+        return { callId: call.id, name: call.name, ok: false, error: 'create_table 必须提供 tableRange' };
+      }
+      parsedTableRange = parseSheetAndRange(tableRange.trim());
+      const conflictErr = checkSheetNameConflict(sheetName, parsedTableRange.sheetName);
+      if (conflictErr) {
+        return { callId: call.id, name: call.name, ok: false, error: conflictErr };
+      }
+    }
 
     const out = await Excel.run(async (context) => {
       if (action === 'add_sheet') {
@@ -3043,15 +3146,15 @@ export class ExcelHostAdapter implements HostAdapter {
         await context.sync();
         return { action, activeSheet: ws.name };
       }
-      if (action === 'create_table') {
-        if (!tableRange) throw new Error('create_table 必须提供 tableRange');
-        const ws = getWorksheet(context, sheetName);
-        const tbl = ws.tables.add(ws.getRange(tableRange), true);
+      if (action === 'create_table' && parsedTableRange) {
+        const ws = getWorksheet(context, parsedTableRange.sheetName || sheetName);
+        ws.load('name');
+        const tbl = ws.tables.add(ws.getRange(parsedTableRange.rangeAddress), true);
         if (newName) tbl.name = newName;
         tbl.style = 'TableStyleMedium9';
         tbl.load('name');
         await context.sync();
-        return { action, tableName: tbl.name, tableRange };
+        return { action, sheetName: ws.name, tableName: tbl.name, tableRange: parsedTableRange.rangeAddress };
       }
       throw new Error(`不支持的 action: ${action}`);
     });
@@ -3077,7 +3180,7 @@ export class ExcelHostAdapter implements HostAdapter {
     };
   }
 
-  private async execCreateChart(call: ToolCallRequest): Promise<ToolCallResult> {
+  private async execCreateChart(call: ToolCallRequest, turnId?: string): Promise<ToolCallResult> {
     const sheetName = call.args.sheetName ? String(call.args.sheetName) : undefined;
     const sourceAddress = String(call.args.sourceAddress || '').trim();
     const chartTypeKey = String(call.args.chartType || 'ColumnClustered');
@@ -3100,6 +3203,10 @@ export class ExcelHostAdapter implements HostAdapter {
     };
     const chartType = typeMap[chartTypeKey] || Excel.ChartType.columnClustered;
     const parsed = parseSheetAndRange(sourceAddress);
+    const conflictErr = checkSheetNameConflict(sheetName, parsed.sheetName);
+    if (conflictErr) {
+      return { callId: call.id, name: call.name, ok: false, error: conflictErr };
+    }
 
     const out = await Excel.run(async (context) => {
       const ws = getWorksheet(context, parsed.sheetName || sheetName);
@@ -3125,6 +3232,16 @@ export class ExcelHostAdapter implements HostAdapter {
       return { sheetName: ws.name, chartName: chart.name, chartType: chartTypeKey, sourceAddress };
     });
 
+    this.pushUndo(
+      {
+        kind: 'non-restorable',
+        opName: 'excel_create_chart',
+        label: `创建图表「${title || out.chartName}」(${out.sheetName})`,
+        reason: '新建原生图表不可由插件自动撤销，请使用 Excel 原生 Ctrl+Z 或手动删除图表',
+      },
+      turnId,
+    );
+
     return {
       callId: call.id,
       name: call.name,
@@ -3134,7 +3251,10 @@ export class ExcelHostAdapter implements HostAdapter {
     };
   }
 
-  private async execCreatePivotTable(call: ToolCallRequest): Promise<ToolCallResult> {
+  private async execCreatePivotTable(
+    call: ToolCallRequest,
+    turnId?: string,
+  ): Promise<ToolCallResult> {
     const name = String(call.args.name || `Pivot_${Date.now().toString(36)}`);
     const sourceSheet = call.args.sourceSheet ? String(call.args.sourceSheet) : undefined;
     const sourceAddress = String(call.args.sourceAddress || '').trim();
@@ -3152,8 +3272,13 @@ export class ExcelHostAdapter implements HostAdapter {
       return { callId: call.id, name: call.name, ok: false, error: 'sourceAddress 不能为空' };
     }
 
+    const parsed = parseSheetAndRange(sourceAddress);
+    const conflictErr = checkSheetNameConflict(sourceSheet, parsed.sheetName);
+    if (conflictErr) {
+      return { callId: call.id, name: call.name, ok: false, error: conflictErr };
+    }
+
     const out = await Excel.run(async (context) => {
-      const parsed = parseSheetAndRange(sourceAddress);
       const srcWs = getWorksheet(context, parsed.sheetName || sourceSheet);
       const srcRange = srcWs.getRange(parsed.rangeAddress);
 
@@ -3179,6 +3304,16 @@ export class ExcelHostAdapter implements HostAdapter {
 
       return { name, destSheet: destSheetName, destCell, rowFields, columnFields, dataFields };
     });
+
+    this.pushUndo(
+      {
+        kind: 'non-restorable',
+        opName: 'excel_create_pivot_table',
+        label: `创建数据透视表「${name}」(${destSheetName}!${destCell})`,
+        reason: '新建数据透视表不可由插件自动撤销，请使用 Excel 原生 Ctrl+Z',
+      },
+      turnId,
+    );
 
     return {
       callId: call.id,
@@ -3279,6 +3414,8 @@ export class ExcelHostAdapter implements HostAdapter {
         let maxScannedRowEnd = rStart;
         let maxScannedColEnd = cStart;
         let budgetExhausted = false;
+        let resumeRowOffset: number | undefined;
+        let resumeColOffset: number | undefined;
 
         for (let rOff = rStart; rOff < rLimit && !budgetExhausted; rOff += ROW_CHUNK) {
           const rChunk = Math.min(ROW_CHUNK, rLimit - rOff);
@@ -3286,6 +3423,8 @@ export class ExcelHostAdapter implements HostAdapter {
             const cChunk = Math.min(COL_CHUNK, cLimit - cOff);
             if (cellsBudgetRemaining <= 0) {
               budgetExhausted = true;
+              resumeRowOffset = rOff;
+              resumeColOffset = cOff;
               break;
             }
             const isFullUsed =
@@ -3331,13 +3470,22 @@ export class ExcelHostAdapter implements HostAdapter {
           }
         }
 
-        const sheetComplete =
+        const reachedSheetEnd =
           !budgetExhausted &&
-          rStart === 0 &&
-          cStart === 0 &&
           maxScannedRowEnd >= used.rowCount &&
           maxScannedColEnd >= used.columnCount;
-        if (!sheetComplete) allComplete = false;
+        const sheetComplete = reachedSheetEnd && rStart === 0 && cStart === 0;
+        if (!reachedSheetEnd) allComplete = false;
+        const nextRowOffset = budgetExhausted
+          ? resumeRowOffset
+          : maxScannedRowEnd < used.rowCount
+            ? maxScannedRowEnd
+            : undefined;
+        const nextColOffset = budgetExhausted
+          ? (resumeColOffset !== undefined && resumeColOffset > cStart ? resumeColOffset : undefined)
+          : maxScannedColEnd < used.columnCount
+            ? maxScannedColEnd
+            : undefined;
         coverage.push({
           sheet: ws.name,
           usedRows: used.rowCount,
@@ -3347,26 +3495,32 @@ export class ExcelHostAdapter implements HostAdapter {
           scannedRows: Math.max(0, maxScannedRowEnd - rStart),
           scannedCols: Math.max(0, maxScannedColEnd - cStart),
           complete: sheetComplete,
-          ...(maxScannedRowEnd < used.rowCount ? { nextRowOffset: maxScannedRowEnd } : {}),
-          ...(maxScannedColEnd < used.columnCount ? { nextColOffset: maxScannedColEnd } : {}),
+          ...(nextRowOffset !== undefined ? { nextRowOffset } : {}),
+          ...(nextColOffset !== undefined ? { nextColOffset } : {}),
         });
       }
 
+      const hasMorePages = !allComplete;
+      const allCoveredFromOrigin = coverage.every((c) => c.complete);
       return {
         totalMatches,
         returnedMatches: matches.length,
-        scanComplete: allComplete,
+        scanComplete: allCoveredFromOrigin,
+        reachedSheetEnd: allComplete,
+        hasMorePages,
         resultsTruncated,
-        truncated: !allComplete || resultsTruncated,
+        truncated: hasMorePages || resultsTruncated,
         coverage,
         matches,
       };
     });
 
-    const summary = !res.scanComplete
+    const summary = res.hasMorePages
       ? `仅扫描部分区域（未扫完全表）：当前范围找到 ${res.totalMatches} 个匹配，请按 coverage 翻页继续检索`
       : res.totalMatches === 0
-        ? `全表检索完成，未找到匹配「${queryRaw}」的单元格`
+        ? (res.scanComplete
+            ? `全表检索完成，未找到匹配「${queryRaw}」的单元格`
+            : `当前分页已检索至工作表末尾，未找到匹配「${queryRaw}」的单元格`)
         : `共找到 ${res.totalMatches} 个匹配单元格${res.resultsTruncated ? `（仅展示前 ${res.matches.length} 个）` : ''}`;
 
     return {
@@ -3422,6 +3576,7 @@ export class ExcelHostAdapter implements HostAdapter {
       const formulaErrors: Array<{ cell: string; error: string; formula: string }> = [];
       let verificationStatus: 'verified' | 'pending_verification' = 'verified';
       let verificationError: string | undefined;
+      let auditScanComplete = true;
 
       if (action === 'insert') {
         range.insert(
@@ -3452,33 +3607,47 @@ export class ExcelHostAdapter implements HostAdapter {
           },
           turnId,
         );
-        // Post-delete formula error audit isolated from committed delete
+        // Post-delete formula error audit isolated from committed delete (chunked up to 250k cells)
         try {
           const used = ws.getUsedRangeOrNullObject(true);
           used.load('isNullObject,rowIndex,columnIndex,rowCount,columnCount');
           await context.sync();
-          if (!used.isNullObject) {
-            const rCount = Math.min(used.rowCount, 500);
-            const cCount = Math.min(used.columnCount, 50);
-            const scan =
-              rCount < used.rowCount || cCount < used.columnCount
-                ? used.getCell(0, 0).getResizedRange(rCount - 1, cCount - 1)
-                : used;
-            const valueTypes = await loadRangeValuesFormulasAndTypes(context, scan);
-            for (let r = 0; r < scan.values.length; r++) {
-              const vr = scan.values[r] || [];
-              const fr = scan.formulas[r] || [];
-              const vtr = valueTypes?.[r];
-              for (let c = 0; c < vr.length; c++) {
-                if (isExcelErrorCell(vr[c], vtr?.[c], fr[c])) {
-                  formulaErrors.push({
-                    cell: `${colIndexToLetter(used.columnIndex + c)}${used.rowIndex + r + 1}`,
-                    error: String(vr[c]),
-                    formula: String(fr[c] ?? ''),
-                  });
+          if (!used.isNullObject && used.rowCount > 0 && used.columnCount > 0) {
+            const ROW_CHUNK = 500;
+            const COL_CHUNK = 50;
+            let budget = 250_000;
+            let exhausted = false;
+            for (let rOff = 0; rOff < used.rowCount && !exhausted; rOff += ROW_CHUNK) {
+              const rChunk = Math.min(ROW_CHUNK, used.rowCount - rOff);
+              for (let cOff = 0; cOff < used.columnCount; cOff += COL_CHUNK) {
+                const cChunk = Math.min(COL_CHUNK, used.columnCount - cOff);
+                if (budget <= 0) {
+                  exhausted = true;
+                  break;
+                }
+                const scan =
+                  rOff === 0 && cOff === 0 && rChunk === used.rowCount && cChunk === used.columnCount
+                    ? used
+                    : used.getCell(rOff, cOff).getResizedRange(rChunk - 1, cChunk - 1);
+                const valueTypes = await loadRangeValuesFormulasAndTypes(context, scan);
+                budget -= rChunk * cChunk;
+                for (let r = 0; r < scan.values.length; r++) {
+                  const vr = scan.values[r] || [];
+                  const fr = scan.formulas[r] || [];
+                  const vtr = valueTypes?.[r];
+                  for (let c = 0; c < vr.length; c++) {
+                    if (isExcelErrorCell(vr[c], vtr?.[c], fr[c])) {
+                      formulaErrors.push({
+                        cell: `${colIndexToLetter(used.columnIndex + cOff + c)}${used.rowIndex + rOff + r + 1}`,
+                        error: String(vr[c]),
+                        formula: String(fr[c] ?? ''),
+                      });
+                    }
+                  }
                 }
               }
             }
+            auditScanComplete = !exhausted;
           }
         } catch (auditErr) {
           verificationStatus = 'pending_verification';
@@ -3555,6 +3724,7 @@ export class ExcelHostAdapter implements HostAdapter {
         sheetName: ws.name,
         rangeAddress,
         formulaErrors: formulaErrors.slice(0, 30),
+        auditScanComplete,
         verificationStatus,
         ...(verificationError ? { verificationError } : {}),
       };
@@ -3567,8 +3737,10 @@ export class ExcelHostAdapter implements HostAdapter {
       result.verificationStatus === 'pending_verification'
         ? `（已生效，后续核验读取失败待核验：${result.verificationError}）`
         : result.formulaErrors.length > 0
-          ? `（检测到 ${result.formulaErrors.length} 个公式错误，请及时修复）`
-          : '';
+          ? `（检测到 ${result.formulaErrors.length} 个公式错误${result.auditScanComplete ? '' : '，且工作表超 25 万格仅审计前段'}，请及时修复）`
+          : !result.auditScanComplete
+            ? '（工作表超 25 万格，建议调用 excel_scan_errors 复核剩余区域）'
+            : '';
     return {
       callId: call.id,
       name: call.name,
@@ -3581,6 +3753,7 @@ export class ExcelHostAdapter implements HostAdapter {
         rangeAddress: result.rangeAddress,
         count,
         mutationCommitted: true,
+        auditScanComplete: result.auditScanComplete,
         verificationStatus: result.verificationStatus,
         ...(result.verificationError ? { verificationError: result.verificationError } : {}),
         formulaErrors: result.formulaErrors,
@@ -3588,13 +3761,22 @@ export class ExcelHostAdapter implements HostAdapter {
     };
   }
 
-  private async execSortFilter(call: ToolCallRequest): Promise<ToolCallResult> {
+  private async execSortFilter(call: ToolCallRequest, turnId?: string): Promise<ToolCallResult> {
     const mode = String(call.args.mode || '');
     if (!['sort', 'filter', 'clear_filter'].includes(mode)) {
       return { callId: call.id, name: call.name, ok: false, error: `不支持的 mode: ${mode}` };
     }
     const sheetName = call.args.sheetName ? String(call.args.sheetName) : undefined;
     const rawAddress = call.args.address ? String(call.args.address).trim() : '';
+    const parsedAddr = rawAddress ? parseSheetAndRange(rawAddress) : null;
+    if (parsedAddr) {
+      const conflictErr = checkSheetNameConflict(sheetName, parsedAddr.sheetName);
+      if (conflictErr) {
+        return { callId: call.id, name: call.name, ok: false, error: conflictErr };
+      }
+    }
+    const effectiveSheet = parsedAddr?.sheetName || sheetName;
+    const effectiveRangeAddress = parsedAddr ? parsedAddr.rangeAddress : '';
 
     const resolveColOffset = (
       raw: unknown,
@@ -3631,7 +3813,7 @@ export class ExcelHostAdapter implements HostAdapter {
     };
 
     const out = await Excel.run(async (context) => {
-      const ws = getWorksheet(context, sheetName);
+      const ws = getWorksheet(context, effectiveSheet);
       ws.load('name');
 
       if (mode === 'clear_filter') {
@@ -3646,8 +3828,8 @@ export class ExcelHostAdapter implements HostAdapter {
         };
       }
 
-      const target = rawAddress
-        ? ws.getRange(rawAddress)
+      const target = effectiveRangeAddress
+        ? ws.getRange(effectiveRangeAddress)
         : ws.getUsedRangeOrNullObject(true);
       target.load('isNullObject,address,columnIndex,rowCount,columnCount');
       await context.sync();
@@ -3757,6 +3939,16 @@ export class ExcelHostAdapter implements HostAdapter {
       };
     });
 
+    this.pushUndo(
+      {
+        kind: 'non-restorable',
+        opName: 'excel_sort_filter',
+        label: out.summary,
+        reason: '排序与自动筛选操作不可由插件自动撤销，请使用 Excel 原生 Ctrl+Z',
+      },
+      turnId,
+    );
+
     return {
       callId: call.id,
       name: call.name,
@@ -3811,6 +4003,37 @@ export class ExcelHostAdapter implements HostAdapter {
       shapeName = visual.shapeName;
       widthPt = visual.widthPt || 0;
       heightPt = visual.heightPt || 0;
+    } else {
+      if (!sheetName && typeof Excel !== 'undefined' && Excel?.run) {
+        try {
+          sheetName = await Excel.run(async (context) => {
+            const ws = context.workbook.worksheets.getActiveWorksheet();
+            ws.load('name');
+            await context.sync();
+            return ws.name;
+          });
+        } catch {
+          // ignore if active worksheet lookup fails
+        }
+      }
+      if (mode === 'auto') {
+        try {
+          const probe = await cropOfficeImageComApi({
+            host: 'excel',
+            fileName,
+            sheetName,
+            shapeId,
+            shapeName,
+            dryRun: true,
+          });
+          if (probe.ok && probe.previousCrop) {
+            widthPt = probe.previousCrop.shapeWidth || 0;
+            heightPt = probe.previousCrop.shapeHeight || 0;
+          }
+        } catch {
+          // fall back to 0 if dryRun probe unavailable
+        }
+      }
     }
 
     let crop: { left: number; top: number; right: number; bottom: number };

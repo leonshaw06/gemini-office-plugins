@@ -11,13 +11,14 @@ export type ParsedSegment =
   | { type: 'text'; text: string }
   | { type: 'citation'; raw: string; target: CitationTarget };
 
-const CITATION_REGEX = /\[\[(word|excel|ppt|pdf):([^\]|]+)(?:\|([^\]]+))?\]\]/g;
+const CITATION_REGEX = /\[\[(word|excel|ppt|pdf):([^\]]+)\]\]/g;
 
 /**
  * Parses structured clickable citation tokens emitted by the model:
  * - [[word:p:12|第12段]]
  * - [[word:search:违约责任|违约责任条款]]
  * - [[excel:Sheet1!B4:D10|Q4收入]]
+ * - [[excel:A|B!C1:D2|汇总]] (supports sheet names containing `|`)
  * - [[ppt:slide:3|第3页]] or [[ppt:slide:3:shape-1|第3页标题]]
  * - [[pdf:page:3|第3页]] or [[pdf:page:3:关键词|第3页·关键词]]
  */
@@ -28,8 +29,35 @@ export function parseCitations(input: string): ParsedSegment[] {
   for (const match of input.matchAll(CITATION_REGEX)) {
     const full = match[0];
     const hostToken = match[1];
-    const locator = (match[2] ?? '').trim();
-    const customLabel = match[3]?.trim();
+    const rawBody = match[2] ?? '';
+    let locator = '';
+    let customLabel: string | undefined;
+
+    if (hostToken === 'excel') {
+      const lastPipe = rawBody.lastIndexOf('|');
+      if (lastPipe >= 0) {
+        const left = rawBody.slice(0, lastPipe).trim();
+        const right = rawBody.slice(lastPipe + 1).trim();
+        // If `|` sits inside the sheet name before `!` and there is no trailing `|label`,
+        // keep the full `Sheet|Name!A1` as the locator without truncating.
+        if (!left.includes('!') && right.includes('!')) {
+          locator = rawBody.trim();
+        } else {
+          locator = left;
+          customLabel = right || undefined;
+        }
+      } else {
+        locator = rawBody.trim();
+      }
+    } else {
+      const firstPipe = rawBody.indexOf('|');
+      if (firstPipe >= 0) {
+        locator = rawBody.slice(0, firstPipe).trim();
+        customLabel = rawBody.slice(firstPipe + 1).trim() || undefined;
+      } else {
+        locator = rawBody.trim();
+      }
+    }
     const start = match.index ?? 0;
 
     if (start > lastIndex) {

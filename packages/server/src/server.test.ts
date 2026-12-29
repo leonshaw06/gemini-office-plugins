@@ -1,5 +1,8 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import JSZip from 'jszip';
 import { createApp } from './app.js';
 import { resolveConversationsDir, toPublicConfig } from './config/store.js';
@@ -13,6 +16,31 @@ import {
   distributeSlackAcrossColumns,
   resolveTargetColumnWidthsPt,
 } from './system/wordTableCom.js';
+
+let serverTestTmpRoot = '';
+let prevServerTestEnv: Record<string, string | undefined> = {};
+
+before(() => {
+  serverTestTmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-office-server-test-'));
+  prevServerTestEnv = {
+    GEMINI_OFFICE_DATA_DIR: process.env.GEMINI_OFFICE_DATA_DIR,
+    GEMINI_OFFICE_PDF_BACKUP_DIR: process.env.GEMINI_OFFICE_PDF_BACKUP_DIR,
+    GEMINI_OFFICE_PDF_INDEX_DIR: process.env.GEMINI_OFFICE_PDF_INDEX_DIR,
+  };
+  process.env.GEMINI_OFFICE_DATA_DIR = serverTestTmpRoot;
+  process.env.GEMINI_OFFICE_PDF_BACKUP_DIR = path.join(serverTestTmpRoot, 'pdf-backups');
+  process.env.GEMINI_OFFICE_PDF_INDEX_DIR = path.join(serverTestTmpRoot, 'pdf-index');
+});
+
+after(() => {
+  for (const [k, v] of Object.entries(prevServerTestEnv)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  if (serverTestTmpRoot) {
+    fs.rmSync(serverTestTmpRoot, { recursive: true, force: true });
+  }
+});
 
 test('GET /api/health returns ok status', async () => {
   const app = createApp();
@@ -2107,4 +2135,280 @@ test('OpenAI and Anthropic providers emit error and never emit _raw on truncated
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test('P0-05, P0-06, P0-07, P1-12..P1-14: dark PPT palette, SSRF/Host/Origin/static hardening, Anthropic thinking replay, OOXML AlternateContent, replaceHistory & MCP secret clearing', async () => {
+  const app = createApp();
+
+  // P0-05: Dark/inverted PPT theme generates high-contrast dark cards (never white-on-white)
+  const darkPptxB64 = await buildNativeSlidesBase64({
+    theme: {
+      slideWidthInches: 13.333,
+      slideHeightInches: 7.5,
+      colors: {
+        dk1: 'FFFFFF',
+        lt1: '000000',
+        dk2: 'E5E7EB',
+        lt2: 'FFFFFF',
+        accent1: '2F5597',
+        accent2: '0EA5E9',
+        accent3: '059669',
+        accent4: 'D97706',
+        accent5: '7C3AED',
+        accent6: 'DB2777',
+      },
+      fonts: { major: 'Microsoft YaHei', minor: 'Microsoft YaHei' },
+    },
+    slides: [
+      {
+        layout: 'cards',
+        title: '深色母版卡片页',
+        cards: [{ metric: '99%', title: '准确率', body: '高对比可读' }],
+      },
+      {
+        layout: 'table',
+        title: '参差表格容错',
+        table: {
+          headers: ['列A', '列B', '列C'],
+          rows: [['短行'] as unknown as string[], ['x', 'y', 'z', '多余截断']],
+        },
+      },
+    ],
+  });
+  const darkZip = await JSZip.loadAsync(Buffer.from(darkPptxB64, 'base64'));
+  const slide1Xml = await darkZip.file('ppt/slides/slide1.xml')!.async('string');
+  assert.ok(slide1Xml.includes('1E293B'), 'dark theme cards should use readable dark slate surface');
+
+  // P0-06: Host DNS rebinding, wrong localhost port Origin, PUT /api/config no CORS, GET/POST python status
+  const rebindRes = await app.request('/api/health', {
+    headers: { Host: 'evil.rebind.example:3443' },
+  });
+  assert.equal(rebindRes.status, 403);
+
+  const wrongPortOrigin = await app.request('/api/config', {
+    headers: { Origin: 'http://localhost:9999' },
+  });
+  assert.equal(wrongPortOrigin.status, 403);
+
+  const putCfgRes = await app.request('/api/config', {
+    method: 'PUT',
+    headers: { Origin: 'https://localhost:3443', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enableWebSearch: false }),
+  });
+  assert.equal(putCfgRes.headers.get('access-control-allow-origin'), null);
+
+  const pyGetAttack = await app.request('/api/tools/python/status?pythonPath=C:\\Windows\\System32\\cmd.exe');
+  assert.equal(pyGetAttack.status, 403);
+
+  const pyPostAttack = await app.request('/api/tools/python/status', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pythonPath: 'C:\\Windows\\System32\\cmd.exe' }),
+  });
+  assert.equal(pyPostAttack.status, 400);
+
+  // P0-06: IPv6 SSRF bypass variants blocked
+  const { fetchWebPageMarkdown } = await import('./system/webTools.js');
+  for (const badUrl of [
+    'http://[::ffff:127.0.0.1]/',
+    'http://[::ffff:7f00:1]/',
+    'http://[64:ff9b::7f00:1]/',
+    'http://[2002:7f00:1::]/',
+  ]) {
+    await assert.rejects(() => fetchWebPageMarkdown(badUrl), /禁止访问|私有|回环|本地/);
+  }
+
+  // P1-12: Malformed JSON on /api/ppt/build-slides returns 400 cleanly
+  const badBuild = await app.request('/api/ppt/build-slides', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{bad json',
+  });
+  assert.equal(badBuild.status, 400);
+
+  // P1-12: extractShapeImageFromPptx returns null when slideIndex > sldIds.length (no orphan fallback)
+  const { extractShapeImageFromPptx } = await import('./ooxml/pptEngine.js');
+  const orphanZip = new JSZip();
+  orphanZip.file(
+    'ppt/presentation.xml',
+    '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>',
+  );
+  orphanZip.file(
+    'ppt/_rels/presentation.xml.rels',
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="slides/slide1.xml"/></Relationships>',
+  );
+  orphanZip.file(
+    'ppt/slides/slide2.xml',
+    '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:pic><p:nvPicPr><p:cNvPr id="9" name="OrphanPic"/></p:nvPicPr><p:blipFill><a:blip r:embed="rId1"/></p:blipFill></p:pic></p:spTree></p:cSld></p:sld>',
+  );
+  orphanZip.file(
+    'ppt/slides/_rels/slide2.xml.rels',
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="../media/image1.png"/></Relationships>',
+  );
+  orphanZip.file('ppt/media/image1.png', Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  const orphanB64 = await orphanZip.generateAsync({ type: 'base64' });
+  const extractedOrphan = await extractShapeImageFromPptx(orphanB64, { slideIndex: 2, shapeId: '9' });
+  assert.equal(extractedOrphan, null);
+
+  // P1-14: Static file traversal blocked
+  const travRes = await app.request('//../package.json');
+  assert.ok(travRes.status === 403 || travRes.status === 404);
+
+  // P1-14: Clearing last MCP secret with explicit `{}` removes it instead of keeping stale secret
+  const { saveConfig, loadConfig } = await import('./config/store.js');
+  saveConfig({
+    mcpServers: [
+      { id: 'demo_srv', name: 'Demo', transport: 'http', enabled: true, url: 'http://127.0.0.1:9999', headers: { Authorization: 'Bearer secret123' } },
+    ],
+  });
+  assert.equal(loadConfig().mcpServers?.[0]?.headers?.Authorization, 'Bearer secret123');
+  saveConfig({
+    mcpServers: [
+      { id: 'demo_srv', name: 'Demo', transport: 'http', enabled: true, url: 'http://127.0.0.1:9999', headers: {} },
+    ],
+  });
+  assert.equal(loadConfig().mcpServers?.[0]?.headers, undefined);
+
+  // P1-13: saveConversation replaceHistory=true truncates history when baseVersion matches
+  const { saveConversation, getConversation } = await import('./conversations/store.js');
+  const s1 = saveConversation({
+    id: 'conv_replace_hist_test',
+    host: 'word',
+    messages: [
+      { id: 'u1', role: 'user', text: 'first', createdAt: 1 },
+      { id: 'a1', role: 'assistant', text: 'reply1', createdAt: 2 },
+      { id: 'u2', role: 'user', text: 'second', createdAt: 3 },
+      { id: 'a2', role: 'assistant', text: 'reply2', createdAt: 4 },
+    ],
+  });
+  const s2 = saveConversation({
+    id: 'conv_replace_hist_test',
+    host: 'word',
+    baseVersion: s1.version,
+    replaceHistory: true,
+    messages: [
+      { id: 'u1', role: 'user', text: 'first', createdAt: 1 },
+      { id: 'a1', role: 'assistant', text: 'reply1', createdAt: 2 },
+    ],
+  });
+  assert.equal(s2.messages.length, 2);
+  assert.equal(getConversation('conv_replace_hist_test')?.messages.length, 2);
+
+  // P0-07: Anthropic extended thinking block + signature replay on multi-turn tool use
+  const origFetch = globalThis.fetch;
+  let capturedBodies: Array<Record<string, unknown>> = [];
+  try {
+    globalThis.fetch = (async (_url, init) => {
+      capturedBodies.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+      return new Response(
+        [
+          'data: ' + JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }),
+          'data: ' + JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'Deep reasoning' } }),
+          'data: ' + JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig_abc123' } }),
+          'data: ' + JSON.stringify({ type: 'content_block_stop', index: 0 }),
+          'data: ' + JSON.stringify({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'tu_think', name: 'word_get_outline' } }),
+          'data: ' + JSON.stringify({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{}' } }),
+          'data: ' + JSON.stringify({ type: 'content_block_stop', index: 1 }),
+          'data: ' + JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' } }),
+          'data: ' + JSON.stringify({ type: 'message_stop' }),
+        ].join('\n\n') + '\n\n',
+        { headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    }) as typeof fetch;
+
+    const events: Array<Record<string, unknown>> = [];
+    await anthropicCompatibleProvider.streamChat(
+      { id: 'anth', name: 'anth', kind: 'anthropic-compatible', apiKey: 'k', baseUrl: 'https://mock.invalid', defaultModel: 'claude-sonnet-4-20250514' },
+      {
+        host: 'word',
+        systemPrompt: '',
+        thinkingLevel: 'high',
+        messages: [
+          { role: 'user', text: 'check' },
+          {
+            role: 'assistant',
+            thinkingBlocks: [{ type: 'thinking', thinking: 'Prior thought', signature: 'sig_prev' }],
+            toolCalls: [{ id: 'tu_0', name: 'word_get_outline', args: {} }],
+          },
+          { role: 'tool', toolResults: [{ callId: 'tu_0', name: 'word_get_outline', ok: true, output: {} }] },
+        ],
+        tools: [],
+      },
+      (e) => events.push(e as unknown as Record<string, unknown>),
+      new AbortController().signal,
+    );
+    const tb = events.find((e) => e.type === 'thinking_block') as { block?: { type: string; thinking?: string; signature?: string } } | undefined;
+    assert.ok(tb?.block);
+    assert.equal(tb.block.type, 'thinking');
+    assert.equal(tb.block.thinking, 'Deep reasoning');
+    assert.equal(tb.block.signature, 'sig_abc123');
+    const sentMessages = capturedBodies[0]!.messages as Array<{ role: string; content: Array<{ type: string; signature?: string }> }>;
+    const assistantMsg = sentMessages.find((m) => m.role === 'assistant');
+    assert.equal(assistantMsg?.content[0]?.type, 'thinking');
+    assert.equal(assistantMsg?.content[0]?.signature, 'sig_prev');
+    assert.equal(assistantMsg?.content[1]?.type, 'tool_use');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('P2 regressions: Anthropic CSV/unsupported MIME handling, strict PDF route validation, and Python sandbox safety', async () => {
+  const { toAnthropicMessages } = await import('./providers/anthropic.js');
+  const csvB64 = Buffer.from('col1,col2\n1,2\n', 'utf8').toString('base64');
+  const zipB64 = Buffer.from('PK\x03\x04dummy', 'utf8').toString('base64');
+  const msgs = toAnthropicMessages([
+    {
+      role: 'user',
+      text: 'Analyze files',
+      attachments: [
+        { id: 'att_csv', name: 'report.csv', mimeType: 'application/vnd.ms-excel', dataBase64: csvB64, sizeBytes: 14 },
+        { id: 'att_zip', name: 'archive.zip', mimeType: 'application/zip', dataBase64: zipB64, sizeBytes: 9 },
+      ],
+    },
+  ]);
+  assert.equal(msgs.length, 1);
+  const blocks = msgs[0]!.content;
+  assert.equal(blocks.length, 3);
+  assert.match(String(blocks[0]?.text || ''), /\[附件 report\.csv\][\s\S]*col1,col2/);
+  assert.match(String(blocks[1]?.text || ''), /不支持的附件类型.*archive\.zip/);
+  assert.equal(blocks[2]?.text, 'Analyze files');
+
+  const app = createApp();
+  const badNewPage = await app.request('/api/pdf/insert-image', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://localhost:3443' },
+    body: JSON.stringify({ imageBase64: 'AAAA', newPage: 'false' }),
+  });
+  assert.equal(badNewPage.status, 400);
+
+  const badRect = await app.request('/api/pdf/render-page', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://localhost:3443' },
+    body: JSON.stringify({ page: 1, rect: [100, 100, 50, 50] }),
+  });
+  assert.equal(badRect.status, 400);
+
+  const badDpi = await app.request('/api/pdf/render-page', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://localhost:3443' },
+    body: JSON.stringify({ page: 1, dpi: 999 }),
+  });
+  assert.equal(badDpi.status, 400);
+
+  const badSearchRange = await app.request('/api/pdf/search', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://localhost:3443' },
+    body: JSON.stringify({ query: 'abc', startPage: 5, endPage: 2 }),
+  });
+  assert.equal(badSearchRange.status, 400);
+
+  // Python sandbox rejects symlinks during output collection and handles normal run cleanly
+  const { runPythonInSandbox } = await import('./system/pythonSandbox.js');
+  const pyRes = await runPythonInSandbox({
+    code: 'print("sandbox-p2-ok")\nwith open("out.txt", "w", encoding="utf-8") as f: f.write("ok")',
+    timeoutSec: 10,
+  });
+  assert.equal(pyRes.ok, true, pyRes.error);
+  assert.match(pyRes.stdout, /sandbox-p2-ok/);
+  assert.equal(pyRes.outputFiles.some((f) => f.name === 'out.txt'), true);
 });

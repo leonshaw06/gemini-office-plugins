@@ -302,27 +302,106 @@ def find_text_quad_groups_on_page(page: fitz.Page, query: str) -> List[List[fitz
         quads = []
 
     if quads:
+        norm_q = normalize_for_match(raw)
         line_count = max(1, len([ln for ln in raw.splitlines() if ln.strip()]))
         if line_count == 1:
             if len(quads) == 1:
                 return [[quads[0]]]
-            word_groups = find_quad_groups_by_words(page, raw)
-            if word_groups:
-                return word_groups
+            # Group PyMuPDF's exact glyph-level quads into occurrences without discarding them.
+            # When a single-line phrase occurs multiple times on a page, each quad covers one full
+            # occurrence; when an occurrence wraps across lines, consecutive quads combine to form it.
+            grouped: List[List[fitz.Quad]] = []
+            cur_group: List[fitz.Quad] = []
+            cur_acc = ""
+            for q in quads:
+                qr = fitz.Rect(q.rect)
+                clip = fitz.Rect(qr.x0 - 0.5, qr.y0 - 0.5, qr.x1 + 0.5, qr.y1 + 0.5)
+                q_norm = normalize_for_match(page.get_text("text", clip=clip) or "")
+                if norm_q and norm_q in q_norm:
+                    if cur_group:
+                        grouped.append(cur_group)
+                        cur_group = []
+                        cur_acc = ""
+                    grouped.append([q])
+                else:
+                    cur_group.append(q)
+                    cur_acc += q_norm
+                    if norm_q and norm_q in cur_acc:
+                        grouped.append(cur_group)
+                        cur_group = []
+                        cur_acc = ""
+            if cur_group:
+                grouped.append(cur_group)
+            if grouped:
+                return grouped
             return [[q] for q in quads]
         word_groups = find_quad_groups_by_words(page, raw)
         if word_groups:
             return word_groups
         return [quads]
 
-    # Fallback: normalized sliding window across page words (handles line breaks, soft hyphens, fullwidth spaces)
+    # Fallback: normalized sliding window across page characters/words (handles line breaks, soft hyphens, fullwidth spaces)
     return find_quad_groups_by_words(page, raw)
+
+
+def _find_quad_groups_by_rawdict_chars(page: fitz.Page, norm_q: str) -> List[List[fitz.Quad]]:
+    """Character-accurate normalized search via rawdict so mixed CJK/ASCII never drifts."""
+    try:
+        raw = page.get_text("rawdict") or {}
+    except Exception:
+        return []
+
+    stream_chars: List[str] = []
+    char_rects: List[fitz.Rect] = []
+    for blk in raw.get("blocks") or []:
+        if blk.get("type") != 0:
+            continue
+        for ln in blk.get("lines") or []:
+            for sp in ln.get("spans") or []:
+                for ch in sp.get("chars") or []:
+                    c = ch.get("c")
+                    bbox = ch.get("bbox")
+                    if not isinstance(c, str) or not bbox or len(bbox) < 4:
+                        continue
+                    nc = normalize_for_match(c)
+                    if not nc:
+                        continue
+                    crect = fitz.Rect(bbox)
+                    for sub_c in nc:
+                        stream_chars.append(sub_c)
+                        char_rects.append(crect)
+
+    if not stream_chars:
+        return []
+    stream = "".join(stream_chars)
+    if norm_q not in stream:
+        return []
+
+    groups: List[List[fitz.Quad]] = []
+    pos = 0
+    qlen = len(norm_q)
+    while True:
+        idx = stream.find(norm_q, pos)
+        if idx < 0:
+            break
+        match_end = idx + qlen
+        matched = char_rects[idx:match_end]
+        merged_lines = merge_rects_by_line(matched)
+        if merged_lines:
+            groups.append([r.quad for r in merged_lines])
+        pos = match_end
+    return groups
 
 
 def find_quad_groups_by_words(page: fitz.Page, query: str) -> List[List[fitz.Quad]]:
     norm_q = normalize_for_match(query)
     if not norm_q:
         return []
+
+    # Prefer exact glyph-level character boxes from rawdict to prevent proportional/CJK linear drift
+    char_groups = _find_quad_groups_by_rawdict_chars(page, norm_q)
+    if char_groups:
+        return char_groups
 
     words = page.get_text("words") or []
     if not words:
@@ -412,15 +491,40 @@ def pick_group_by_anchor(
     return best_group
 
 
+def page_content_rect(page: fitz.Page) -> fitz.Rect:
+    """Return unrotated content coordinate bounds (`page.cropbox`) used by search_for/get_text/annots/insert_text."""
+    cb = page.cropbox
+    if cb is not None and not cb.is_empty and cb.width > 1 and cb.height > 1:
+        return fitz.Rect(cb)
+    return fitz.Rect(page.rect)
+
+
+def content_rect_to_pixmap_clip(page: fitz.Page, rect: fitz.Rect) -> fitz.Rect:
+    """Convert an unrotated content-space rectangle into rotated display-space `get_pixmap(clip=...)` coordinates."""
+    rot = int(page.rotation or 0) % 360
+    r = fitz.Rect(rect)
+    if rot != 0:
+        r = r * page.rotation_matrix
+    return r & page.rect
+
+
+def set_annot_unique_nm(doc: fitz.Document, annot: fitz.Annot, annot_id: str) -> None:
+    """Write standard PDF /NM unique identifier without clobbering /Name icon appearance."""
+    escaped = str(annot_id).replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    doc.xref_set_key(annot.xref, "NM", f"({escaped})")
+
+
 def sample_background_color(page: fitz.Page, rect: fitz.Rect) -> Tuple[float, float, float]:
     """Sample median pixel color just outside `rect` to blend redacted fills naturally."""
     try:
-        outer = fitz.Rect(
-            max(0, rect.x0 - 2.0),
-            max(0, rect.y0 - 2.0),
-            min(page.rect.width, rect.x1 + 2.0),
-            min(page.rect.height, rect.y1 + 2.0),
+        crect = page_content_rect(page)
+        outer_content = fitz.Rect(
+            max(crect.x0, rect.x0 - 2.0),
+            max(crect.y0, rect.y0 - 2.0),
+            min(crect.x1, rect.x1 + 2.0),
+            min(crect.y1, rect.y1 + 2.0),
         )
+        outer = content_rect_to_pixmap_clip(page, outer_content)
         if outer.width < 2 or outer.height < 2:
             return (1.0, 1.0, 1.0)
         pix = page.get_pixmap(clip=outer, dpi=72, alpha=False)
@@ -647,7 +751,7 @@ def finalize_atomic_replace(tmp_path: str, target_path: str, max_retries: int = 
         raise last_err
 
 
-def open_pdf_or_raise(file_path: str) -> fitz.Document:
+def open_pdf_or_raise(file_path: str, password: Optional[str] = None) -> fitz.Document:
     if not file_path or not os.path.isfile(file_path):
         raise FileNotFoundError(f"找不到 PDF 文件：{file_path}")
     doc = fitz.open(file_path)
@@ -658,7 +762,7 @@ def open_pdf_or_raise(file_path: str) -> fitz.Document:
         except Exception:
             pass
     if doc.is_encrypted:
-        pw = get_request_password(file_path)
+        pw = password if password is not None else get_request_password(file_path)
         if pw is not None:
             try:
                 doc.authenticate(pw)
@@ -863,12 +967,13 @@ def remap_toc_for_pages(
             dropped += 1
             continue
         new_pg = old_to_new.get(old_pg)
+        # Pop any ancestor/sibling levels >= orig_lv BEFORE skipping dropped parents so
+        # children of a dropped parent are NOT falsely reparented under an earlier kept sibling.
+        while level_stack and level_stack[-1][0] >= orig_lv:
+            level_stack.pop()
         if new_pg is None:
             dropped += 1
             continue
-
-        while level_stack and level_stack[-1][0] >= orig_lv:
-            level_stack.pop()
 
         if not level_stack:
             emitted_lv = 1

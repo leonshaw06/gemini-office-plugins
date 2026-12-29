@@ -130,6 +130,7 @@ export interface HostContextSnapshot {
     reopening?: boolean;
     openDocCount?: number;
     openFileNames?: string[];
+    openFilePaths?: string[];
     statusOk?: boolean;
   };
 }
@@ -198,7 +199,7 @@ export interface HostAdapter {
   getUndoState?(): UndoCapability;
   getUndoDepth?(): number;
   getMutationSequence?(): number;
-  getTurnUndoSummary?(sinceSequence: number, turnId?: string): HostTurnUndoSummary;
+  getTurnUndoSummary?(sinceSequence: number, turnId?: string, filePath?: string): HostTurnUndoSummary;
   undoLastMutation?(): Promise<{ ok: boolean; message: string }>;
   undoToDepth?(targetDepth: number): Promise<{
     ok: boolean;
@@ -207,7 +208,7 @@ export interface HostAdapter {
     restoredItems?: string[];
     unrestoredItems?: string[];
   }>;
-  undoSinceSequence?(sinceSequence: number, turnId?: string): Promise<{
+  undoSinceSequence?(sinceSequence: number, turnId?: string, filePath?: string): Promise<{
     ok: boolean;
     undoneCount: number;
     message: string;

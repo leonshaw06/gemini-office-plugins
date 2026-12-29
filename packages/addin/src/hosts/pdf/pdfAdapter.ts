@@ -804,9 +804,10 @@ export class PdfHostAdapter implements HostAdapter {
     }
   }
 
-  private matchesActiveFile(entryFilePath?: string): boolean {
-    if (!this.lastKnownFilePath || !entryFilePath) return true;
-    return normalizePdfPath(entryFilePath) === normalizePdfPath(this.lastKnownFilePath);
+  private matchesActiveFile(entryFilePath?: string, explicitTargetPath?: string): boolean {
+    const activeTarget = explicitTargetPath ?? this.lastKnownFilePath;
+    if (!activeTarget || !entryFilePath) return false;
+    return normalizePdfPath(entryFilePath) === normalizePdfPath(activeTarget);
   }
 
   private syncSnapshotsWithDisk(filePath: string | undefined, validSnapshotIds: Set<string>): void {
@@ -973,9 +974,14 @@ export class PdfHostAdapter implements HostAdapter {
           reopening: Boolean(active.reopening),
           openDocCount: active.openDocCount,
           openFileNames: active.openFileNames,
+          openFilePaths: active.openFilePaths,
           statusOk: true,
         },
       };
+    }
+
+    if (active.ok && !active.reopening) {
+      this.lastKnownFilePath = undefined;
     }
 
     const hint = !active.acrobatRunning
@@ -995,6 +1001,7 @@ export class PdfHostAdapter implements HostAdapter {
         pinned: false,
         openDocCount: active.ok ? (active.openDocCount ?? 0) : undefined,
         openFileNames: active.ok ? (active.openFileNames ?? []) : undefined,
+        openFilePaths: active.ok ? (active.openFilePaths ?? []) : undefined,
         statusOk: Boolean(active.ok),
       },
     };
@@ -1112,8 +1119,19 @@ export class PdfHostAdapter implements HostAdapter {
           }
         }
       }
-      if (action === 'merge' && a.sourcePages !== undefined) {
-        const err = checkPageArr(a.sourcePages, 'sourcePages');
+      if (action === 'merge') {
+        if (a.sourcePages !== undefined) {
+          const err = checkPageArr(a.sourcePages, 'sourcePages');
+          if (err) return { ok: false, error: err };
+        }
+        if (a.afterPage !== undefined) {
+          if (typeof a.afterPage !== 'number' || !Number.isSafeInteger(a.afterPage) || a.afterPage < 0) {
+            return { ok: false, error: `插入位置 afterPage=${String(a.afterPage)} 必须为 >= 0 的整数` };
+          }
+        }
+      }
+      if (action === 'reorder') {
+        const err = checkPageArr(a.newOrder, 'newOrder');
         if (err) return { ok: false, error: err };
       }
     }
@@ -1265,7 +1283,14 @@ export class PdfHostAdapter implements HostAdapter {
       }
     }
 
-    if (call.name === 'pdf_read_pages' || call.name === 'pdf_read_annotations') {
+    if (
+      call.name === 'pdf_read_pages' ||
+      call.name === 'pdf_read_annotations' ||
+      call.name === 'pdf_search_text' ||
+      call.name === 'pdf_extract_tables' ||
+      call.name === 'pdf_translate' ||
+      call.name === 'pdf_compare'
+    ) {
       if (a.startPage !== undefined && (typeof a.startPage !== 'number' || !Number.isSafeInteger(a.startPage) || a.startPage < 1)) {
         return { ok: false, error: `无效的 startPage=${String(a.startPage)}` };
       }
@@ -1274,6 +1299,38 @@ export class PdfHostAdapter implements HostAdapter {
       }
       if (typeof a.startPage === 'number' && typeof a.endPage === 'number' && a.endPage < a.startPage) {
         return { ok: false, error: `endPage (${a.endPage}) 不能小于 startPage (${a.startPage})` };
+      }
+      if (call.name === 'pdf_read_pages' && a.includeBlocks !== undefined && typeof a.includeBlocks !== 'boolean') {
+        return { ok: false, error: 'includeBlocks 必须为布尔值' };
+      }
+      if (call.name === 'pdf_search_text' && a.maxMatches !== undefined && (typeof a.maxMatches !== 'number' || !Number.isSafeInteger(a.maxMatches) || a.maxMatches < 1)) {
+        return { ok: false, error: `无效的 maxMatches=${String(a.maxMatches)}` };
+      }
+    }
+
+    if (call.name === 'pdf_render_page') {
+      if (a.page !== undefined && (typeof a.page !== 'number' || !Number.isSafeInteger(a.page) || a.page < 1)) {
+        return { ok: false, error: `无效的 page=${String(a.page)}` };
+      }
+      if (a.dpi !== undefined && (typeof a.dpi !== 'number' || !Number.isFinite(a.dpi) || a.dpi < 36 || a.dpi > 600)) {
+        return { ok: false, error: `无效的 dpi=${String(a.dpi)}（必须在 36–600 之间）` };
+      }
+      if (a.rect !== undefined) {
+        const rErr = checkRect(a.rect, 'rect');
+        if (rErr) return { ok: false, error: rErr };
+      }
+    }
+
+    if (call.name === 'pdf_insert_image') {
+      if (a.page !== undefined && (typeof a.page !== 'number' || !Number.isSafeInteger(a.page) || a.page < 1)) {
+        return { ok: false, error: `无效的 page=${String(a.page)}` };
+      }
+      if (a.newPage !== undefined && typeof a.newPage !== 'boolean') {
+        return { ok: false, error: 'newPage 必须为布尔值' };
+      }
+      if (a.rect !== undefined) {
+        const rErr = checkRect(a.rect, 'rect');
+        if (rErr) return { ok: false, error: rErr };
       }
     }
 
@@ -1637,7 +1694,7 @@ export class PdfHostAdapter implements HostAdapter {
           filePath: typeof a.filePath === 'string' ? a.filePath : undefined,
           startPage: typeof a.startPage === 'number' ? a.startPage : 1,
           endPage: typeof a.endPage === 'number' ? a.endPage : undefined,
-          includeBlocks: Boolean(a.includeBlocks),
+          includeBlocks: a.includeBlocks === true,
         });
         const pwErr = this.checkPasswordRequired(res as Record<string, unknown>, call);
         if (pwErr) return pwErr;
@@ -1928,7 +1985,7 @@ export class PdfHostAdapter implements HostAdapter {
         const res = await insertPdfImageApi({
           filePath: typeof a.filePath === 'string' ? a.filePath : undefined,
           page: typeof a.page === 'number' ? a.page : 1,
-          newPage: Boolean(a.newPage),
+          newPage: a.newPage === true,
           imageBase64: stripDataUrlPrefix(image.dataBase64),
           mimeType: image.mimeType || 'image/png',
           rect: Array.isArray(a.rect) && a.rect.length === 4 ? (a.rect as [number, number, number, number]) : undefined,
@@ -2166,6 +2223,7 @@ export class PdfHostAdapter implements HostAdapter {
   getTurnUndoSummary(
     sinceSequence: number,
     turnId?: string,
+    filePath?: string,
   ): {
     count: number;
     restorableCount: number;
@@ -2174,7 +2232,7 @@ export class PdfHostAdapter implements HostAdapter {
     const resolvedTurnId = turnId || this.turnCheckpointMap.get(sinceSequence);
     const ownerOrder = resolvedTurnId ? this.turnOrderMap.get(resolvedTurnId) : undefined;
     const matchesEntry = (entry: { seq?: number; filePath?: string; turnId?: string; turnOrder?: number }) => {
-      if (!this.matchesActiveFile(entry.filePath)) return false;
+      if (!this.matchesActiveFile(entry.filePath, filePath)) return false;
       if (typeof entry.seq !== 'number' || entry.seq <= sinceSequence) return false;
       if (resolvedTurnId && ownerOrder !== undefined && entry.turnOrder !== undefined) {
         return entry.turnOrder >= ownerOrder;
@@ -2204,6 +2262,7 @@ export class PdfHostAdapter implements HostAdapter {
   async undoSinceSequence(
     sinceSequence: number,
     turnId?: string,
+    filePath?: string,
   ): Promise<{
     ok: boolean;
     undoneCount: number;
@@ -2216,7 +2275,7 @@ export class PdfHostAdapter implements HostAdapter {
     const indicesToUndo: number[] = [];
     for (let i = 0; i < this.undoStack.length; i += 1) {
       const e = this.undoStack[i];
-      if (!e || !this.matchesActiveFile(e.filePath)) continue;
+      if (!e || !this.matchesActiveFile(e.filePath, filePath)) continue;
       if (typeof e.seq !== 'number' || e.seq <= sinceSequence) continue;
       if (resolvedTurnId && ownerOrder !== undefined && e.turnOrder !== undefined && e.turnOrder < ownerOrder) {
         continue;

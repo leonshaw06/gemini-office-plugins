@@ -1,5 +1,6 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
+import { Agent as UndiciAgent } from 'undici';
 import type { AppConfig, GroundingSource, WebSearchBackend } from '@gemini-office/shared';
 import { runGeminiWebSearch } from '../providers/index.js';
 import { resolveProvider } from '../config/store.js';
@@ -9,46 +10,117 @@ const MAX_FETCH_CHARS = 20_000;
 const MAX_REDIRECTS = 3;
 const FETCH_TIMEOUT_MS = 12_000;
 
-export function isDisallowedIp(rawIp: string): boolean {
-  const ip = rawIp.trim().toLowerCase();
-  if (!ip) return true;
+function isDisallowedIpv4Octets(a: number, b: number, c: number, d: number): boolean {
+  if ([a, b, c, d].some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true; // link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a >= 224) return true; // multicast / reserved
+  return false;
+}
 
-  // Handle IPv4-mapped IPv6 like ::ffff:127.0.0.1
-  if (ip.startsWith('::ffff:')) {
-    const mapped = ip.slice(7);
-    if (net.isIPv4(mapped)) return isDisallowedIp(mapped);
+function parseIpv6ToHextets(raw: string): number[] | null {
+  const noZone = raw.split('%')[0] || '';
+  if (!noZone) return null;
+
+  let normalized = noZone;
+  const lastColon = noZone.lastIndexOf(':');
+  if (lastColon >= 0 && noZone.slice(lastColon + 1).includes('.')) {
+    const v4Part = noZone.slice(lastColon + 1);
+    if (!net.isIPv4(v4Part)) return null;
+    const octets = v4Part.split('.').map(Number);
+    if (octets.length !== 4 || octets.some((o) => Number.isNaN(o) || o < 0 || o > 255)) return null;
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
+    normalized = `${noZone.slice(0, lastColon + 1)}${hi}:${lo}`;
   }
 
-  const ver = net.isIP(ip);
-  if (ver === 4) {
-    const parts = ip.split('.').map((n) => Number(n));
-    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
-      return true;
+  const dblParts = normalized.split('::');
+  if (dblParts.length > 2) return null;
+  const parseSide = (s: string): number[] | null => {
+    if (!s) return [];
+    const tokens = s.split(':');
+    const nums: number[] = [];
+    for (const tok of tokens) {
+      if (!/^[0-9a-f]{1,4}$/i.test(tok)) return null;
+      nums.push(parseInt(tok, 16));
     }
-    const [a, b] = parts as [number, number, number, number];
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true; // link-local / cloud metadata
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-    if (a >= 224) return true; // multicast / reserved
-    return false;
+    return nums;
+  };
+
+  if (dblParts.length === 1) {
+    const parts = parseSide(dblParts[0]!);
+    return parts && parts.length === 8 ? parts : null;
+  }
+
+  const left = parseSide(dblParts[0]!);
+  const right = parseSide(dblParts[1]!);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+export function isDisallowedIp(rawIp: string): boolean {
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!ip) return true;
+
+  const noZone = ip.split('%')[0] || '';
+  const ver = net.isIP(noZone);
+  if (ver === 4) {
+    const parts = noZone.split('.').map((n) => Number(n));
+    if (parts.length !== 4) return true;
+    return isDisallowedIpv4Octets(parts[0]!, parts[1]!, parts[2]!, parts[3]!);
   }
 
   if (ver === 6) {
-    if (ip === '::' || ip === '::1') return true;
-    if (ip.startsWith('fc') || ip.startsWith('fd')) return true; // unique local
-    if (ip.startsWith('fe8') || ip.startsWith('fe9') || ip.startsWith('fea') || ip.startsWith('feb')) {
-      return true; // link-local fe80::/10
+    const h = parseIpv6ToHextets(noZone);
+    if (!h) return true;
+    // :: (unspecified), ::1 (loopback), and deprecated IPv4-compatible ::/96
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) return true;
+    // ::ffff:0:0/96 (IPv4-mapped IPv6, both dotted-quad and WHATWG hex forms)
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) {
+      const a = (h[6]! >> 8) & 0xff;
+      const b = h[6]! & 0xff;
+      const c = (h[7]! >> 8) & 0xff;
+      const d = h[7]! & 0xff;
+      return isDisallowedIpv4Octets(a, b, c, d);
     }
-    if (ip.startsWith('ff')) return true; // multicast
+    // ::ffff:0:0:0/96 (IPv4-translated SIIT)
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0) return true;
+    // 64:ff9b::/96 & 64:ff9b:1::/48 (NAT64)
+    if (h[0] === 0x0064 && h[1] === 0xff9b) return true;
+    // 2002::/16 (6to4)
+    if (h[0] === 0x2002) return true;
+    // 2001::/32 (Teredo) & 2001:db8::/32 (documentation)
+    if (h[0] === 0x2001 && (h[1] === 0x0000 || h[1] === 0x0db8)) return true;
+    // 100::/64 (discard-only)
+    if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true;
+    // fc00::/7 (unique local)
+    if ((h[0]! & 0xfe00) === 0xfc00) return true;
+    // fe80::/10 (link-local) & fec0::/10 (deprecated site-local)
+    if ((h[0]! & 0xffc0) === 0xfe80 || (h[0]! & 0xffc0) === 0xfec0) return true;
+    // ff00::/8 (multicast)
+    if ((h[0]! & 0xff00) === 0xff00) return true;
     return false;
   }
 
   return true;
 }
 
-export async function assertSafeExternalUrl(rawUrl: string): Promise<URL> {
+interface ResolvedExternalTarget {
+  url: URL;
+  pinnedAddress: string;
+  pinnedFamily: 4 | 6;
+}
+
+async function resolveSafeExternalTarget(rawUrl: string): Promise<ResolvedExternalTarget> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl.trim());
@@ -71,14 +143,20 @@ export async function assertSafeExternalUrl(rawUrl: string): Promise<URL> {
     throw new Error('出于安全限制，禁止访问本机或内网地址');
   }
 
-  if (net.isIP(hostname) !== 0) {
+  const cleanHost = hostname.split('%')[0] || '';
+  const directIpVer = net.isIP(cleanHost);
+  if (directIpVer !== 0) {
     if (isDisallowedIp(hostname)) {
       throw new Error('出于安全限制，禁止访问私有/保留 IP 地址');
     }
-    return parsed;
+    return {
+      url: parsed,
+      pinnedAddress: cleanHost,
+      pinnedFamily: directIpVer === 6 ? 6 : 4,
+    };
   }
 
-  let records: Array<{ address: string }>;
+  let records: Array<{ address: string; family: number }>;
   try {
     records = await dns.lookup(hostname, { all: true, verbatim: true });
   } catch {
@@ -92,7 +170,17 @@ export async function assertSafeExternalUrl(rawUrl: string): Promise<URL> {
       throw new Error('出于安全限制，目标域名解析到私有/内网 IP 地址');
     }
   }
-  return parsed;
+  const first = records[0]!;
+  return {
+    url: parsed,
+    pinnedAddress: first.address,
+    pinnedFamily: first.family === 6 ? 6 : 4,
+  };
+}
+
+export async function assertSafeExternalUrl(rawUrl: string): Promise<URL> {
+  const target = await resolveSafeExternalTarget(rawUrl);
+  return target.url;
 }
 
 function decodeHtmlEntities(input: string): string {
@@ -157,28 +245,63 @@ export async function fetchWebPageMarkdown(rawUrl: string): Promise<{
   content: string;
   truncated: boolean;
 }> {
-  let currentUrl = await assertSafeExternalUrl(rawUrl);
+  let target = await resolveSafeExternalTarget(rawUrl);
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    const res = await fetch(currentUrl.toString(), {
-      method: 'GET',
-      redirect: 'manual',
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; GeminiOfficePlugins/1.0)',
-        Accept: 'text/html,text/markdown,text/plain,application/json;q=0.9,*/*;q=0.5',
+    const pinnedAgent = new UndiciAgent({
+      connect: {
+        lookup: (_hostname, options, cb) => {
+          if (typeof options === 'function') {
+            (options as (err: NodeJS.ErrnoException | null, addr: string, fam: number) => void)(
+              null,
+              target.pinnedAddress,
+              target.pinnedFamily,
+            );
+            return;
+          }
+          if (options && typeof options === 'object' && options.all) {
+            cb(
+              null,
+              [{ address: target.pinnedAddress, family: target.pinnedFamily }] as unknown as string,
+              target.pinnedFamily,
+            );
+            return;
+          }
+          cb(null, target.pinnedAddress, target.pinnedFamily);
+        },
       },
     });
 
+    let res: Response;
+    try {
+      res = await fetch(target.url.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; GeminiOfficePlugins/1.0)',
+          Accept: 'text/html,text/markdown,text/plain,application/json;q=0.9,*/*;q=0.5',
+        },
+        dispatcher: pinnedAgent,
+      } as unknown as RequestInit);
+    } catch (err) {
+      await pinnedAgent.close().catch(() => undefined);
+      throw err;
+    }
+
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get('location');
+      await res.body?.cancel().catch(() => undefined);
+      await pinnedAgent.close().catch(() => undefined);
       if (!loc) throw new Error(`重定向缺少 Location 头 (${res.status})`);
       if (hop === MAX_REDIRECTS) throw new Error('重定向次数超过上限');
-      currentUrl = await assertSafeExternalUrl(new URL(loc, currentUrl).toString());
+      target = await resolveSafeExternalTarget(new URL(loc, target.url).toString());
       continue;
     }
 
     if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      await pinnedAgent.close().catch(() => undefined);
       throw new Error(`抓取网页失败 (${res.status} ${res.statusText})`);
     }
 
@@ -188,20 +311,24 @@ export async function fetchWebPageMarkdown(rawUrl: string): Promise<{
     let totalBytes = 0;
     let bodyTruncated = false;
 
-    if (reader) {
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (value) {
-          totalBytes += value.byteLength;
-          if (totalBytes > MAX_FETCH_BYTES) {
-            bodyTruncated = true;
-            await reader.cancel().catch(() => undefined);
-            break;
+    try {
+      if (reader) {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value) {
+            totalBytes += value.byteLength;
+            if (totalBytes > MAX_FETCH_BYTES) {
+              bodyTruncated = true;
+              await reader.cancel().catch(() => undefined);
+              break;
+            }
+            chunks.push(value);
           }
-          chunks.push(value);
         }
       }
+    } finally {
+      await pinnedAgent.close().catch(() => undefined);
     }
 
     const rawText = Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
@@ -216,7 +343,7 @@ export async function fetchWebPageMarkdown(rawUrl: string): Promise<{
     const truncated = bodyTruncated || content.length > MAX_FETCH_CHARS;
     return {
       url: rawUrl,
-      finalUrl: currentUrl.toString(),
+      finalUrl: target.url.toString(),
       title,
       contentType,
       content: content.length > MAX_FETCH_CHARS ? content.slice(0, MAX_FETCH_CHARS) : content,

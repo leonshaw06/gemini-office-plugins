@@ -38,6 +38,8 @@ namespace GeminiOfficeBubble
         public long UpdatedAt = 0;
         public long GestureId = 0;
         public string Reason = "";
+        public string ClientId = "";
+        public string DocId = "";
     }
 
     public static class Logger
@@ -2032,6 +2034,7 @@ namespace GeminiOfficeBubble
             public int PageW;
             public int PageH;
             public string FileName;
+            public string FilePath;
             public NativeMethods.RECT AvRect;
             public int ApL;
             public int ApT;
@@ -2085,6 +2088,7 @@ namespace GeminiOfficeBubble
             object pg = null;
             object sz = null;
             object ap = null;
+            object js = null;
             try
             {
                 app = Activator.CreateInstance(appType);
@@ -2102,6 +2106,29 @@ namespace GeminiOfficeBubble
 
                 try { snap.FileName = Convert.ToString(InvokeComMethod(pd, "GetFileName")) ?? ""; }
                 catch { snap.FileName = ""; }
+
+                try
+                {
+                    js = InvokeComMethod(pd, "GetJSObject");
+                    if (js != null)
+                    {
+                        string diPath = Convert.ToString(GetComProp(js, "path")) ?? "";
+                        string winPath = ConvertAcrobatDiPathToWindows(diPath);
+                        if (!string.IsNullOrEmpty(winPath) && File.Exists(winPath))
+                        {
+                            snap.FilePath = winPath;
+                            if (!string.IsNullOrEmpty(snap.FileName))
+                            {
+                                lock (_pdfFilePathByNameCache)
+                                {
+                                    if (_pdfFilePathByNameCache.Count > 64) _pdfFilePathByNameCache.Clear();
+                                    _pdfFilePathByNameCache[snap.FileName.Trim()] = winPath;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
 
                 sz = InvokeComMethod(pg, "GetSize");
                 if (sz == null) return false;
@@ -2169,6 +2196,7 @@ namespace GeminiOfficeBubble
             }
             finally
             {
+                ReleaseComObjectSafe(js);
                 ReleaseComObjectSafe(ap);
                 ReleaseComObjectSafe(sz);
                 ReleaseComObjectSafe(pg);
@@ -2183,15 +2211,19 @@ namespace GeminiOfficeBubble
             AcrobatViewportSnapshot vp,
             int clickCount,
             out string capturedText,
-            out NativeMethods.RECT selScreenRect)
+            out NativeMethods.RECT selScreenRect,
+            out string resolvedFilePath)
         {
             capturedText = "";
             selScreenRect = default(NativeMethods.RECT);
+            resolvedFilePath = vp.FilePath ?? "";
             if (vp.OutOfPage) return true;
 
             try
             {
-                string fastPath = ResolvePdfFilePathFast(vp.FileName);
+                string fastPath = !string.IsNullOrEmpty(vp.FilePath)
+                    ? vp.FilePath
+                    : ResolvePdfFilePathFast(vp.FileName);
                 Dictionary<string, object> reqBody = new Dictionary<string, object>();
                 if (!string.IsNullOrEmpty(fastPath)) reqBody["filePath"] = fastPath;
                 if (!string.IsNullOrEmpty(vp.FileName)) reqBody["fileName"] = vp.FileName;
@@ -2244,6 +2276,16 @@ namespace GeminiOfficeBubble
                 if (dict.TryGetValue("text", out txtVal) && txtVal != null)
                 {
                     capturedText = Convert.ToString(txtVal).Trim();
+                }
+
+                object fpVal;
+                if (dict.TryGetValue("filePath", out fpVal) && fpVal != null)
+                {
+                    string fpStr = Convert.ToString(fpVal).Trim();
+                    if (!string.IsNullOrEmpty(fpStr))
+                    {
+                        resolvedFilePath = fpStr;
+                    }
                 }
 
                 object rectVal;
@@ -2365,7 +2407,7 @@ namespace GeminiOfficeBubble
             return "1";
         }
 
-        private void PostPdfSelectionState(bool hasSelection, string source, string label, string text, long gestureId)
+        private void PostPdfSelectionState(bool hasSelection, string source, string label, string text, long gestureId, string docId)
         {
             try
             {
@@ -2374,6 +2416,10 @@ namespace GeminiOfficeBubble
                 payload["hasSelection"] = hasSelection;
                 payload["gestureId"] = gestureId;
                 payload["reason"] = "probe";
+                if (!string.IsNullOrEmpty(docId))
+                {
+                    payload["docId"] = docId;
+                }
                 if (hasSelection)
                 {
                     payload["kind"] = "text";
@@ -2423,12 +2469,14 @@ namespace GeminiOfficeBubble
             // 1. Primary: read-only AVPageView viewport transform + out-of-process PyMuPDF extraction.
             // Never calls PDDoc.CreateTextSelect / PDTextSelect.Destroy (keeps Acrobat's blue highlight!)
             // and never sends Ctrl+C (keeps Acrobat's built-in dark Quick Action toolbar!).
+            string resolvedPdfPath = "";
             AcrobatViewportSnapshot vp;
             bool viewportOk = TryReadAcrobatViewportViaCom(acroHwnd, pageViewHwnd, startPt, endPt, out vp);
             if (viewportOk)
             {
                 pageStr = vp.PageNum1.ToString();
-                bool hubOk = TryExtractPdfSelectionViaHub(vp, clickCount, out captured, out selScreenRect);
+                resolvedPdfPath = vp.FilePath ?? "";
+                bool hubOk = TryExtractPdfSelectionViaHub(vp, clickCount, out captured, out selScreenRect, out resolvedPdfPath);
                 if (!hubOk)
                 {
                     // Non-intrusive UIA fallback only (never send Ctrl+C when Acrobat is running)
@@ -2456,7 +2504,7 @@ namespace GeminiOfficeBubble
                     "PDF selection empty (gestureId={0}, method={1}, seqChanged={2}, elapsedMs={3})",
                     gestureId, method, seqChanged, _clock.ElapsedMilliseconds - startTick
                 ));
-                PostPdfSelectionState(false, "", "", "", gestureId);
+                PostPdfSelectionState(false, "", "", "", gestureId, resolvedPdfPath);
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
                     if (_pendingGestureId == gestureId) ClearPendingGesture();
@@ -2468,6 +2516,10 @@ namespace GeminiOfficeBubble
             {
                 string fileName;
                 pageStr = FetchAcrobatActivePage(acroHwnd, out fileName);
+                if (string.IsNullOrEmpty(resolvedPdfPath) && !string.IsNullOrEmpty(fileName))
+                {
+                    resolvedPdfPath = ResolvePdfFilePathFast(fileName);
+                }
             }
             if (_shuttingDown || Interlocked.Read(ref _pendingGestureId) != gestureId) return;
 
@@ -2493,7 +2545,7 @@ namespace GeminiOfficeBubble
             ));
             string source = "pdf:page:" + pageStr;
             string label = "第 " + pageStr + " 页";
-            PostPdfSelectionState(true, source, label, captured, gestureId);
+            PostPdfSelectionState(true, source, label, captured, gestureId, resolvedPdfPath);
         }
 
         private void HandleMouseEvent(int msg, NativeMethods.POINT pt, long tick)
@@ -3266,8 +3318,11 @@ namespace GeminiOfficeBubble
             }
         }
 
+        private long _bubbleShowSeq = 0;
+
         private void ShowCompactAt(NativeMethods.POINT anchorPx, int minY, int maxY, uint officePid, IntPtr officeHwnd, string host, GestureTrigger trigger, SelectionState snap)
         {
+            long showSeq = Interlocked.Increment(ref _bubbleShowSeq);
             _shownAnchorPx = anchorPx;
             _shownMinY = minY;
             _shownMaxY = maxY;
@@ -3275,12 +3330,14 @@ namespace GeminiOfficeBubble
             _shownOfficeHwnd = officeHwnd;
             _shownHost = host;
             _shownTrigger = trigger;
-            NativeMethods.RECT resolvedRect;
-            _shownShapeRectValid = TryResolveVisualShapeRect(snap, anchorPx, officeHwnd, out resolvedRect);
-            if (!_shownShapeRectValid &&
+            NativeMethods.RECT resolvedRect = default(NativeMethods.RECT);
+            _shownShapeRectValid = false;
+            bool isVisualSelection = snap != null && string.Equals(snap.Kind, "visual", StringComparison.OrdinalIgnoreCase);
+
+            // Use cached Word visual rect immediately; resolve live out-of-process COM shape bounds
+            // on a background STA thread so the WPF UI thread (hosting WH_MOUSE_LL) never freezes!
+            if (isVisualSelection &&
                 string.Equals(host, "word", StringComparison.OrdinalIgnoreCase) &&
-                snap != null &&
-                string.Equals(snap.Kind, "visual", StringComparison.OrdinalIgnoreCase) &&
                 _lastWordVisualRectValid &&
                 _lastWordVisualPid == officePid &&
                 string.Equals(_lastWordVisualSource, snap.Source ?? "", StringComparison.OrdinalIgnoreCase))
@@ -3292,17 +3349,44 @@ namespace GeminiOfficeBubble
                     _shownShapeRectValid = true;
                 }
             }
-            else if (_shownShapeRectValid &&
-                     string.Equals(host, "word", StringComparison.OrdinalIgnoreCase) &&
-                     snap != null &&
-                     string.Equals(snap.Kind, "visual", StringComparison.OrdinalIgnoreCase))
-            {
-                _lastWordVisualRectValid = true;
-                _lastWordVisualRect = resolvedRect;
-                _lastWordVisualSource = snap.Source ?? "";
-                _lastWordVisualPid = officePid;
-            }
             _shownShapeRect = resolvedRect;
+
+            if (isVisualSelection)
+            {
+                SelectionState bgSnap = CloneSelection(snap);
+                Thread resolveThread = new Thread(new ThreadStart(delegate
+                {
+                    if (_shuttingDown || Interlocked.Read(ref _bubbleShowSeq) != showSeq) return;
+                    NativeMethods.RECT asyncRect;
+                    bool ok = false;
+                    try
+                    {
+                        ok = TryResolveVisualShapeRect(bgSnap, anchorPx, officeHwnd, out asyncRect);
+                    }
+                    catch
+                    {
+                        asyncRect = default(NativeMethods.RECT);
+                    }
+                    if (!ok || _shuttingDown || Interlocked.Read(ref _bubbleShowSeq) != showSeq) return;
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (_shuttingDown || !_isCompactShown || Interlocked.Read(ref _bubbleShowSeq) != showSeq) return;
+                        _shownShapeRect = asyncRect;
+                        _shownShapeRectValid = true;
+                        if (string.Equals(host, "word", StringComparison.OrdinalIgnoreCase))
+                        {
+                            _lastWordVisualRectValid = true;
+                            _lastWordVisualRect = asyncRect;
+                            _lastWordVisualSource = bgSnap.Source ?? "";
+                            _lastWordVisualPid = officePid;
+                        }
+                        PositionSmart(false, true);
+                    }));
+                }));
+                resolveThread.IsBackground = true;
+                resolveThread.SetApartmentState(ApartmentState.STA);
+                resolveThread.Start();
+            }
             _shownPdfSelectionRectValid = false;
             _shownPdfSelectionRect = default(NativeMethods.RECT);
             if (string.Equals(host, "pdf", StringComparison.OrdinalIgnoreCase))
@@ -3367,6 +3451,10 @@ namespace GeminiOfficeBubble
             copy.BoundsWidthPt = src.BoundsWidthPt;
             copy.BoundsHeightPt = src.BoundsHeightPt;
             copy.UpdatedAt = src.UpdatedAt;
+            copy.GestureId = src.GestureId;
+            copy.Reason = src.Reason;
+            copy.ClientId = src.ClientId;
+            copy.DocId = src.DocId;
             return copy;
         }
 
@@ -3574,11 +3662,19 @@ namespace GeminiOfficeBubble
             }
 
             string host = _askHost;
+            uint officePid = _shownOfficePid;
+            IntPtr officeHwnd = _shownOfficeHwnd;
+            GestureTrigger trigger = _shownTrigger;
             SelectionState snap = _expandedSelection;
             HideBubble(true);
 
             ThreadPool.QueueUserWorkItem(delegate
             {
+                if (trigger == GestureTrigger.RightClick)
+                {
+                    DismissOfficeContextMenus(officePid, officeHwnd);
+                    Thread.Sleep(25);
+                }
                 PostBubbleAction("ask", host, prompt, snap);
             });
         }
@@ -3592,11 +3688,19 @@ namespace GeminiOfficeBubble
             }
 
             string host = _askHost;
+            uint officePid = _shownOfficePid;
+            IntPtr officeHwnd = _shownOfficeHwnd;
+            GestureTrigger trigger = _shownTrigger;
             SelectionState snap = _expandedSelection;
             HideBubble(true);
 
             ThreadPool.QueueUserWorkItem(delegate
             {
+                if (trigger == GestureTrigger.RightClick)
+                {
+                    DismissOfficeContextMenus(officePid, officeHwnd);
+                    Thread.Sleep(25);
+                }
                 PostBubbleAction("comment", host, comment, snap);
             });
         }
@@ -3608,6 +3712,7 @@ namespace GeminiOfficeBubble
 
         private void HideBubble(bool restoreOfficeFocus, bool keepPendingGesture)
         {
+            Interlocked.Increment(ref _bubbleShowSeq);
             _antiOverlapTimer.Stop();
             _watchTimer.Stop();
             if (!keepPendingGesture)
@@ -4622,6 +4727,8 @@ namespace GeminiOfficeBubble
                 if (dict.TryGetValue("updatedAt", out v) && v != null) state.UpdatedAt = Convert.ToInt64(v);
                 if (dict.TryGetValue("gestureId", out v) && v != null) state.GestureId = Convert.ToInt64(v);
                 if (dict.TryGetValue("reason", out v) && v != null) state.Reason = Convert.ToString(v);
+                if (dict.TryGetValue("clientId", out v) && v != null) state.ClientId = Convert.ToString(v);
+                if (dict.TryGetValue("docId", out v) && v != null) state.DocId = Convert.ToString(v);
 
                 lock (_selLock)
                 {
@@ -4786,6 +4893,17 @@ namespace GeminiOfficeBubble
                 payload["action"] = action;
                 if (!string.IsNullOrEmpty(host)) payload["host"] = host;
                 if (!string.IsNullOrEmpty(prompt)) payload["prompt"] = prompt;
+                if (selection != null)
+                {
+                    if (!string.IsNullOrEmpty(selection.ClientId))
+                    {
+                        payload["targetClientId"] = selection.ClientId;
+                    }
+                    if (!string.IsNullOrEmpty(selection.DocId))
+                    {
+                        payload["targetDocId"] = selection.DocId;
+                    }
+                }
                 if (selection != null && selection.HasSelection && !string.IsNullOrEmpty(selection.Text))
                 {
                     Dictionary<string, object> sel = new Dictionary<string, object>();

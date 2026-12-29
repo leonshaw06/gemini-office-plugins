@@ -209,6 +209,7 @@ type PptUndoSnapshot = (
   | {
       kind: 'crop-com';
       slideIndex: number;
+      slideId?: string;
       shapeId: string;
       shapeName?: string;
       fileName?: string;
@@ -228,6 +229,7 @@ type PptUndoSnapshot = (
   | {
       kind: 'notes-com';
       slideIndex: number;
+      slideId?: string;
       fileName?: string;
       previousNotes: string;
       label: string;
@@ -235,6 +237,7 @@ type PptUndoSnapshot = (
   | {
       kind: 'zorder-com';
       slideIndex: number;
+      slideId?: string;
       shapeId: string;
       shapeName?: string;
       fileName?: string;
@@ -1810,6 +1813,26 @@ export class PowerPointHostAdapter implements HostAdapter {
     return { ok: res.ok, message: res.message };
   }
 
+  private async resolveCurrentSlideIndexById(
+    slideId: string | undefined,
+    fallbackIndex: number,
+  ): Promise<number | null> {
+    if (!slideId || typeof PowerPoint === 'undefined' || !PowerPoint?.run) {
+      return fallbackIndex;
+    }
+    try {
+      return await PowerPoint.run(async (context) => {
+        const slides = context.presentation.slides;
+        slides.load('items/id');
+        await context.sync();
+        const found = slides.items.findIndex((s) => s.id === slideId);
+        return found >= 0 ? found + 1 : null;
+      });
+    } catch {
+      return fallbackIndex;
+    }
+  }
+
   private async undoEntryAtIndex(
     idx: number,
   ): Promise<{ ok: boolean; message: string; unsupported?: boolean }> {
@@ -1822,9 +1845,23 @@ export class PowerPointHostAdapter implements HostAdapter {
         message: `无法自动撤销「${snap.label}」：${snap.reason}`,
       };
     }
+    const curDocId = getCurrentPptDocIdentity();
+    if (snap.docId && curDocId && snap.docId !== curDocId) {
+      return {
+        ok: false,
+        message: `检测到撤销冲突：当前演示文稿已切换（期望 ${snap.docId}，当前 ${curDocId}），已保留撤销栈未覆盖。`,
+      };
+    }
     if (snap.kind === 'crop-com') {
+      const curIdx = await this.resolveCurrentSlideIndexById(snap.slideId, snap.slideIndex);
+      if (curIdx === null) {
+        return {
+          ok: false,
+          message: `回退裁剪失败：原幻灯片（ID: ${snap.slideId}）已不存在，已保留撤销栈`,
+        };
+      }
       const res = await cropPptImageComApi({
-        slideIndex: snap.slideIndex,
+        slideIndex: curIdx,
         shapeId: snap.shapeId,
         shapeName: snap.shapeName,
         fileName: snap.fileName,
@@ -1840,8 +1877,15 @@ export class PowerPointHostAdapter implements HostAdapter {
       return { ok: true, message: `已回退 ${snap.label}` };
     }
     if (snap.kind === 'notes-com') {
+      const curIdx = await this.resolveCurrentSlideIndexById(snap.slideId, snap.slideIndex);
+      if (curIdx === null) {
+        return {
+          ok: false,
+          message: `回退演讲备注失败：原幻灯片（ID: ${snap.slideId}）已不存在，已保留撤销栈`,
+        };
+      }
       const res = await setPptNotesComApi({
-        slideIndex: snap.slideIndex,
+        slideIndex: curIdx,
         fileName: snap.fileName,
         notes: snap.previousNotes,
         mode: 'replace',
@@ -1856,8 +1900,15 @@ export class PowerPointHostAdapter implements HostAdapter {
       return { ok: true, message: `已回退 ${snap.label}` };
     }
     if (snap.kind === 'zorder-com') {
+      const curIdx = await this.resolveCurrentSlideIndexById(snap.slideId, snap.slideIndex);
+      if (curIdx === null) {
+        return {
+          ok: false,
+          message: `回退图层顺序失败：原幻灯片（ID: ${snap.slideId}）已不存在，已保留撤销栈`,
+        };
+      }
       const res = await setPptShapeZOrderComApi({
-        slideIndex: snap.slideIndex,
+        slideIndex: curIdx,
         shapeId: snap.shapeId,
         shapeName: snap.shapeName,
         fileName: snap.fileName,
@@ -1875,8 +1926,27 @@ export class PowerPointHostAdapter implements HostAdapter {
     try {
       const outcome = await PowerPoint.run(async (context) => {
         if (snap.kind === 'added-shape') {
-          const slide = context.presentation.slides.getItem(snap.slideId);
-          const shape = slide.shapes.getItem(snap.shapeId);
+          const slides = context.presentation.slides;
+          slides.load('items/id');
+          await context.sync();
+          const slide = slides.items.find((s) => s.id === snap.slideId);
+          if (!slide) {
+            return {
+              ok: false as const,
+              message: `回退新增形状失败：目标幻灯片（ID: ${snap.slideId}）已不存在`,
+            };
+          }
+          slide.shapes.load('items/id');
+          await context.sync();
+          const shape = Array.isArray(slide.shapes.items)
+            ? slide.shapes.items.find((sh) => sh.id === snap.shapeId)
+            : undefined;
+          if (!shape) {
+            return {
+              ok: false as const,
+              message: `回退新增形状失败：形状「${snap.shapeName}」（ID: ${snap.shapeId}）已不存在`,
+            };
+          }
           if (typeof shape.delete !== 'function') {
             return {
               ok: false as const,
@@ -1889,8 +1959,18 @@ export class PowerPointHostAdapter implements HostAdapter {
           return { ok: true as const };
         }
         if (snap.kind === 'added-slides') {
-          for (const sid of snap.slideIds) {
-            const slide = context.presentation.slides.getItem(sid);
+          const slides = context.presentation.slides;
+          slides.load('items/id');
+          await context.sync();
+          const byId = new Map(slides.items.map((s) => [s.id, s]));
+          const targets = snap.slideIds.map((sid) => byId.get(sid)).filter(Boolean) as PowerPoint.Slide[];
+          if (targets.length === 0) {
+            return {
+              ok: false as const,
+              message: '回退新增幻灯片失败：目标幻灯片已全部不存在',
+            };
+          }
+          for (const slide of targets) {
             if (typeof slide.delete !== 'function') {
               return {
                 ok: false as const,
@@ -1904,8 +1984,27 @@ export class PowerPointHostAdapter implements HostAdapter {
           return { ok: true as const };
         }
         if (snap.kind === 'transform') {
-          const slide = context.presentation.slides.getItem(snap.slideId);
-          const shape = slide.shapes.getItem(snap.shapeId);
+          const slides = context.presentation.slides;
+          slides.load('items/id');
+          await context.sync();
+          const slide = slides.items.find((s) => s.id === snap.slideId);
+          if (!slide) {
+            return {
+              ok: false as const,
+              message: `回退位置/尺寸失败：目标幻灯片（ID: ${snap.slideId}）已不存在`,
+            };
+          }
+          slide.shapes.load('items/id');
+          await context.sync();
+          const shape = Array.isArray(slide.shapes.items)
+            ? slide.shapes.items.find((sh) => sh.id === snap.shapeId)
+            : undefined;
+          if (!shape) {
+            return {
+              ok: false as const,
+              message: `回退位置/尺寸失败：目标形状（ID: ${snap.shapeId}）已不存在`,
+            };
+          }
           shape.left = snap.previousLeft;
           shape.top = snap.previousTop;
           shape.width = snap.previousWidth;
@@ -2015,14 +2114,33 @@ export class PowerPointHostAdapter implements HostAdapter {
           return { ok: true as const };
         }
 
+        let restoredCount = 0;
+        let failedCount = 0;
+        const slides = context.presentation.slides;
+        slides.load('items/id');
+        await context.sync();
+        const slideMap = new Map(slides.items.map((s) => [s.id, s]));
         for (const item of snap.items) {
+          const slide = slideMap.get(item.slideId);
+          if (!slide) {
+            failedCount += 1;
+            continue;
+          }
           try {
-            const slide = context.presentation.slides.getItem(item.slideId);
             const shape = resolveShapeByPath(slide, item.shapeId, item.groupPath);
             let font: PowerPoint.ShapeFont;
             if (item.cell) {
-              if (!supportsPptApi('1.9')) continue;
+              if (!supportsPptApi('1.9')) {
+                failedCount += 1;
+                continue;
+              }
               const cell = shape.getTable().getCellOrNullObject(item.cell.row, item.cell.col);
+              cell.load('isNullObject');
+              await context.sync();
+              if (cell.isNullObject) {
+                failedCount += 1;
+                continue;
+              }
               font = cell.font;
             } else {
               font = shape.textFrame.textRange.font;
@@ -2032,18 +2150,32 @@ export class PowerPointHostAdapter implements HostAdapter {
             if (typeof item.bold === 'boolean') font.bold = item.bold;
             if (typeof item.italic === 'boolean') font.italic = item.italic;
             if (item.fontColor) font.color = item.fontColor;
+            await context.sync();
+            restoredCount += 1;
           } catch {
-            // Skip shapes/cells that may have been deleted since the batch change
+            failedCount += 1;
           }
         }
-        await context.sync();
+        if (snap.items.length > 0 && restoredCount === 0) {
+          return {
+            ok: false as const,
+            message: `回退批量字体失败：原 ${snap.items.length} 个目标均已不存在或无法恢复，已保留撤销栈`,
+          };
+        }
+        if (failedCount > 0) {
+          return {
+            ok: true as const,
+            partialNote: `（成功恢复 ${restoredCount}/${snap.items.length} 项，${failedCount} 项已失效跳过）`,
+          };
+        }
         return { ok: true as const };
       });
       if (!outcome.ok) {
         return { ok: false, unsupported: outcome.unsupported, message: outcome.message };
       }
       this.undoStack.splice(idx, 1);
-      return { ok: true, message: `已回退 ${snap.label}` };
+      const partialNote = 'partialNote' in outcome && outcome.partialNote ? outcome.partialNote : '';
+      return { ok: true, message: `已回退 ${snap.label}${partialNote}` };
     } catch (err) {
       return {
         ok: false,
@@ -2691,6 +2823,7 @@ export class PowerPointHostAdapter implements HostAdapter {
         return { ok: false, error: `无效的 slideIndex=${String(a.slideIndex)}，必须为 >= 1 的正整数` };
       }
     }
+
     return { ok: true };
   }
 
@@ -2766,6 +2899,9 @@ export class PowerPointHostAdapter implements HostAdapter {
         targetId: `${docKey}::${resolved.slideId}${reqShapeId ? `::${reqShapeId}` : ''}`,
         version: `${resolved.slideIndex}:${resolved.slideId}`,
         label: `第 ${resolved.slideIndex} 页 (${resolved.slideId})`,
+        ...(reqIdx === undefined && !a.insertAsNewSlide
+          ? { frozenArgs: { slideIndex: resolved.slideIndex } }
+          : {}),
         meta: {
           kind: 'slide',
           docKey,
@@ -2841,6 +2977,34 @@ export class PowerPointHostAdapter implements HostAdapter {
             return {
               ok: false as const,
               reason: `审批期间幻灯片顺序已变化（第 ${item.slideIndex} 页原为 ${item.slideId}，当前为 ${cur ? cur.id : '不存在'}）`,
+            };
+          }
+        }
+        return { ok: true as const };
+      });
+    }
+
+    if (meta.kind === 'deck') {
+      const expectedTotal = typeof meta.totalSlides === 'number' ? meta.totalSlides : undefined;
+      const afterIdx = typeof meta.afterSlideIndex === 'number' ? meta.afterSlideIndex : undefined;
+      const anchorSlideId =
+        typeof meta.anchorSlideId === 'string' && meta.anchorSlideId ? meta.anchorSlideId : undefined;
+      return PowerPoint.run(async (context) => {
+        const slides = context.presentation.slides;
+        slides.load('items/id');
+        await context.sync();
+        if (expectedTotal !== undefined && slides.items.length !== expectedTotal) {
+          return {
+            ok: false as const,
+            reason: `审批期间幻灯片总数已变化（原 ${expectedTotal} 页，现 ${slides.items.length} 页），已暂停插入`,
+          };
+        }
+        if (anchorSlideId && afterIdx !== undefined && afterIdx >= 1) {
+          const cur = slides.items[afterIdx - 1];
+          if (!cur || cur.id !== anchorSlideId) {
+            return {
+              ok: false as const,
+              reason: `审批期间插入锚点第 ${afterIdx} 页已变化（原 ID=${anchorSlideId}，当前为 ${cur ? cur.id : '不存在'}）`,
             };
           }
         }
@@ -2946,19 +3110,19 @@ export class PowerPointHostAdapter implements HostAdapter {
         case 'ppt_delete_slide':
           return await this.execDeleteSlide(call, turnId);
         case 'ppt_insert_image':
-          return await this.execInsertImage(call, execContext);
+          return await this.execInsertImage(call, execContext, turnId);
         case 'ppt_crop_image':
-          return await this.execCropImage(call);
+          return await this.execCropImage(call, turnId);
         case 'ppt_render_slide':
           return await this.execRenderSlide(call);
         case 'ppt_read_notes':
           return await this.execReadNotes(call);
         case 'ppt_set_notes':
-          return await this.execSetNotes(call);
+          return await this.execSetNotes(call, turnId);
         case 'ppt_move_resize_shape':
-          return await this.execMoveResizeShape(call);
+          return await this.execMoveResizeShape(call, turnId);
         case 'ppt_insert_diagram':
-          return await this.execInsertDiagram(call, execContext);
+          return await this.execInsertDiagram(call, execContext, turnId);
         default:
           return {
             callId: call.id,
@@ -3943,6 +4107,7 @@ export class PowerPointHostAdapter implements HostAdapter {
   private async execInsertImage(
     call: ToolCallRequest,
     execContext?: ToolExecutionContext,
+    turnId?: string,
   ): Promise<ToolCallResult> {
     const requestedImageId =
       typeof call.args.imageId === 'string' && call.args.imageId.trim()
@@ -4023,7 +4188,7 @@ export class PowerPointHostAdapter implements HostAdapter {
           : `向第 ${placed.slideIndex} 页插入图片`,
         reason: '插入的图片不可由插件自动移除，请手工删除或使用 PowerPoint 原生 Ctrl+Z',
       },
-      execContext?.turnId,
+      turnId ?? execContext?.turnId,
     );
 
     return {
@@ -4165,7 +4330,7 @@ export class PowerPointHostAdapter implements HostAdapter {
     };
   }
 
-  private async execSetNotes(call: ToolCallRequest): Promise<ToolCallResult> {
+  private async execSetNotes(call: ToolCallRequest, turnId?: string): Promise<ToolCallResult> {
     if (typeof call.args.notes !== 'string') {
       return { callId: call.id, name: call.name, ok: false, error: 'notes 必须是字符串' };
     }
@@ -4187,14 +4352,31 @@ export class PowerPointHostAdapter implements HostAdapter {
       };
     }
     const idx = res.slideIndex || slideIndex || 1;
+    let resolvedSlideId: string | undefined;
+    if (typeof PowerPoint !== 'undefined' && PowerPoint?.run) {
+      try {
+        resolvedSlideId = await PowerPoint.run(async (context) => {
+          const slides = context.presentation.slides;
+          slides.load('items/id');
+          await context.sync();
+          return slides.items[idx - 1]?.id;
+        });
+      } catch {
+        // ignore if PowerPoint API unavailable
+      }
+    }
     if (typeof res.previousNotes === 'string') {
-      this.pushUndo({
-        kind: 'notes-com',
-        slideIndex: idx,
-        fileName,
-        previousNotes: res.previousNotes,
-        label: `第 ${idx} 页演讲备注`,
-      });
+      this.pushUndo(
+        {
+          kind: 'notes-com',
+          slideIndex: idx,
+          slideId: resolvedSlideId,
+          fileName,
+          previousNotes: res.previousNotes,
+          label: `第 ${idx} 页演讲备注`,
+        },
+        turnId,
+      );
     }
     const finalNotes = res.notes ?? call.args.notes;
     return {
@@ -4212,7 +4394,10 @@ export class PowerPointHostAdapter implements HostAdapter {
     };
   }
 
-  private async execMoveResizeShape(call: ToolCallRequest): Promise<ToolCallResult> {
+  private async execMoveResizeShape(
+    call: ToolCallRequest,
+    turnId?: string,
+  ): Promise<ToolCallResult> {
     const shapeId = String(call.args.shapeId || '').trim();
     if (!shapeId) {
       return { callId: call.id, name: call.name, ok: false, error: '缺少必填参数 shapeId' };
@@ -4315,22 +4500,37 @@ export class PowerPointHostAdapter implements HostAdapter {
 
       await context.sync();
       if (geometryChanged) {
-        this.pushUndo({
-          kind: 'transform',
-          slideId: targetSlideId,
-          shapeId: shape.id,
-          previousLeft: prev.left,
-          previousTop: prev.top,
-          previousWidth: prev.width,
-          previousHeight: prev.height,
-          label: `第 ${resolvedSlideIndex ?? 1} 页形状位置/尺寸 (${shape.name || shape.id})`,
-        });
+        this.pushUndo(
+          {
+            kind: 'transform',
+            slideId: targetSlideId,
+            shapeId: shape.id,
+            previousLeft: prev.left,
+            previousTop: prev.top,
+            previousWidth: prev.width,
+            previousHeight: prev.height,
+            label: `第 ${resolvedSlideIndex ?? 1} 页形状位置/尺寸 (${shape.name || shape.id})`,
+          },
+          turnId,
+        );
+      }
+      if (zOrderApplied && zOrderMethod === 'office-js' && validZOrder) {
+        this.pushUndo(
+          {
+            kind: 'non-restorable',
+            opName: 'ppt_move_resize_shape',
+            label: `第 ${resolvedSlideIndex ?? 1} 页形状层级 ${validZOrder} (${shape.name || shape.id})`,
+            reason: 'Office.js 调整图层顺序不可由插件自动恢复，请使用 PowerPoint 原生 Ctrl+Z',
+          },
+          turnId,
+        );
       }
       shape.load('left,top,width,height');
       await context.sync();
 
       return {
         slideIndex: resolvedSlideIndex ?? 1,
+        slideId: targetSlideId,
         shapeId: shape.id,
         shapeName: shape.name,
         previous: prev,
@@ -4369,15 +4569,19 @@ export class PowerPointHostAdapter implements HostAdapter {
           comRes.previousZOrderPosition >= 1 &&
           comRes.previousZOrderPosition !== comRes.currentZOrderPosition
         ) {
-          this.pushUndo({
-            kind: 'zorder-com',
-            slideIndex: out.slideIndex,
-            shapeId: out.shapeId,
-            shapeName: out.shapeName,
-            fileName,
-            previousZOrderPosition: comRes.previousZOrderPosition,
-            label: `第 ${out.slideIndex} 页形状层级 (${out.shapeName || out.shapeId})`,
-          });
+          this.pushUndo(
+            {
+              kind: 'zorder-com',
+              slideIndex: out.slideIndex,
+              slideId: out.slideId,
+              shapeId: out.shapeId,
+              shapeName: out.shapeName,
+              fileName,
+              previousZOrderPosition: comRes.previousZOrderPosition,
+              label: `第 ${out.slideIndex} 页形状层级 (${out.shapeName || out.shapeId})`,
+            },
+            turnId,
+          );
         }
       } else {
         out.zOrderNote = `Office.js (<1.8) 不支持且 COM 调整失败：${comRes.error || '未知错误'}`;
@@ -4415,6 +4619,7 @@ export class PowerPointHostAdapter implements HostAdapter {
   private async execInsertDiagram(
     call: ToolCallRequest,
     execContext?: ToolExecutionContext,
+    turnId?: string,
   ): Promise<ToolCallResult> {
     const code = String(call.args.code || '').trim();
     if (!code) {
@@ -4455,7 +4660,7 @@ export class PowerPointHostAdapter implements HostAdapter {
         label: `向第 ${placed.slideIndex} 页插入 ${format.toUpperCase()} 图表`,
         reason: '插入的图表图片不可由插件自动移除，请手工删除或使用 PowerPoint 原生 Ctrl+Z',
       },
-      execContext?.turnId,
+      turnId ?? execContext?.turnId,
     );
 
     return {
@@ -4473,7 +4678,7 @@ export class PowerPointHostAdapter implements HostAdapter {
     };
   }
 
-  private async execCropImage(call: ToolCallRequest): Promise<ToolCallResult> {
+  private async execCropImage(call: ToolCallRequest, turnId?: string): Promise<ToolCallResult> {
     const requestedSlideIdx =
       call.args.slideIndex !== undefined ? Math.floor(Number(call.args.slideIndex)) : undefined;
     const requestedShapeId =
@@ -4704,15 +4909,19 @@ export class PowerPointHostAdapter implements HostAdapter {
     });
 
     if (comRes.ok && comRes.previousCrop) {
-      this.pushUndo({
-        kind: 'crop-com',
-        slideIndex: targetInfo.slideIndex,
-        shapeId: comRes.shapeId || targetInfo.shapeId,
-        shapeName: comRes.shapeName || targetInfo.shapeName,
-        fileName,
-        previousCrop: comRes.previousCrop,
-        label: `裁剪第 ${targetInfo.slideIndex} 页图片 (${targetInfo.shapeName || targetInfo.shapeId})`,
-      });
+      this.pushUndo(
+        {
+          kind: 'crop-com',
+          slideIndex: targetInfo.slideIndex,
+          slideId: targetInfo.slideId,
+          shapeId: comRes.shapeId || targetInfo.shapeId,
+          shapeName: comRes.shapeName || targetInfo.shapeName,
+          fileName,
+          previousCrop: comRes.previousCrop,
+          label: `裁剪第 ${targetInfo.slideIndex} 页图片 (${targetInfo.shapeName || targetInfo.shapeId})`,
+        },
+        turnId,
+      );
       const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
       return {
         callId: call.id,
@@ -4815,6 +5024,16 @@ export class PowerPointHostAdapter implements HostAdapter {
         await context.sync();
       }
     });
+
+    this.pushUndo(
+      {
+        kind: 'non-restorable',
+        opName: 'ppt_crop_image',
+        label: `像素裁切替换第 ${targetInfo.slideIndex} 页图片 (${targetInfo.shapeName || targetInfo.shapeId})`,
+        reason: '兜底像素裁切替换图片不可由插件自动恢复，请使用 PowerPoint 原生 Ctrl+Z',
+      },
+      turnId,
+    );
 
     const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
     return {

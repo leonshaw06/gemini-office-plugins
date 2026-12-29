@@ -823,11 +823,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
         if (transport === 'http') {
           const next = { ...(item.headers || {}) };
           delete next[key];
-          return { ...item, headers: Object.keys(next).length > 0 ? next : undefined };
+          // Send explicit `{}` when the last header is removed so server clears stored secrets
+          return { ...item, headers: next };
         }
         const next = { ...(item.env || {}) };
         delete next[key];
-        return { ...item, env: Object.keys(next).length > 0 ? next : undefined };
+        return { ...item, env: next };
       }),
     );
     setMcpTestState(null);
@@ -1246,7 +1247,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-3 space-y-3 text-black">
+        <div className="flex-1 overflow-y-auto overflow-x-hidden p-3 space-y-3 text-black">
           {/* Group 1: Model Provider & Model Options */}
           <section className="space-y-1.5">
             <div className="flex items-center justify-between px-0.5">
@@ -1654,8 +1655,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
                   className={INPUT_CLASS}
                 />
               </div>
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1">
+              <div className="grid grid-cols-1 min-[400px]:grid-cols-2 gap-2">
+                <div className="space-y-1 min-w-0">
                   <label className={LABEL_CLASS}>
                     联网检索引擎
                     <FieldHint text="自动模式优先 Gemini，否则用 Tavily/Exa（若填 Key），最后免 Key DuckDuckGo 兜底" />
@@ -1672,7 +1673,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
                     <option value="duckduckgo">DuckDuckGo（免 Key）</option>
                   </select>
                 </div>
-                <div className="space-y-1">
+                <div className="space-y-1 min-w-0">
                   <label className={LABEL_CLASS}>
                     搜索 API Key
                     <FieldHint text="仅选择 Tavily / Exa 时必填；留空保持不变" />
@@ -1682,6 +1683,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
                     value={webSearchApiKeyInput}
                     onChange={(e) => setWebSearchApiKeyInput(e.target.value)}
                     placeholder={
+                      config.hasWebSearchApiKey
+                        ? `已保存 ${config.webSearchApiKeyMasked || '••••'}`
+                        : 'Tavily / Exa Key（可选）'
+                    }
+                    title={
                       config.hasWebSearchApiKey
                         ? `已保存 ${config.webSearchApiKeyMasked || '••••'}`
                         : 'Tavily / Exa Key（可选）'
@@ -2611,7 +2617,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
                 存储目录
                 <FieldHint text="自定义本机历史对话 JSON 文件的保存目录，留空默认 ~/.gemini-office/conversations；支持 ~ 开头，修改后不会删除原目录中的历史文件" />
               </label>
-              <div className="relative">
+              <div className="relative min-w-0">
                 <input
                   type="text"
                   value={chatHistoryDir}
@@ -2620,7 +2626,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
                     setChatHistoryDir(e.target.value);
                   }}
                   placeholder="默认 ~/.gemini-office/conversations"
-                  className={`${INPUT_CLASS} pr-8`}
+                  title={chatHistoryDir || '默认 ~/.gemini-office/conversations'}
+                  className={`${INPUT_CLASS} text-[11.5px] pr-8`}
                 />
                 <button
                   type="button"

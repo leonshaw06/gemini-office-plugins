@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,8 +13,17 @@ import {
   type ProviderProfilePublic,
 } from '@gemini-office/shared';
 
-const CONFIG_DIR = path.join(os.homedir(), '.gemini-office');
-const CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
+function getConfigDir(): string {
+  const customDataDir = process.env.GEMINI_OFFICE_DATA_DIR?.trim();
+  if (customDataDir) return path.resolve(customDataDir);
+  return path.join(os.homedir(), '.gemini-office');
+}
+
+function getConfigFile(): string {
+  const customFile = process.env.GEMINI_OFFICE_CONFIG_PATH?.trim();
+  if (customFile) return path.resolve(customFile);
+  return path.join(getConfigDir(), 'config.json');
+}
 
 function defaultProviders(): ProviderProfile[] {
   return [
@@ -59,6 +69,7 @@ function createDefaultConfig(): AppConfig {
 }
 
 let cachedConfig: AppConfig | null = null;
+let cachedConfigPath: string | null = null;
 
 export function applyProxyDispatcher(proxyUrl?: string): void {
   const trimmed = proxyUrl?.trim();
@@ -74,12 +85,13 @@ export function applyProxyDispatcher(proxyUrl?: string): void {
 }
 
 export function loadConfig(): AppConfig {
-  if (cachedConfig) return cachedConfig;
+  const configFile = getConfigFile();
+  if (cachedConfig && cachedConfigPath === configFile) return cachedConfig;
 
   let config = createDefaultConfig();
-  if (fs.existsSync(CONFIG_FILE)) {
+  if (fs.existsSync(configFile)) {
     try {
-      const raw = fs.readFileSync(CONFIG_FILE, 'utf8');
+      const raw = fs.readFileSync(configFile, 'utf8');
       const parsed = JSON.parse(raw) as Partial<AppConfig>;
       if (parsed && Array.isArray(parsed.providers) && parsed.providers.length > 0) {
         config = {
@@ -94,6 +106,7 @@ export function loadConfig(): AppConfig {
   }
 
   cachedConfig = config;
+  cachedConfigPath = configFile;
   applyProxyDispatcher(config.proxyUrl);
   return config;
 }
@@ -101,7 +114,7 @@ export function loadConfig(): AppConfig {
 export function resolveConversationsDir(customDir?: string): string {
   const trimmed = customDir?.trim();
   if (!trimmed) {
-    return path.join(CONFIG_DIR, 'conversations');
+    return path.join(getConfigDir(), 'conversations');
   }
   const expanded =
     trimmed === '~'
@@ -213,7 +226,9 @@ function mergeSecretMap(
   incoming?: Record<string, string>,
   previous?: Record<string, string>,
 ): Record<string, string> | undefined {
-  if (!incoming) return previous;
+  // Only fall back to previous secrets when incoming is omitted (undefined);
+  // an explicit empty object `{}` intentionally clears all entries.
+  if (incoming === undefined) return previous;
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(incoming)) {
     const key = k.trim();
@@ -429,10 +444,14 @@ export function saveConfig(patch: SaveConfigPatch): AppConfig {
     next.activeProviderId = next.providers[0]?.id || 'gemini-official';
   }
 
-  fs.mkdirSync(CONFIG_DIR, { recursive: true });
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(next, null, 2), 'utf8');
+  const configFile = getConfigFile();
+  fs.mkdirSync(path.dirname(configFile), { recursive: true });
+  const tmpFile = `${configFile}.${crypto.randomUUID().slice(0, 6)}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(next, null, 2), 'utf8');
+  fs.renameSync(tmpFile, configFile);
 
   cachedConfig = next;
+  cachedConfigPath = configFile;
   applyProxyDispatcher(next.proxyUrl);
   return next;
 }

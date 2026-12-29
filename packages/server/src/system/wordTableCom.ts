@@ -1,3 +1,7 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { execFile } from 'node:child_process';
 
 export type WordTableAutoFitMode =
@@ -148,6 +152,7 @@ export interface WordTableFormatComResponse {
   after?: WordTableLayoutInfo;
   previousLayout?: WordTableLayoutSnapshot;
   appliedActions?: string[];
+  warnings?: string[];
   error?: string;
 }
 
@@ -319,20 +324,35 @@ function runPowerShellWordTable<T>(
     });
   }
 
-  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
+  const stamp = `${process.pid}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const scriptPath = path.join(os.tmpdir(), `gemini-word-table-${stamp}.ps1`);
+  const payloadPath = path.join(os.tmpdir(), `gemini-word-table-${stamp}.json`);
+  try {
+    fs.writeFileSync(scriptPath, `\uFEFF${script}`, 'utf8');
+    fs.writeFileSync(payloadPath, JSON.stringify(payload), 'utf8');
+  } catch (writeErr) {
+    try { fs.unlinkSync(scriptPath); } catch {}
+    try { fs.unlinkSync(payloadPath); } catch {}
+    return Promise.resolve({
+      ok: false,
+      error: writeErr instanceof Error ? writeErr.message : fallbackError,
+    });
+  }
 
   return new Promise((resolve) => {
     execFile(
       'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-STA', '-Command', script],
+      ['-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
       {
-        env: { ...process.env, GEMINI_WORD_TABLE_PAYLOAD: payloadB64 },
+        env: { ...process.env, GEMINI_WORD_TABLE_PAYLOAD_FILE: payloadPath },
         encoding: 'utf8',
         windowsHide: true,
         timeout: timeoutMs,
         maxBuffer: 16 * 1024 * 1024,
       },
       (err, stdout, stderr) => {
+        try { fs.unlinkSync(scriptPath); } catch {}
+        try { fs.unlinkSync(payloadPath); } catch {}
         const rawOut = (stdout || '').trim();
         if (rawOut) {
           try {
@@ -354,12 +374,16 @@ function runPowerShellWordTable<T>(
 const WORD_TABLE_PS_HELPERS = [
   "$ErrorActionPreference = 'Stop'",
   '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-  '$raw = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($env:GEMINI_WORD_TABLE_PAYLOAD))',
+  'if ($env:GEMINI_WORD_TABLE_PAYLOAD_FILE -and (Test-Path -LiteralPath $env:GEMINI_WORD_TABLE_PAYLOAD_FILE)) {',
+  '  $raw = [System.IO.File]::ReadAllText($env:GEMINI_WORD_TABLE_PAYLOAD_FILE, [System.Text.Encoding]::UTF8)',
+  '} else {',
+  '  $raw = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($env:GEMINI_WORD_TABLE_PAYLOAD))',
+  '}',
   '$req = $raw | ConvertFrom-Json',
   '$WD_UNDEFINED = 9999999',
   'function Resolve-WordDocument($app, $fileName) {',
   '  $doc = $null',
-  '  if ($fileName) {',
+  '  if ($fileName -and -not [string]::IsNullOrWhiteSpace([string]$fileName)) {',
   '    foreach ($d in $app.Documents) {',
   '      try {',
   '        if ([string]::Equals([string]$d.Name, [string]$fileName, [System.StringComparison]::OrdinalIgnoreCase)) {',
@@ -367,14 +391,23 @@ const WORD_TABLE_PS_HELPERS = [
   '        }',
   '      } catch {}',
   '    }',
+  '    if (-not $doc) { throw "Target Word document \'$fileName\' is not open." }',
+  '    return $doc',
   '  }',
-  '  if (-not $doc) { $doc = $app.ActiveDocument }',
+  '  $doc = $app.ActiveDocument',
   '  if (-not $doc) { throw "No active Word document found." }',
   '  return $doc',
   '}',
   'function Find-SelectedTableIndex($app, $doc) {',
   '  try {',
-  '    $sel = $app.ActiveWindow.Selection',
+  '    $activeWin = $app.ActiveWindow',
+  '    if (-not $activeWin) { return $null }',
+  '    try {',
+  '      if (-not [string]::Equals([string]$activeWin.Document.FullName, [string]$doc.FullName, [System.StringComparison]::OrdinalIgnoreCase)) {',
+  '        return $null',
+  '      }',
+  '    } catch { return $null }',
+  '    $sel = $activeWin.Selection',
   '    if (-not $sel) { return $null }',
   '    if (-not [bool]$sel.Information(12)) { return $null }',
   '    if ($sel.Tables.Count -lt 1) { return $null }',
@@ -437,9 +470,14 @@ const WORD_TABLE_PS_HELPERS = [
   '  }',
   '}',
   'function Get-TableRowsAndCells($tbl) {',
+  '  $outerNest = 1',
+  '  try { $outerNest = [int]$tbl.NestingLevel } catch {}',
   '  $byRow = @{}',
   '  $allCells = @()',
   '  foreach ($cell in $tbl.Range.Cells) {',
+  '    $cNest = $outerNest',
+  '    try { $cNest = [int]$cell.NestingLevel } catch {}',
+  '    if ($cNest -ne $outerNest) { continue }',
   '    $rIdx = [int]$cell.RowIndex',
   '    $cIdx = [int]$cell.ColumnIndex',
   '    $w = 0.0',
@@ -731,11 +769,14 @@ const WIN_WORD_FORMAT_TABLE_SCRIPT = [
   '}',
   'function Apply-TablePadding($tbl, $padObj) {',
   '  if (-not $padObj) { return }',
+  '  $outerNest = 1',
+  '  try { $outerNest = [int]$tbl.NestingLevel } catch {}',
   '  if ($null -ne $padObj.top) { $tbl.TopPadding = [single][double]$padObj.top }',
   '  if ($null -ne $padObj.bottom) { $tbl.BottomPadding = [single][double]$padObj.bottom }',
   '  if ($null -ne $padObj.left) { $tbl.LeftPadding = [single][double]$padObj.left }',
   '  if ($null -ne $padObj.right) { $tbl.RightPadding = [single][double]$padObj.right }',
   '  foreach ($cell in $tbl.Range.Cells) {',
+  '    try { if ([int]$cell.NestingLevel -ne $outerNest) { continue } } catch {}',
   '    if ($null -ne $padObj.top) { try { if ([double]$cell.TopPadding -lt 999999) { $cell.TopPadding = [single][double]$padObj.top } } catch {} }',
   '    if ($null -ne $padObj.bottom) { try { if ([double]$cell.BottomPadding -lt 999999) { $cell.BottomPadding = [single][double]$padObj.bottom } } catch {} }',
   '    if ($null -ne $padObj.left) { try { if ([double]$cell.LeftPadding -lt 999999) { $cell.LeftPadding = [single][double]$padObj.left } } catch {} }',
@@ -793,21 +834,19 @@ const WIN_WORD_FORMAT_TABLE_SCRIPT = [
   '        }',
   '      } else {',
   '        $cumLeft = 0.0',
-  '        $prevColIdx = 0',
   '        foreach ($ci in $rowCells) {',
-  '          $gap = [int]$ci.ColumnIndex - $prevColIdx - 1',
-  '          if ($gap -gt 0) {',
-  '            for ($g = $prevColIdx; $g -lt ($prevColIdx + $gap) -and $g -lt $origGrid.Count; $g++) {',
-  '              $cumLeft += [double]$origGrid[$g]',
-  '            }',
+  '          $gridStartX = 0.0',
+  '          $col0 = [int]$ci.ColumnIndex - 1',
+  '          for ($g = 0; $g -lt $col0 -and $g -lt $origGrid.Count; $g++) {',
+  '            $gridStartX += [double]$origGrid[$g]',
   '          }',
-  '          $w = [single](Compute-MergedWidth $cumLeft ([double]$ci.WidthPt) $origGrid $targetWidths)',
+  '          $cellLeft = [Math]::Max($cumLeft, $gridStartX)',
+  '          $w = [single](Compute-MergedWidth $cellLeft ([double]$ci.WidthPt) $origGrid $targetWidths)',
   '          $cell = $ci.Cell',
   '          $cell.PreferredWidthType = 3',
   '          $cell.PreferredWidth = $w',
   '          try { $cell.SetWidth($w, 0) } catch { try { $cell.Width = $w } catch {} }',
-  '          $cumLeft += [double]$ci.WidthPt',
-  '          $prevColIdx = [int]$ci.ColumnIndex',
+  '          $cumLeft = $cellLeft + [double]$ci.WidthPt',
   '        }',
   '      }',
   '    }',
@@ -815,14 +854,19 @@ const WIN_WORD_FORMAT_TABLE_SCRIPT = [
   '  try { $tbl.PreferredWidthType = 3; $tbl.PreferredWidth = [single][Math]::Round($totalW, 2) } catch {}',
   '}',
   'function Run-CleanAutoFitContent($tbl) {',
+  '  $outerNest = 1',
+  '  try { $outerNest = [int]$tbl.NestingLevel } catch {}',
   '  try { $tbl.PreferredWidthType = 1; $tbl.PreferredWidth = 0 } catch {}',
   '  foreach ($cell in $tbl.Range.Cells) {',
+  '    try { if ([int]$cell.NestingLevel -ne $outerNest) { continue } } catch {}',
   '    try { $cell.PreferredWidthType = 1; $cell.PreferredWidth = 0 } catch {}',
   '  }',
   '  $tbl.AllowAutoFit = $true',
   '  $tbl.AutoFitBehavior(1)',
   '}',
   'function Restore-TableSnapshot($tbl, $snap) {',
+  '  $outerNest = 1',
+  '  try { $outerNest = [int]$tbl.NestingLevel } catch {}',
   '  try { $tbl.TopPadding = [single][double]$snap.topPadding } catch {}',
   '  try { $tbl.BottomPadding = [single][double]$snap.bottomPadding } catch {}',
   '  try { $tbl.LeftPadding = [single][double]$snap.leftPadding } catch {}',
@@ -836,6 +880,7 @@ const WIN_WORD_FORMAT_TABLE_SCRIPT = [
   '    $cellMap[$key] = $sc',
   '  }',
   '  foreach ($cell in $tbl.Range.Cells) {',
+  '    try { if ([int]$cell.NestingLevel -ne $outerNest) { continue } } catch {}',
   '    $key = ([int]$cell.RowIndex).ToString() + ":" + ([int]$cell.ColumnIndex).ToString()',
   '    if ($cellMap.ContainsKey($key)) {',
   '      $sc = $cellMap[$key]',
@@ -927,8 +972,12 @@ const WIN_WORD_FORMAT_TABLE_SCRIPT = [
   '  }',
   '  $prevSnap = Capture-TableSnapshot $tbl $tableIdx0 $snapOpts',
   '  $actions = New-Object System.Collections.ArrayList',
+  '  $warnings = New-Object System.Collections.ArrayList',
+  '  $outerNest = 1',
+  '  try { $outerNest = [int]$tbl.NestingLevel } catch {}',
   '  if ([bool]$req.clearCellIndents) {',
   '    foreach ($cell in $tbl.Range.Cells) {',
+  '      try { if ([int]$cell.NestingLevel -ne $outerNest) { continue } } catch {}',
   '      try {',
   '        $pf = $cell.Range.ParagraphFormat',
   '        $pf.CharacterUnitFirstLineIndent = 0',
@@ -954,16 +1003,22 @@ const WIN_WORD_FORMAT_TABLE_SCRIPT = [
   '    [void]$actions.Add("cellSpacing=" + [double]$req.cellSpacingPt + "pt")',
   '  }',
   '  if ($req.alignment) {',
-  '    try { $tbl.Rows.Alignment = (Map-NameToRowAlignment $req.alignment); [void]$actions.Add("alignment=" + $req.alignment) } catch {}',
+  '    try { $tbl.Rows.Alignment = (Map-NameToRowAlignment $req.alignment); [void]$actions.Add("alignment=" + $req.alignment) } catch { [void]$warnings.Add("设置表格对齐失败：" + $_.Exception.Message) }',
   '  }',
   '  if ($req.horizontalAlignment) {',
   '    $pa = Map-NameToParaAlignment $req.horizontalAlignment',
-  '    foreach ($cell in $tbl.Range.Cells) { try { $cell.Range.ParagraphFormat.Alignment = $pa } catch {} }',
+  '    foreach ($cell in $tbl.Range.Cells) {',
+  '      try { if ([int]$cell.NestingLevel -ne $outerNest) { continue } } catch {}',
+  '      try { $cell.Range.ParagraphFormat.Alignment = $pa } catch {}',
+  '    }',
   '    [void]$actions.Add("horizontalAlignment=" + $req.horizontalAlignment)',
   '  }',
   '  if ($req.verticalAlignment) {',
   '    $va = Map-NameToVerticalAlignment $req.verticalAlignment',
-  '    foreach ($cell in $tbl.Range.Cells) { try { $cell.VerticalAlignment = $va } catch {} }',
+  '    foreach ($cell in $tbl.Range.Cells) {',
+  '      try { if ([int]$cell.NestingLevel -ne $outerNest) { continue } } catch {}',
+  '      try { $cell.VerticalAlignment = $va } catch {}',
+  '    }',
   '    [void]$actions.Add("verticalAlignment=" + $req.verticalAlignment)',
   '  }',
   '  if ($hasColAlign) {',
@@ -972,6 +1027,7 @@ const WIN_WORD_FORMAT_TABLE_SCRIPT = [
   '      $cTarget = [int]$cs.index + 1',
   '      $pa = Map-NameToParaAlignment $cs.horizontalAlignment',
   '      foreach ($cell in $tbl.Range.Cells) {',
+  '        try { if ([int]$cell.NestingLevel -ne $outerNest) { continue } } catch {}',
   '        if ([int]$cell.ColumnIndex -eq $cTarget) { try { $cell.Range.ParagraphFormat.Alignment = $pa } catch {} }',
   '      }',
   '    }',
@@ -979,20 +1035,30 @@ const WIN_WORD_FORMAT_TABLE_SCRIPT = [
   '  }',
   '  if ($null -ne $req.rowHeightPt) {',
   '    $rule = if ($req.rowHeightRule) { Map-NameToHeightRule $req.rowHeightRule } else { 1 }',
+  '    $rowHeightOk = $false',
   '    try {',
   '      for ($r = 1; $r -le $tbl.Rows.Count; $r++) {',
   '        $rowObj = $tbl.Rows.Item($r)',
   '        $rowObj.HeightRule = $rule',
   '        if ($rule -ne 0) { $rowObj.Height = [single][double]$req.rowHeightPt }',
   '      }',
-  '      [void]$actions.Add("rowHeight=" + [double]$req.rowHeightPt + "pt")',
-  '    } catch {}',
+  '      $rowHeightOk = $true',
+  '    } catch {',
+  '      try {',
+  '        $tbl.Rows.HeightRule = $rule',
+  '        if ($rule -ne 0) { $tbl.Rows.Height = [single][double]$req.rowHeightPt }',
+  '        $rowHeightOk = $true',
+  '      } catch {',
+  '        [void]$warnings.Add("该表格包含纵向合并单元格，Word COM 无法逐行设置行高：" + $_.Exception.Message)',
+  '      }',
+  '    }',
+  '    if ($rowHeightOk) { [void]$actions.Add("rowHeight=" + [double]$req.rowHeightPt + "pt") }',
   '  }',
   '  if ($null -ne $req.headerRowRepeat) {',
-  '    try { $tbl.Rows.Item(1).HeadingFormat = if ([bool]$req.headerRowRepeat) { -1 } else { 0 }; [void]$actions.Add("headerRowRepeat") } catch {}',
+  '    try { $tbl.Rows.Item(1).HeadingFormat = if ([bool]$req.headerRowRepeat) { -1 } else { 0 }; [void]$actions.Add("headerRowRepeat") } catch { [void]$warnings.Add("设置标题行重复失败（可能包含纵向合并单元格）：" + $_.Exception.Message) }',
   '  }',
   '  if ($null -ne $req.allowBreakAcrossPages) {',
-  '    try { $tbl.Rows.AllowBreakAcrossPages = if ([bool]$req.allowBreakAcrossPages) { -1 } else { 0 }; [void]$actions.Add("allowBreakAcrossPages") } catch {}',
+  '    try { $tbl.Rows.AllowBreakAcrossPages = if ([bool]$req.allowBreakAcrossPages) { -1 } else { 0 }; [void]$actions.Add("allowBreakAcrossPages") } catch { [void]$warnings.Add("设置允许跨页断行失败：" + $_.Exception.Message) }',
   '  }',
   '  $reqColWidthsPt = if ($null -ne $req.columnWidthsPt) { @($req.columnWidthsPt) } else { @() }',
   '  $reqColWidthPcts = if ($null -ne $req.columnWidthPercents) { @($req.columnWidthPercents) } else { @() }',
@@ -1140,6 +1206,7 @@ const WIN_WORD_FORMAT_TABLE_SCRIPT = [
   '    after = $after',
   '    previousLayout = $prevSnap',
   '    appliedActions = @($actions)',
+  '    warnings = @($warnings)',
   '  }',
   '  Write-Output ($out | ConvertTo-Json -Depth 7 -Compress)',
   '} catch {',

@@ -27,6 +27,7 @@ export class TurnLifecycleManager {
   private seq = 0;
   private conversationMessages = new Map<string, UIMessage[]>();
   private conversationVersions = new Map<string, number>();
+  private serverVersions = new Map<string, number>();
 
   isActive(): boolean {
     return this.active !== null;
@@ -34,6 +35,36 @@ export class TurnLifecycleManager {
 
   getActiveToken(): string | null {
     return this.active?.token ?? null;
+  }
+
+  /**
+   * Syncs the last server-acknowledged disk version for `convId` (e.g. after getConversation or saveConversation).
+   */
+  setServerVersion(convId: string, version: number | undefined): void {
+    if (typeof version === 'number' && Number.isFinite(version) && version >= 0) {
+      const prev = this.serverVersions.get(convId) ?? 0;
+      if (version > prev) {
+        this.serverVersions.set(convId, version);
+      }
+    }
+  }
+
+  getServerVersion(convId: string): number | undefined {
+    return this.serverVersions.get(convId);
+  }
+
+  /**
+   * Explicitly replaces the cached message list for `convId` (used when deliberately truncating
+   * and re-sending a read-only turn, or when loading a conversation from disk).
+   */
+  replaceConversationMessages(convId: string, messages: UIMessage[], serverVersion?: number): number {
+    this.conversationMessages.set(convId, [...messages]);
+    const nextVer = (this.conversationVersions.get(convId) ?? 0) + 1;
+    this.conversationVersions.set(convId, nextVer);
+    if (typeof serverVersion === 'number' && Number.isFinite(serverVersion) && serverVersion >= 0) {
+      this.serverVersions.set(convId, serverVersion);
+    }
+    return nextVer;
   }
 
   /**

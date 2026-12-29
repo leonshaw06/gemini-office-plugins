@@ -351,7 +351,7 @@ function extractMainDocumentXml(ooxml: string): { xml: string; inheritedNs: Map<
 
   // Detect Flat OPC package regardless of prefix alias (e.g. pkg:package, p:package, default xmlns=NS_PKG)
   const pkgOpenMatch = /<([A-Za-z_][\w.-]*:)?package\b([^>]*)>/i.exec(ooxml);
-  const partOpenRe = /<((?:[A-Za-z_][\w.-]*:)?)part\b/g;
+  const partOpenRe = /<((?:[A-Za-z_][\w.-]*:)?)part\b(?=[^>]*\b(?:contentType|name)\s*=)/g;
 
   if (!pkgOpenMatch && !partOpenRe.test(ooxml)) {
     return { xml: ooxml, inheritedNs };
@@ -483,6 +483,36 @@ function wrapMathScript(s: string): string {
   return `{${trimmed}}`;
 }
 
+function wrapMathScriptBase(s: string): string {
+  const trimmed = s.trim();
+  if (!trimmed) return '';
+  if (hasBalancedOuterParens(trimmed)) return trimmed;
+  // Compound fraction or additive expression as base of sub/sup needs parentheses: (a/b)^2, (x+y)^2
+  if (/[\/+\-−=]/.test(trimmed)) {
+    return `(${trimmed})`;
+  }
+  return trimmed;
+}
+
+function ommlContainsNestedRevisions(node: OmmlNode): boolean {
+  if (
+    node.uri === NS_WORD &&
+    (node.local === 'del' ||
+      node.local === 'moveFrom' ||
+      node.local === 'delText' ||
+      node.local === 'ins' ||
+      node.local === 'moveTo')
+  ) {
+    return true;
+  }
+  for (const ch of node.children) {
+    if (typeof ch !== 'string' && ommlContainsNestedRevisions(ch)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function wrapMathFracOperand(s: string, isDen: boolean): string {
   const trimmed = s.trim();
   if (!trimmed) return '';
@@ -597,8 +627,26 @@ function linearizeOmmlNode(
     case 'fName':
     case 'box':
     case 'borderBox':
-    case 'groupChr':
       return linearizeOmmlChildren(node.children, formulaIndex, revisionFilter);
+
+    case 'groupChr': {
+      const gPr = getOmmlChild(node, 'groupChrPr');
+      const chr = getOmmlPropVal(gPr, 'chr') || '\u23DF';
+      const pos = (getOmmlPropVal(gPr, 'pos') || 'bot').toLowerCase();
+      const eNode = getOmmlChild(node, 'e');
+      const eRes = eNode
+        ? linearizeOmmlChildren(eNode.children, formulaIndex, revisionFilter)
+        : { text: '', reliable: true };
+      const inner = eRes.text.trim();
+      if (!inner) return { text: '', reliable: eRes.reliable };
+      if (chr === '\u23DE' || (pos === 'top' && (chr === '⏞' || chr === '{'))) {
+        return { text: `overbrace(${inner})`, reliable: eRes.reliable };
+      }
+      if (chr === '\u23DF' || (pos === 'bot' && (chr === '⏟' || chr === '}'))) {
+        return { text: `underbrace(${inner})`, reliable: eRes.reliable };
+      }
+      return { text: `${pos === 'top' ? 'over' : 'under'}(${inner}, ${chr})`, reliable: eRes.reliable };
+    }
 
     case 't':
       return {
@@ -637,7 +685,7 @@ function linearizeOmmlNode(
       const sRes = subNode ? linearizeOmmlChildren(subNode.children, formulaIndex, revisionFilter) : { text: '', reliable: true };
       const subPart = wrapMathScript(sRes.text);
       return {
-        text: subPart ? `${eRes.text}_${subPart}` : eRes.text,
+        text: subPart ? `${wrapMathScriptBase(eRes.text)}_${subPart}` : eRes.text,
         reliable: eRes.reliable && sRes.reliable,
       };
     }
@@ -649,7 +697,7 @@ function linearizeOmmlNode(
       const pRes = supNode ? linearizeOmmlChildren(supNode.children, formulaIndex, revisionFilter) : { text: '', reliable: true };
       const supPart = wrapMathScript(pRes.text);
       return {
-        text: supPart ? `${eRes.text}^${supPart}` : eRes.text,
+        text: supPart ? `${wrapMathScriptBase(eRes.text)}^${supPart}` : eRes.text,
         reliable: eRes.reliable && pRes.reliable,
       };
     }
@@ -663,8 +711,9 @@ function linearizeOmmlNode(
       const pRes = supNode ? linearizeOmmlChildren(supNode.children, formulaIndex, revisionFilter) : { text: '', reliable: true };
       const subPart = wrapMathScript(sRes.text);
       const supPart = wrapMathScript(pRes.text);
+      const base = subPart || supPart ? wrapMathScriptBase(eRes.text) : eRes.text;
       return {
-        text: `${eRes.text}${subPart ? `_${subPart}` : ''}${supPart ? `^${supPart}` : ''}`,
+        text: `${base}${subPart ? `_${subPart}` : ''}${supPart ? `^${supPart}` : ''}`,
         reliable: eRes.reliable && sRes.reliable && pRes.reliable,
       };
     }
@@ -700,7 +749,8 @@ function linearizeOmmlNode(
       const dPr = getOmmlChild(node, 'dPr');
       const beg = getOmmlPropVal(dPr, 'begChr') ?? '(';
       const end = getOmmlPropVal(dPr, 'endChr') ?? ')';
-      const sep = getOmmlPropVal(dPr, 'sepChr') ?? ',';
+      // Per ECMA-376 §22.1.2.94, the default sepChr for <m:d> is '|'
+      const sep = getOmmlPropVal(dPr, 'sepChr') ?? '|';
       const es = getOmmlChildren(node, 'e');
       let ok = true;
       const parts = es.map((en) => {
@@ -756,9 +806,12 @@ function linearizeOmmlNode(
     }
 
     case 'bar': {
+      const barPr = getOmmlChild(node, 'barPr');
+      const pos = (getOmmlPropVal(barPr, 'pos') || 'top').toLowerCase();
       const eNode = getOmmlChild(node, 'e');
       const eRes = eNode ? linearizeOmmlChildren(eNode.children, formulaIndex, revisionFilter) : { text: '', reliable: true };
-      return { text: `bar(${eRes.text.trim()})`, reliable: eRes.reliable };
+      const fn = pos === 'bot' ? 'underline' : 'bar';
+      return { text: `${fn}(${eRes.text.trim()})`, reliable: eRes.reliable };
     }
 
     case 'acc': {
@@ -1186,23 +1239,61 @@ export function parseWordOoxmlParagraphs(ooxml: string): ParsedWordParagraphRevi
           const rawOmmlXml =
             oMathStartOffset >= 0 ? mainXml.slice(oMathStartOffset, tok.end) : '';
           oMathStartOffset = -1;
-          const lin = linearizeOmmlNode(finished, formulaIdx, 'current');
           const revKind: WordRevisionSegment['kind'] =
             delDepth > 0 ? 'delete' : insDepth > 0 ? 'insert' : 'normal';
-          const emittedText = lin.reliable
-            ? lin.text
-            : lin.text.includes('[OMML_FORMULA:')
-              ? lin.text
-              : `[OMML_FORMULA:#${formulaIdx}]`;
-          currentMathObjects.push({
-            index: formulaIdx,
-            linearizedText: emittedText,
-            reliable: lin.reliable,
-            revisionKind: revKind,
-            rawOmmlXml,
-          });
-          if (emittedText) {
-            currentSegments.push({ kind: revKind, text: emittedText });
+          const formatLin = (res: LinearizeResult) =>
+            res.reliable
+              ? res.text
+              : res.text.includes('[OMML_FORMULA:')
+                ? res.text
+                : `[OMML_FORMULA:#${formulaIdx}]`;
+
+          if (revKind === 'delete') {
+            // Formula inside <w:del>/<w:moveFrom>: linearize with 'original' so <w:delText> is preserved
+            const lin = linearizeOmmlNode(finished, formulaIdx, 'original');
+            const emittedText = formatLin(lin);
+            currentMathObjects.push({
+              index: formulaIdx,
+              linearizedText: emittedText,
+              reliable: lin.reliable,
+              revisionKind: 'delete',
+              rawOmmlXml,
+            });
+            if (emittedText) {
+              currentSegments.push({ kind: 'delete', text: emittedText });
+            }
+          } else if (revKind === 'normal' && ommlContainsNestedRevisions(finished)) {
+            // Inline tracked revisions (<w:del>/<w:ins>) nested inside an <m:oMath> formula
+            const curLin = linearizeOmmlNode(finished, formulaIdx, 'current');
+            const origLin = linearizeOmmlNode(finished, formulaIdx, 'original');
+            const curText = formatLin(curLin);
+            const origText = formatLin(origLin);
+            currentMathObjects.push({
+              index: formulaIdx,
+              linearizedText: curText,
+              reliable: curLin.reliable && origLin.reliable,
+              revisionKind: 'normal',
+              rawOmmlXml,
+            });
+            if (origText !== curText) {
+              if (origText) currentSegments.push({ kind: 'delete', text: origText });
+              if (curText) currentSegments.push({ kind: 'insert', text: curText });
+            } else if (curText) {
+              currentSegments.push({ kind: 'normal', text: curText });
+            }
+          } else {
+            const lin = linearizeOmmlNode(finished, formulaIdx, 'current');
+            const emittedText = formatLin(lin);
+            currentMathObjects.push({
+              index: formulaIdx,
+              linearizedText: emittedText,
+              reliable: lin.reliable,
+              revisionKind: revKind,
+              rawOmmlXml,
+            });
+            if (emittedText) {
+              currentSegments.push({ kind: revKind, text: emittedText });
+            }
           }
         }
         paragraphDepth -= 1;

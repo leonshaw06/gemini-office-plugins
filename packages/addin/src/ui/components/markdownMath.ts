@@ -6,6 +6,7 @@ interface CodeSegment {
   kind: 'code' | 'text';
   value: string;
   startLine: number;
+  startCol?: number;
 }
 
 const FENCE_OPEN_RE = /^[ \t]{0,3}(?:>[ \t]*)*(`{3,}|~{3,})/;
@@ -174,8 +175,10 @@ function splitInlineCode(text: string, startLine: number): CodeSegment[] {
   const segments: CodeSegment[] = [];
   let cursor = 0;
   let lineNum = startLine;
+  let colNum = 0;
   let textStart = 0;
   let textStartLine = startLine;
+  let textStartCol = 0;
 
   const pushText = (end: number) => {
     if (end > textStart) {
@@ -183,6 +186,7 @@ function splitInlineCode(text: string, startLine: number): CodeSegment[] {
         kind: 'text',
         value: text.slice(textStart, end),
         startLine: textStartLine,
+        startCol: textStartCol,
       });
     }
   };
@@ -198,10 +202,12 @@ function splitInlineCode(text: string, startLine: number): CodeSegment[] {
       let search = cursor + ticks;
       let matchEnd = -1;
       let spanNewlines = 0;
+      let endCol = colNum + ticks;
       while (search < text.length) {
         if (text[search] === '\n') {
           if (text[search + 1] === '\n') break;
           spanNewlines += 1;
+          endCol = 0;
           search += 1;
           continue;
         }
@@ -212,12 +218,15 @@ function splitInlineCode(text: string, startLine: number): CodeSegment[] {
           }
           if (closeTicks === ticks) {
             matchEnd = search + closeTicks;
+            endCol += closeTicks;
             break;
           }
           search += closeTicks;
+          endCol += closeTicks;
           continue;
         }
         search += 1;
+        endCol += 1;
       }
 
       if (matchEnd !== -1) {
@@ -226,20 +235,27 @@ function splitInlineCode(text: string, startLine: number): CodeSegment[] {
           kind: 'code',
           value: text.slice(cursor, matchEnd),
           startLine: lineNum,
+          startCol: colNum,
         });
         lineNum += spanNewlines;
+        colNum = endCol;
         cursor = matchEnd;
         textStart = cursor;
         textStartLine = lineNum;
+        textStartCol = colNum;
         continue;
       }
 
       cursor += ticks;
+      colNum += ticks;
       continue;
     }
 
     if (text[cursor] === '\n') {
       lineNum += 1;
+      colNum = 0;
+    } else {
+      colNum += 1;
     }
     cursor += 1;
   }
@@ -262,17 +278,22 @@ export function unwrapBacktickedCitations(markdown: string): string {
 
 export function injectCitationLinks(markdown: string): string {
   return splitByFencedCode(unwrapBacktickedCitations(markdown))
-    .map((seg) => {
-      if (seg.kind === 'code') return seg.value;
-      const parsed = parseCitations(seg.value);
-      return parsed
-        .map((part) => {
-          if (part.type === 'text') return part.text;
-          const encoded = encodeURIComponent(JSON.stringify(part.target))
-            .replace(/\(/g, '%28')
-            .replace(/\)/g, '%29');
-          const safeLabel = part.target.label.replace(/[\[\]]/g, '');
-          return `[${safeLabel}](${CITATION_HREF_PREFIX}${encoded})`;
+    .map((fencedSeg) => {
+      if (fencedSeg.kind === 'code') return fencedSeg.value;
+      return splitInlineCode(fencedSeg.value, fencedSeg.startLine)
+        .map((seg) => {
+          if (seg.kind === 'code') return seg.value;
+          const parsed = parseCitations(seg.value);
+          return parsed
+            .map((part) => {
+              if (part.type === 'text') return part.text;
+              const encoded = encodeURIComponent(JSON.stringify(part.target))
+                .replace(/\(/g, '%28')
+                .replace(/\)/g, '%29');
+              const safeLabel = part.target.label.replace(/[\[\]]/g, '');
+              return `[${safeLabel}](${CITATION_HREF_PREFIX}${encoded})`;
+            })
+            .join('');
         })
         .join('');
     })
@@ -315,16 +336,13 @@ function isLikelyInlineBracketMath(inner: string): boolean {
  */
 function isLikelyCurrencySpan(inner: string): boolean {
   // Starts with digits (optionally comma-grouped / decimal + optional currency suffix)
-  // immediately followed by CJK prose, closing bracket/paren, or non-numeric sentence punctuation,
-  // with no LaTeX/math operator before that boundary.
+  // immediately followed by CJK prose, closing bracket/paren, ASCII sentence punctuation,
+  // table cell pipe, or currency unit + whitespace, with no LaTeX/math operator before that boundary.
   const currencyPrefixRe =
-    /^\d{1,3}(?:,\d{3})*(?:\.\d+)?(?:\s*(?:[kKmMbBtT]\b|USD|美元|美金|元|万|亿))?(?=[，。、；：）)\]！!？?”」』]|,\s*[^\d\s]|[\u4e00-\u9fff])/;
-  if (!currencyPrefixRe.test(inner)) return false;
-  // Double-check there are no LaTeX commands or math operators at the very start
+    /^\d{1,3}(?:,\d{3})*(?:\.\d+)?(?:(?:\s*(?:[kKmMbBtT]\b|USD|EUR|GBP|CNY|RMB|JPY|HKD|CAD|AUD|美元|美金|元|万|亿))(?=[，。、；：）)\]！!？?”」』;:\?"'\s\|]|,\s*[^\d\s]|\.(?!\d)|[\u4e00-\u9fff])|(?=[，。、；：）)\]！!？?”」』;:\?"']|\s*\||,\s*[^\d\s]|\.(?!\d)|[\u4e00-\u9fff]))/;
   const match = inner.match(currencyPrefixRe);
   if (!match) return false;
   const afterNum = inner.slice(match[0].length);
-  // If the remainder immediately starts with a LaTeX operator (impossible due to lookahead), bail
   return afterNum.length > 0;
 }
 
@@ -382,14 +400,23 @@ function findMarkdownLinkDestEnd(text: string, openParenIdx: number): number {
   return -1;
 }
 
-function getLinePrefixAt(text: string, index: number): {
+function getLinePrefixAt(
+  text: string,
+  index: number,
+  fullLine?: string,
+  startCol = 0,
+): {
   lineStart: number;
   beforeOnLine: string;
   blockquotePrefix: string;
 } {
   const prevNl = text.lastIndexOf('\n', index - 1);
   const lineStart = prevNl === -1 ? 0 : prevNl + 1;
-  const beforeOnLine = text.slice(lineStart, index);
+  const segBefore = text.slice(lineStart, index);
+  const beforeOnLine =
+    prevNl === -1 && fullLine !== undefined && startCol > 0
+      ? fullLine.slice(0, startCol) + segBefore
+      : segBefore;
   const bqMatch = beforeOnLine.match(/^([ \t]*(?:>[ \t]*)*)/);
   const blockquotePrefix = bqMatch ? bqMatch[1]! : '';
   return { lineStart, beforeOnLine, blockquotePrefix };
@@ -400,6 +427,7 @@ function normalizeLatexDelimitersInText(
   startLine: number,
   tableLines: Map<number, number>,
   fullLines: string[],
+  startCol = 0,
 ): string {
   let out = '';
   let i = 0;
@@ -435,10 +463,10 @@ function normalizeLatexDelimitersInText(
       const closeIdx = findNextUnescapedDelimiter(text, i + 2, '\\]');
       if (closeIdx !== -1 && text[closeIdx + 2] !== '(') {
         const inner = text.slice(i + 2, closeIdx);
-        const { beforeOnLine, blockquotePrefix } = getLinePrefixAt(text, i);
+        const rawFullLine = fullLines[lineNum] ?? '';
+        const { beforeOnLine, blockquotePrefix } = getLinePrefixAt(text, i, rawFullLine, startCol);
         const nextNl = text.indexOf('\n', closeIdx + 2);
         const afterOnLine = text.slice(closeIdx + 2, nextNl === -1 ? text.length : nextNl);
-        const rawFullLine = fullLines[lineNum] ?? '';
         const isStandalone =
           !inner.includes('\n') &&
           /^[ \t]*(?:>[ \t]*)*\\\[[\s\S]*\\\][ \t]*$/.test(rawFullLine) &&
@@ -595,6 +623,11 @@ function protectCurrencyAndTableMathPipes(
         i = closeIdx + 2;
         continue;
       }
+      // Unclosed `$$` (e.g. streaming or literal): preserve both `$` intact rather than letting
+      // the second `$` fall through into single-`$` pairing or turning into `$\$`.
+      out += '$$';
+      i += 2;
+      continue;
     }
 
     // Handle single `$`
@@ -612,6 +645,15 @@ function protectCurrencyAndTableMathPipes(
 
         const crossesNormalTableSeparator =
           inTable && !hasExtraPipes && /(?<!\\)\|/.test(inner);
+        // Even in a table row with extra pipes (e.g. `| 费用$100 | 范数$|x|$ |`), reject a span
+        // that crosses a cell-separator `|` alongside prose/CJK text (not a math norm/bar).
+        const crossesCellBoundaryWithProse =
+          inTable &&
+          hasExtraPipes &&
+          /(?<!\\)\|/.test(inner) &&
+          /(?:[\u4e00-\u9fff][^\n|]*\||\|[^\n|]*[\u4e00-\u9fff]|^\d+(?:,\d{3})*(?:\.\d+)?\s*\|)/.test(
+            inner,
+          );
         const followedByDigit = /[0-9]/.test(nextAfterClose);
         const asymmetricTrailingSpace =
           /[ \t]/.test(lastInner) && !/[ \t]/.test(firstInner);
@@ -621,6 +663,7 @@ function protectCurrencyAndTableMathPipes(
         if (
           inner.length > 0 &&
           !crossesNormalTableSeparator &&
+          !crossesCellBoundaryWithProse &&
           !followedByDigit &&
           !asymmetricTrailingSpace &&
           !edgeNewline &&
@@ -675,7 +718,13 @@ export function prepareMarkdownForRender(markdown: string): string {
         .map((seg) =>
           seg.kind === 'code'
             ? seg.value
-            : normalizeLatexDelimitersInText(seg.value, seg.startLine, tableLines1, fullLines1),
+            : normalizeLatexDelimitersInText(
+                seg.value,
+                seg.startLine,
+                tableLines1,
+                fullLines1,
+                seg.startCol ?? 0,
+              ),
         )
         .join('');
     })

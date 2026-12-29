@@ -11,6 +11,7 @@ import {
 import {
   addPdfAnnotations,
   checkExpectedPdfVersion,
+  copyCachedPdfPassword,
   getCurrentPdfAuthorName,
   getPdfFileVersion,
   resolveActiveOrExplicitPdfPath,
@@ -25,6 +26,7 @@ export interface PdfOpContext {
   args: Record<string, unknown>;
   providerId?: string;
   model?: string;
+  expectedDocVersion?: string;
 }
 
 export interface PdfOpDef {
@@ -137,6 +139,7 @@ export async function runPdfOp(
     args,
     providerId: opts?.providerId,
     model: opts?.model,
+    expectedDocVersion: opts?.expectedDocVersion,
   };
 
   if (def.mutates(args)) {
@@ -600,19 +603,24 @@ registerPdfOp('redact', {
       typeof args.outputPath === 'string' && args.outputPath.trim()
         ? validatePdfFilePath(args.outputPath.trim(), false)
         : undefined;
-    return runPdfWorker(
+    const inPlace = args.inPlace === undefined ? false : args.inPlace;
+    const res = await runPdfWorker<Record<string, unknown>>(
       {
         command: 'redact',
         filePath,
         targets: Array.isArray(args.targets) ? args.targets : [],
         dryRun: args.dryRun === undefined ? true : args.dryRun,
-        inPlace: args.inPlace === undefined ? false : args.inPlace,
+        inPlace,
         allowPartial: args.allowPartial === undefined ? false : args.allowPartial,
         outputPath,
         scrubMetadata: args.scrubMetadata === undefined ? false : args.scrubMetadata,
       },
       45_000,
     );
+    if (!inPlace && res.ok && typeof res.outputPath === 'string' && res.outputPath.trim()) {
+      copyCachedPdfPassword(filePath, res.outputPath);
+    }
+    return res;
   },
 });
 
@@ -620,7 +628,7 @@ registerPdfOp('compare', {
   mutates: () => false, // If annotate=true, addPdfAnnotations handles its own backup/live-apply/reload
   label: () => '对比两份 PDF 版本',
   timeoutMs: 120_000,
-  run: async ({ filePath, args }) => {
+  run: async ({ filePath, args, expectedDocVersion }) => {
     const rawOther = typeof args.otherFilePath === 'string' ? args.otherFilePath.trim() : '';
     if (!rawOther) {
       return { ok: false, error: '缺少旧版 PDF 路径 otherFilePath' };
@@ -701,13 +709,28 @@ registerPdfOp('compare', {
 
     let annotateResult: Record<string, unknown> | undefined;
     if (annots.length > 0) {
-      annotateResult = await addPdfAnnotations({ filePath, annotations: annots.slice(0, 200) });
+      annotateResult = await addPdfAnnotations({
+        filePath,
+        annotations: annots.slice(0, 200),
+        expectedDocVersion,
+      });
+    }
+    if (annotateResult?.versionMismatch) {
+      return {
+        ...cmpRes,
+        ok: false,
+        versionMismatch: true,
+        error: String(annotateResult.error || '目标 PDF 文件版本已变化，已中止写入批注'),
+        annotated: false,
+        annotateResult,
+      };
     }
     return {
       ...cmpRes,
       annotated: Boolean(annotateResult?.ok),
       annotateResult,
       snapshotId: annotateResult?.snapshotId,
+      docVersion: annotateResult?.docVersion,
     };
   },
 });
@@ -753,19 +776,50 @@ registerPdfOp('translate', {
       : 'zh-CN';
     const mode = args.mode === 'bilingual' ? 'bilingual' : 'overlay';
     const glossary = typeof args.glossary === 'string' ? args.glossary.trim() : '';
-    const sp = Math.max(1, Number(args.startPage ?? 1));
-    const epRaw = args.endPage !== undefined ? Number(args.endPage) : sp + 4;
-    const ep = Math.max(sp, Math.min(sp + 29, epRaw));
-    const pages: number[] = [];
-    for (let p = sp; p <= ep; p++) pages.push(p);
+
+    let sp = 1;
+    if (args.startPage !== undefined && args.startPage !== null) {
+      const n = typeof args.startPage === 'number' ? args.startPage : Number.NaN;
+      if (!Number.isSafeInteger(n) || n < 1) {
+        return { ok: false, error: `无效的 startPage=${String(args.startPage)}（必须为 >= 1 的整数）` };
+      }
+      sp = n;
+    }
+    let explicitEndPage: number | undefined;
+    if (args.endPage !== undefined && args.endPage !== null) {
+      const n = typeof args.endPage === 'number' ? args.endPage : Number.NaN;
+      if (!Number.isSafeInteger(n) || n < 1) {
+        return { ok: false, error: `无效的 endPage=${String(args.endPage)}（必须为 >= 1 的整数）` };
+      }
+      if (n < sp) {
+        return { ok: false, error: `endPage=${n} 不能小于 startPage=${sp}` };
+      }
+      explicitEndPage = n;
+    }
 
     const outputPath =
       typeof args.outputPath === 'string' && args.outputPath.trim()
         ? validatePdfFilePath(args.outputPath.trim(), false)
         : undefined;
 
+    const extPayload: Record<string, unknown> = {
+      command: 'translate_extract',
+      filePath,
+    };
+    if (args.pages !== undefined) {
+      extPayload.pages = args.pages;
+    } else {
+      extPayload.startPage = sp;
+      if (explicitEndPage !== undefined) {
+        extPayload.endPage = explicitEndPage;
+      } else {
+        extPayload.defaultPageWindow = 5;
+      }
+    }
+
     const extRes = await runPdfWorker<{
       ok: boolean;
+      pages?: number[];
       blocks?: Array<{
         id: string;
         page: number;
@@ -777,8 +831,11 @@ registerPdfOp('translate', {
         flags?: number;
       }>;
       error?: string;
-    }>({ command: 'translate_extract', filePath, pages }, 45_000);
+    }>(extPayload, 45_000);
     if (!extRes.ok) return extRes as unknown as Record<string, unknown>;
+    const pages: number[] = Array.isArray(extRes.pages) && extRes.pages.length > 0
+      ? extRes.pages
+      : Array.from({ length: Math.min(30, (explicitEndPage ?? sp + 4) - sp + 1) }, (_, i) => sp + i);
 
     const blocks = extRes.blocks || [];
     if (blocks.length === 0) {

@@ -123,11 +123,58 @@ function normalizeInputSchema(raw: unknown): JsonSchemaObject {
   return { type: 'object', properties: {} };
 }
 
+const MCP_STDIO_ENV_ALLOWLIST = [
+  'PATH',
+  'Path',
+  'PATHEXT',
+  'SYSTEMROOT',
+  'SystemRoot',
+  'COMSPEC',
+  'ComSpec',
+  'WINDIR',
+  'TEMP',
+  'TMP',
+  'USERPROFILE',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'HOME',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'PROGRAMDATA',
+  'ProgramFiles',
+  'ProgramFiles(x86)',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'NODE_EXTRA_CA_CERTS',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+];
+
+function buildMinimalMcpEnv(extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of MCP_STDIO_ENV_ALLOWLIST) {
+    if (process.env[key] !== undefined) {
+      env[key] = process.env[key];
+    }
+  }
+  if (extraEnv) {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      if (k.trim()) env[k] = String(v);
+    }
+  }
+  return env;
+}
+
 class StdioMcpSession {
   private child: ChildProcessWithoutNullStreams | null = null;
   private rl: readline.Interface | null = null;
   private nextId = 1;
   private initialized = false;
+  private initPromise: Promise<void> | null = null;
   private pending = new Map<
     number,
     {
@@ -151,7 +198,7 @@ class StdioMcpSession {
     const child = spawn(this.config.command, this.config.args || [], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-      env: { ...process.env, ...(this.config.env || {}) },
+      env: buildMinimalMcpEnv(this.config.env),
     });
     this.child = child;
     this.initialized = false;
@@ -225,24 +272,39 @@ class StdioMcpSession {
   }
 
   private async initialize(timeoutMs = resolveDiscoveryTimeoutMs(this.config)): Promise<void> {
-    await this.request(
-      'initialize',
-      {
-        protocolVersion: '2024-11-05',
-        capabilities: {},
-        clientInfo: { name: 'gemini-office-hub', version: '0.1.0' },
-      },
-      timeoutMs,
-    );
-    this.initialized = true;
+    if (this.initialized) return;
+    if (this.initPromise) {
+      return this.initPromise;
+    }
+    const p = (async () => {
+      await this.request(
+        'initialize',
+        {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: { name: 'gemini-office-hub', version: '0.1.0' },
+        },
+        timeoutMs,
+      );
+      this.initialized = true;
+      try {
+        this.sendRaw({ jsonrpc: '2.0', method: 'notifications/initialized' });
+      } catch {
+        // ignore notification write failures
+      }
+    })();
+    this.initPromise = p;
     try {
-      this.sendRaw({ jsonrpc: '2.0', method: 'notifications/initialized' });
-    } catch {
-      // ignore notification write failures
+      await p;
+    } finally {
+      if (this.initPromise === p) {
+        this.initPromise = null;
+      }
     }
   }
 
   dispose(reason = 'MCP 会话已关闭'): void {
+    this.initPromise = null;
     for (const entry of this.pending.values()) {
       clearTimeout(entry.timer);
       entry.reject(new Error(reason));
@@ -273,6 +335,7 @@ class HttpMcpSession {
   private nextId = 1;
   private sessionId: string | null = null;
   private initialized = false;
+  private initPromise: Promise<void> | null = null;
 
   constructor(private readonly config: McpServerConfig) {}
 
@@ -356,28 +419,43 @@ class HttpMcpSession {
   }
 
   private async initialize(timeoutMs = resolveDiscoveryTimeoutMs(this.config)): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    await this.request(
-      'initialize',
-      {
-        protocolVersion: '2024-11-05',
-        capabilities: {},
-        clientInfo: { name: 'gemini-office-hub', version: '0.1.0' },
-      },
-      timeoutMs,
-    );
-    this.initialized = true;
-    const notifyBudgetMs = Math.min(1_500, deadline - Date.now());
-    if (notifyBudgetMs > 100) {
-      try {
-        await this.postJsonRpc({ jsonrpc: '2.0', method: 'notifications/initialized' }, notifyBudgetMs);
-      } catch {
-        // Optional notification on stateless servers
+    if (this.initialized) return;
+    if (this.initPromise) {
+      return this.initPromise;
+    }
+    const p = (async () => {
+      const deadline = Date.now() + timeoutMs;
+      await this.request(
+        'initialize',
+        {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: { name: 'gemini-office-hub', version: '0.1.0' },
+        },
+        timeoutMs,
+      );
+      this.initialized = true;
+      const notifyBudgetMs = Math.min(1_500, deadline - Date.now());
+      if (notifyBudgetMs > 100) {
+        try {
+          await this.postJsonRpc({ jsonrpc: '2.0', method: 'notifications/initialized' }, notifyBudgetMs);
+        } catch {
+          // Optional notification on stateless servers
+        }
+      }
+    })();
+    this.initPromise = p;
+    try {
+      await p;
+    } finally {
+      if (this.initPromise === p) {
+        this.initPromise = null;
       }
     }
   }
 
   dispose(): void {
+    this.initPromise = null;
     this.sessionId = null;
     this.initialized = false;
   }
@@ -546,6 +624,7 @@ class McpClientManager {
     const tools: McpToolInfo[] = [];
     const errors: Array<{ serverId: string; serverName: string; error: string }> = [];
     const nextIndex = new Map<string, { server: McpServerConfig; toolName: string }>();
+    const usedQualifiedNames = new Set<string>();
 
     for (const { entry, result } of settled) {
       if (result.error) {
@@ -556,7 +635,14 @@ class McpClientManager {
         });
       }
       for (const rt of result.tools) {
-        const qualifiedName = buildMcpQualifiedName(entry.serverSlug, rt.name);
+        const baseQualified = buildMcpQualifiedName(entry.serverSlug, rt.name);
+        let qualifiedName = baseQualified;
+        let suffixIdx = 2;
+        while (usedQualifiedNames.has(qualifiedName)) {
+          const suffix = `_${suffixIdx++}`;
+          qualifiedName = `${baseQualified.slice(0, Math.max(1, 63 - suffix.length))}${suffix}`;
+        }
+        usedQualifiedNames.add(qualifiedName);
         nextIndex.set(qualifiedName, { server: entry.server, toolName: rt.name });
         tools.push({
           serverId: entry.server.id,
@@ -602,8 +688,9 @@ class McpClientManager {
       return { ok: false, error: `未找到可用的 MCP 工具：${req.qualifiedName || req.toolName || ''}` };
     }
 
+    let session: StdioMcpSession | HttpMcpSession | undefined;
     try {
-      const session = this.getOrCreateSession(target.server);
+      session = this.getOrCreateSession(target.server);
       const callTimeoutMs = resolveServerTimeoutMs(target.server, DEFAULT_CALL_TIMEOUT_MS);
       const rawRes = (await session.request(
         'tools/call',
@@ -650,9 +737,19 @@ class McpClientManager {
         images: images.length > 0 ? images : undefined,
       };
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // Dispose dead/expired/timed-out sessions so the next tool call transparently re-initializes
+      if (
+        session &&
+        /超时|timeout|aborted|MCP HTTP 失败 \(404\)|MCP HTTP 失败 \(410\)|MCP HTTP 失败 \(5\d\d\)|fetch failed|ECONN|EPIPE|进程已退出|会话已关闭/i.test(
+          msg,
+        )
+      ) {
+        this.disposeSession(target.server.id, session);
+      }
       return {
         ok: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: msg,
       };
     }
   }

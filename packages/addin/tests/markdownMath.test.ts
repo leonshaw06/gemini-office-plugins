@@ -247,3 +247,54 @@ test('encodes parentheses inside PDF citation search phrases and survives malfor
     label: '第11页·积分饱和',
   });
 });
+
+test('P1-09: protects inline-code citations, GFM table currency+math pipes, ASCII currency, unclosed $$, and display math after inline code', async () => {
+  // 1) Inline code containing a citation must NOT be converted to a link, while bare `[[pdf:page:1]]` still unwraps
+  const inlineCodeSample = '示例：`format: [[pdf:page:1]]`，以及 `[[pdf:page:2|第2页]]`。';
+  const h1 = await renderToHast(inlineCodeSample);
+  const codeNodes1 = collectNodes(h1, (n) => n.type === 'element' && n.tagName === 'code');
+  assert.ok(codeNodes1.some((c) => getText(c) === 'format: [[pdf:page:1]]'));
+  const citeLinks1 = collectNodes(
+    h1,
+    (n) =>
+      n.type === 'element' &&
+      n.tagName === 'a' &&
+      typeof n.properties?.href === 'string' &&
+      n.properties.href.startsWith(CITATION_HREF_PREFIX),
+  );
+  assert.equal(citeLinks1.length, 1);
+
+  // 2) GFM table row with currency in col 1 and norm pipe math in col 2
+  const tableSample = [
+    '| 费用 | 范数 |',
+    '| --- | --- |',
+    '| 费用$100 | 范数$|x|$ |',
+  ].join('\n');
+  const h2 = await renderToHast(tableSample);
+  const rows2 = collectNodes(h2, (n) => n.type === 'element' && n.tagName === 'tr');
+  assert.equal(rows2.length, 2);
+  const tds2 = collectNodes(rows2[1]!, (n) => n.type === 'element' && n.tagName === 'td');
+  assert.equal(tds2.length, 2);
+  assert.equal(getText(tds2[0]!).trim(), '费用$100');
+  assert.deepEqual(getKatexAnnotations(h2), ['\\vert x\\vert']);
+
+  // 3) ASCII punctuation currency + math on same line
+  const asciiCurr = 'The cost is $100. Formula: $x=1$ and $25 USD for $y=2$.';
+  const h3 = await renderToHast(asciiCurr);
+  assert.deepEqual(getKatexAnnotations(h3), ['x=1', 'y=2']);
+  assert.ok(getText(h3).includes('cost is $100.'));
+
+  // 4) Unclosed $$ must not turn into literal `$\$` or pair with downstream $z$
+  const unclosedDouble = '流式输出未闭合 $$a + b\n\n下一段正常公式 $z=3$。';
+  const prep4 = prepareMarkdownForRender(unclosedDouble);
+  assert.ok(!prep4.includes('$\\$'));
+  const h4 = await renderToHast(unclosedDouble);
+  assert.deepEqual(getKatexAnnotations(h4), ['z=3']);
+
+  // 5) Display math `\[ ... \]` after inline code on the same line (including inside blockquote)
+  const afterCode = 'Run `cmd` \\[E = mc^2\\] now\n\n> Cite `fn()` \\[a^2 + b^2 = c^2\\]';
+  const h5 = await renderToHast(afterCode);
+  assert.deepEqual(getKatexAnnotations(h5), ['E = mc^2', 'a^2 + b^2 = c^2']);
+  const displayBlocks5 = collectNodes(h5, (n) => hasClass(n, 'katex-display'));
+  assert.equal(displayBlocks5.length, 2);
+});

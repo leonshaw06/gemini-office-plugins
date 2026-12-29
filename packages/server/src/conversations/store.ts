@@ -312,6 +312,8 @@ export interface SaveConversationInput {
   baseVersion?: number;
   /** When set (e.g., a late-settling stopped turn), patch only this message ID into existing disk history */
   patchMessageId?: string;
+  /** When true (explicit read-only turn resend truncation), allow replacing a longer history when baseVersion is current */
+  replaceHistory?: boolean;
 }
 
 function mergeStaleConversationMessages(
@@ -373,7 +375,7 @@ export function saveConversation(
   const shouldInspectDisk =
     Boolean(input.patchMessageId) ||
     (typeof input.baseVersion === 'number' && input.baseVersion < currentDiskVersion) ||
-    (existing !== undefined && input.messages.length < existing.messageCount);
+    (!input.replaceHistory && existing !== undefined && input.messages.length < existing.messageCount);
 
   if (shouldInspectDisk && fs.existsSync(filePath)) {
     const diskRecord = getConversation(id, dir);
@@ -390,6 +392,7 @@ export function saveConversation(
       ) {
         effectiveMessages = mergeStaleConversationMessages(diskRecord.messages, input.messages);
       } else if (
+        !input.replaceHistory &&
         input.messages.length > 0 &&
         input.messages.length < diskRecord.messages.length
       ) {
@@ -522,7 +525,11 @@ export function compactAllConversationMedia(overrideDir?: string): CompactMediaR
   };
 }
 
-export function deleteConversation(id: string, overrideDir?: string): boolean {
+export function deleteConversation(
+  id: string,
+  overrideDir?: string,
+  opts?: { skipPrune?: boolean },
+): boolean {
   if (!isValidConversationId(id)) return false;
   const dir = overrideDir ? path.resolve(overrideDir) : getConversationsDir();
   const filePath = getConversationFilePath(dir, id);
@@ -535,7 +542,7 @@ export function deleteConversation(id: string, overrideDir?: string): boolean {
   if (cache.delete(id)) {
     removed = true;
   }
-  if (removed) {
+  if (removed && !opts?.skipPrune) {
     pruneUnreferencedMedia(dir);
   }
   return removed;
@@ -561,7 +568,7 @@ export function deleteConversations(ids: string[]): BatchDeleteResult {
       continue;
     }
     try {
-      if (deleteConversation(id)) {
+      if (deleteConversation(id, undefined, { skipPrune: true })) {
         deletedIds.push(id);
       } else {
         missingIds.push(id);
@@ -569,6 +576,10 @@ export function deleteConversations(ids: string[]): BatchDeleteResult {
     } catch {
       failedIds.push(id);
     }
+  }
+
+  if (deletedIds.length > 0) {
+    pruneUnreferencedMedia(getConversationsDir());
   }
 
   return { deletedIds, missingIds, invalidIds, failedIds };

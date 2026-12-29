@@ -793,15 +793,15 @@ function formatParagraphRevisionFields(view: ParagraphRevisionView): ParagraphRe
 }
 
 /**
- * Inspects a list of Word paragraphs for Track Changes (deletions, insertions, moves),
- * computing each paragraph's effective current text (excluding tracked deletions) and
- * structured revision annotations while avoiding unnecessary IPC / binary image serialization.
+ * Inspects a list of Word paragraphs for Track Changes (deletions, insertions, moves)
+ * and native OMML math formulas (<m:oMath>), computing each paragraph's effective current
+ * text and structured revision/formula annotations while avoiding unnecessary image IPC.
  */
 async function inspectParagraphsRevisions(
   context: Word.RequestContext,
   paragraphs: Word.Paragraph[],
   rawTexts: string[],
-  options?: { bodyHasTrackedChanges?: boolean | null },
+  options?: { bodyHasTrackedChanges?: boolean | null; includeMathOoxml?: boolean },
 ): Promise<ParagraphRevisionView[]> {
   const views: ParagraphRevisionView[] = rawTexts.map((rawText) => ({
     currentText: rawText,
@@ -809,13 +809,16 @@ async function inspectParagraphsRevisions(
     revisionStatus: 'none',
   }));
 
-  if (paragraphs.length === 0 || options?.bodyHasTrackedChanges === false) {
+  if (paragraphs.length === 0) {
     return views;
   }
 
-  const hasApi16 = supportsWordApi('1.6');
-  const hasApi17 = supportsWordApi('1.7');
-  const hasApi14 = supportsWordApi('1.4');
+  const includeMathOoxml = options?.includeMathOoxml !== false;
+  const skipTrackedScan = options?.bodyHasTrackedChanges === false;
+
+  const hasApi16 = !skipTrackedScan && supportsWordApi('1.6');
+  const hasApi17 = !skipTrackedScan && supportsWordApi('1.7');
+  const hasApi14 = !skipTrackedScan && supportsWordApi('1.4');
 
   let tcCols: Array<Word.TrackedChangeCollection | null> = paragraphs.map(() => null);
   let textCurrentRes: Array<OfficeExtension.ClientResult<string> | null> = paragraphs.map(() => null);
@@ -823,7 +826,7 @@ async function inspectParagraphsRevisions(
   let detectedApi16Ok = false;
   let detectedApi17Ok = false;
 
-  if (hasApi16 || hasApi17) {
+  if (!skipTrackedScan && (hasApi16 || hasApi17)) {
     try {
       if (hasApi16) {
         tcCols = paragraphs.map((p) => {
@@ -871,34 +874,55 @@ async function inspectParagraphsRevisions(
     }
   }
 
+  const flaggedSet = new Set<number>();
   const flaggedIndices: number[] = [];
-  for (let i = 0; i < paragraphs.length; i++) {
-    const tcItems = detectedApi16Ok ? tcCols[i]?.items || [] : [];
-    const hasNonFormatTc = tcItems.some((tc) => {
-      const t = String(tc.type);
-      return t !== 'Formatted' && t !== 'None';
-    });
-    const hasDeletedViaGetText =
-      detectedApi17Ok &&
-      textCurrentRes[i] !== null &&
-      textWithDelRes[i] !== null &&
-      textCurrentRes[i]!.value !== textWithDelRes[i]!.value;
+  if (!skipTrackedScan) {
+    for (let i = 0; i < paragraphs.length; i++) {
+      const tcItems = detectedApi16Ok ? tcCols[i]?.items || [] : [];
+      const hasNonFormatTc = tcItems.some((tc) => {
+        const t = String(tc.type);
+        return t !== 'Formatted' && t !== 'None';
+      });
+      const hasDeletedViaGetText =
+        detectedApi17Ok &&
+        textCurrentRes[i] !== null &&
+        textWithDelRes[i] !== null &&
+        textCurrentRes[i]!.value !== textWithDelRes[i]!.value;
 
-    if (detectedApi16Ok) {
-      if (hasNonFormatTc || hasDeletedViaGetText) {
+      if (detectedApi16Ok) {
+        if (hasNonFormatTc || hasDeletedViaGetText) {
+          flaggedSet.add(i);
+          flaggedIndices.push(i);
+        }
+      } else if (detectedApi17Ok) {
+        if (hasDeletedViaGetText) {
+          flaggedSet.add(i);
+          flaggedIndices.push(i);
+        }
+      } else if (rawTexts[i]!.trim().length > 0 && flaggedIndices.length < 100) {
+        // Older WordApi < 1.6 fallback: inspect non-empty paragraphs
+        flaggedSet.add(i);
         flaggedIndices.push(i);
       }
-    } else if (detectedApi17Ok) {
-      if (hasDeletedViaGetText) {
-        flaggedIndices.push(i);
-      }
-    } else if (rawTexts[i]!.trim().length > 0 && flaggedIndices.length < 100) {
-      // Older WordApi < 1.6 fallback: inspect non-empty paragraphs
-      flaggedIndices.push(i);
     }
   }
 
-  if (flaggedIndices.length === 0) {
+  // Also inspect non-flagged non-empty paragraphs (up to 120) via OOXML so native OMML formulas
+  // (<m:oMath>) are linearized even in normal documents without pending Tracked Changes.
+  const mathOnlyIndices: number[] = [];
+  if (includeMathOoxml) {
+    const MAX_MATH_OOXML_SCAN = 120;
+    for (let i = 0; i < paragraphs.length && mathOnlyIndices.length < MAX_MATH_OOXML_SCAN; i++) {
+      if (flaggedSet.has(i)) continue;
+      if (rawTexts[i]!.trim().length === 0) continue;
+      if (typeof paragraphs[i]?.getOoxml === 'function') {
+        mathOnlyIndices.push(i);
+      }
+    }
+  }
+
+  const allCandidateIndices = [...flaggedIndices, ...mathOnlyIndices];
+  if (allCandidateIndices.length === 0) {
     return views;
   }
 
@@ -906,7 +930,7 @@ async function inspectParagraphsRevisions(
   const ooxmlIndices: number[] = [];
   const fallbackIndices: number[] = [];
   try {
-    const picProbes = flaggedIndices.map((idx) => {
+    const picProbes = allCandidateIndices.map((idx) => {
       const firstPic = paragraphs[idx]!.inlinePictures.getFirstOrNullObject();
       firstPic.load('isNullObject');
       return { idx, firstPic };
@@ -915,14 +939,14 @@ async function inspectParagraphsRevisions(
     for (const { idx, firstPic } of picProbes) {
       if (firstPic.isNullObject) {
         ooxmlIndices.push(idx);
-      } else {
+      } else if (flaggedSet.has(idx)) {
         fallbackIndices.push(idx);
       }
     }
   } catch {
-    for (const idx of flaggedIndices) {
+    for (const idx of allCandidateIndices) {
       if (/[\u0001\ufffc]/.test(rawTexts[idx]!)) {
-        fallbackIndices.push(idx);
+        if (flaggedSet.has(idx)) fallbackIndices.push(idx);
       } else {
         ooxmlIndices.push(idx);
       }
@@ -930,8 +954,12 @@ async function inspectParagraphsRevisions(
   }
 
   const applyParsedOrFallback = (idx: number, ooxml: string | null) => {
+    const isTrackedCandidate = flaggedSet.has(idx);
     if (!ooxml) {
-      fallbackIndices.push(idx);
+      if (isTrackedCandidate) fallbackIndices.push(idx);
+      return;
+    }
+    if (!isTrackedCandidate && !ooxml.includes('oMath')) {
       return;
     }
     const parsed = parseWordSingleParagraphOoxml(ooxml);
@@ -943,7 +971,10 @@ async function inspectParagraphsRevisions(
         parsed.currentText.trim().length === 0 &&
         !parsed.hasTextRevisions)
     ) {
-      fallbackIndices.push(idx);
+      if (isTrackedCandidate) fallbackIndices.push(idx);
+      return;
+    }
+    if (!isTrackedCandidate && !parsed.hasMath) {
       return;
     }
     views[idx] = buildRevisionViewFromParsed(rawTexts[idx]!, parsed);
@@ -965,7 +996,7 @@ async function inspectParagraphsRevisions(
           await context.sync();
           applyParsedOrFallback(idx, single.value || null);
         } catch {
-          fallbackIndices.push(idx);
+          if (flaggedSet.has(idx)) fallbackIndices.push(idx);
         }
       }
     }
@@ -1063,7 +1094,8 @@ async function inspectParagraphsRevisions(
 }
 
 /**
- * Inspects a Word.Range (selection, search hit, or tracked-change range) for Track Changes.
+ * Inspects a Word.Range (selection, search hit, or tracked-change range) for Track Changes
+ * and native OMML math formulas.
  */
 async function inspectRangeRevision(
   context: Word.RequestContext,
@@ -1073,6 +1105,7 @@ async function inspectRangeRevision(
     bodyHasTrackedChanges?: boolean | null;
     skipTrackedCheck?: boolean;
     hasInlinePicture?: boolean;
+    includeMathOoxml?: boolean;
   },
 ): Promise<ParagraphRevisionView> {
   const defaultView: ParagraphRevisionView = {
@@ -1081,21 +1114,24 @@ async function inspectRangeRevision(
     revisionStatus: 'none',
   };
 
-  if (options?.bodyHasTrackedChanges === false) {
-    return defaultView;
-  }
+  const includeMathOoxml = options?.includeMathOoxml !== false;
+  let rangeHasTracked = options?.bodyHasTrackedChanges !== false;
 
-  if (!options?.skipTrackedCheck && supportsWordApi('1.6')) {
+  if (rangeHasTracked && !options?.skipTrackedCheck && supportsWordApi('1.6')) {
     try {
       const firstTc = range.getTrackedChanges().getFirstOrNullObject();
       firstTc.load('isNullObject');
       await context.sync();
       if (firstTc.isNullObject) {
-        return defaultView;
+        rangeHasTracked = false;
       }
     } catch {
       // Continue conservatively
     }
+  }
+
+  if (!rangeHasTracked && !includeMathOoxml) {
+    return defaultView;
   }
 
   let hasPic = options?.hasInlinePicture;
@@ -1110,17 +1146,24 @@ async function inspectRangeRevision(
     }
   }
 
-  if (!hasPic) {
+  if (!hasPic && typeof range.getOoxml === 'function') {
     try {
       const ooxmlRes = range.getOoxml();
       await context.sync();
-      const parsed = parseWordRangeOoxml(ooxmlRes.value || '');
-      if (parsed) {
-        return buildRevisionViewFromParsed(rawText, parsed);
+      const rawOoxml = ooxmlRes.value || '';
+      if (rangeHasTracked || rawOoxml.includes('oMath')) {
+        const parsed = parseWordRangeOoxml(rawOoxml);
+        if (parsed && (rangeHasTracked || parsed.hasMath)) {
+          return buildRevisionViewFromParsed(rawText, parsed);
+        }
       }
     } catch {
       // Fall through to getReviewedText
     }
+  }
+
+  if (!rangeHasTracked) {
+    return defaultView;
   }
 
   if (supportsWordApi('1.4')) {
@@ -1235,6 +1278,97 @@ async function applyFineGrainedTextEdit(
   let rangeMathObjects: ParsedWordMathObject[] = [];
   const rangeHasTracked = readHasTrackedChangesProbe(rangeTrackedProbe);
 
+function decodeSimpleXmlText(text: string): string {
+  return text
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+function extractFlatTextFromOmmlXml(rawOmmlXml: string): string {
+  if (!rawOmmlXml) return '';
+  const parts: string[] = [];
+  const re = /<(?:[a-zA-Z0-9_-]+:)?(?:t|delText)(?:\s[^>]*)?>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?(?:t|delText)>/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(rawOmmlXml)) !== null) {
+    parts.push(decodeSimpleXmlText(m[1] || ''));
+  }
+  return parts.join('');
+}
+
+function locateMathSpansInText(
+  oldText: string,
+  mathObjects: ParsedWordMathObject[],
+): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = [];
+  let cursor = 0;
+  for (const mo of mathObjects) {
+    const flat = extractFlatTextFromOmmlXml(mo.rawOmmlXml);
+    const candidates = Array.from(
+      new Set([mo.linearizedText, flat, flat.replace(/\s+/g, '')].filter((s) => s && s.length > 0)),
+    );
+    let matched = false;
+    for (const cand of candidates) {
+      const idx = oldText.indexOf(cand, cursor);
+      if (idx >= 0) {
+        spans.push({ start: idx, end: idx + cand.length });
+        cursor = idx + cand.length;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      for (const cand of candidates) {
+        const idx = oldText.indexOf(cand);
+        if (idx >= 0) {
+          spans.push({ start: idx, end: idx + cand.length });
+          matched = true;
+          break;
+        }
+      }
+    }
+  }
+  return spans;
+}
+
+function checkHunksTouchMath(
+  hunks: TextDiffHunk[],
+  mathObjects: ParsedWordMathObject[],
+  mathSpans: Array<{ start: number; end: number }>,
+): boolean {
+  if (mathObjects.length === 0) return false;
+  for (const h of hunks) {
+    if (h.oldText && h.oldText.includes('[OMML_FORMULA:')) return true;
+    // Exact offset overlap check (catches single-char edits, collapsed spans, AND pure insertions inside formulas)
+    for (const sp of mathSpans) {
+      if (h.kind === 'insert') {
+        if (h.start > sp.start && h.start < sp.end) return true;
+      } else {
+        if (h.start < sp.end && h.end > sp.start) return true;
+      }
+    }
+    // Fallback text check against both linearized and raw flattened OMML representations
+    if (h.oldText) {
+      for (const mo of mathObjects) {
+        const flat = extractFlatTextFromOmmlXml(mo.rawOmmlXml);
+        for (const repr of [mo.linearizedText, flat]) {
+          if (!repr) continue;
+          if (
+            h.oldText.includes(repr) ||
+            (h.oldText.length >= 2 && repr.includes(h.oldText)) ||
+            (repr.length <= 2 && repr.includes(h.oldText))
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
   if (
     rangeHasTracked === true ||
     (rangeHasTracked === null && options?.hasTrackedChanges !== false)
@@ -1259,8 +1393,11 @@ async function applyFineGrainedTextEdit(
       hasPreExistingDeletions = true;
       oldText = revView.currentText;
     }
-  } else if (typeof targetRange.getOoxml === 'function') {
-    // Lightweight guard: detect native OMML math objects before plain-text edits can clobber them
+  }
+
+  // Always check targetRange OOXML directly if mathObjects wasn't already populated
+  // (covers normal non-tracked ranges AND tracked ranges containing inline pictures).
+  if (rangeMathObjects.length === 0 && typeof targetRange.getOoxml === 'function') {
     try {
       const ooxmlRes = targetRange.getOoxml();
       await context.sync();
@@ -1277,6 +1414,7 @@ async function applyFineGrainedTextEdit(
   }
 
   const rangeHasMath = rangeMathObjects.length > 0;
+  const mathSpans = rangeHasMath ? locateMathSpansInText(oldText, rangeMathObjects) : [];
 
   const diff = computeFineGrainedDiff(oldText, normalizedNew);
   if (diff.unchanged) {
@@ -1290,22 +1428,10 @@ async function applyFineGrainedTextEdit(
     };
   }
 
-  if (rangeHasMath) {
-    const touchesMath = diff.hunks.some((h) => {
-      if (!h.oldText) return false;
-      if (h.oldText.includes('[OMML_FORMULA:')) return true;
-      return rangeMathObjects.some(
-        (mo) =>
-          mo.linearizedText.length > 0 &&
-          (h.oldText.includes(mo.linearizedText) ||
-            (h.oldText.length >= 2 && mo.linearizedText.includes(h.oldText))),
-      );
-    });
-    if (touchesMath) {
-      throw new Error(
-        '目标段落包含原生 Word 公式对象（OMML），已阻止纯文本修改覆盖公式以防结构失真；请仅对公式旁的正文执行局部替换。',
-      );
-    }
+  if (rangeHasMath && checkHunksTouchMath(diff.hunks, rangeMathObjects, mathSpans)) {
+    throw new Error(
+      '目标段落包含原生 Word 公式对象（OMML），已阻止纯文本修改覆盖公式以防结构失真；请仅对公式旁的正文执行局部替换。',
+    );
   }
 
   // If line breaks differ structurally (multi-paragraph edit inside a single range), replace directly.
@@ -1373,6 +1499,12 @@ async function applyFineGrainedTextEdit(
       },
     ];
     isTrimmedSpan = true;
+    // Re-check OMML protection after collapsing scattered edits into a single span
+    if (rangeHasMath && checkHunksTouchMath(hunksToApply, rangeMathObjects, mathSpans)) {
+      throw new Error(
+        '目标段落包含原生 Word 公式对象（OMML），合并后的大范围局部修改会跨越并覆盖原生公式；请拆分为公式前后各自的局部替换。',
+      );
+    }
   }
 
   const baseStart = hasDesktop14 ? targetRange.start : -1;
@@ -2283,7 +2415,7 @@ export class WordHostAdapter implements HostAdapter {
         totalTrackedChanges !== null ? totalTrackedChanges > 0 : null;
 
       let selView: ParagraphRevisionView | null = null;
-      if (rawSelText.length > 0 && bodyHasTrackedChanges !== false) {
+      if (rawSelText.length > 0) {
         selView = await inspectRangeRevision(context, selection, rawSelText, {
           bodyHasTrackedChanges,
         });
@@ -2720,8 +2852,17 @@ export class WordHostAdapter implements HostAdapter {
         return `添加批注：${String(a.commentText || '').slice(0, 32)}`;
       case 'word_insert_table':
         return `插入 Word 表格（${Array.isArray(a.rows) ? a.rows.length : 0} 行）`;
-      case 'word_insert_formatted_html':
-        return '插入格式化章节内容 (HTML)';
+      case 'word_insert_formatted_html': {
+        const loc =
+          a.location === 'selection'
+            ? '当前选区'
+            : a.location === 'after_paragraph'
+              ? typeof a.paragraphIndex === 'number' && Number.isSafeInteger(a.paragraphIndex) && a.paragraphIndex >= 0
+                ? `第 ${a.paragraphIndex + 1} 段后`
+                : '（缺少 paragraphIndex）'
+              : '文档末尾';
+        return `插入格式化章节内容到${loc} (HTML)`;
+      }
       case 'word_resolve_tracked_changes': {
         const parsed = parseResolveTrackedChangesArgs(a);
         if (!parsed.ok) {
@@ -2770,13 +2911,24 @@ export class WordHostAdapter implements HostAdapter {
           a.location === 'selection'
             ? '当前选区'
             : a.location === 'after_paragraph'
-              ? `第 ${Number(a.paragraphIndex ?? 0) + 1} 段后`
+              ? typeof a.paragraphIndex === 'number' && Number.isSafeInteger(a.paragraphIndex) && a.paragraphIndex >= 0
+                ? `第 ${a.paragraphIndex + 1} 段后`
+                : '（缺少 paragraphIndex）'
               : '文档末尾';
         const verb = typeof a.prompt === 'string' && a.prompt.trim() && !a.imageId ? '生成并插入图片到' : '插入图片到';
         return `${verb}${target}`;
       }
-      case 'word_insert_diagram':
-        return `渲染并插入 ${a.format === 'svg' ? 'SVG' : 'Mermaid'} 图表到 Word`;
+      case 'word_insert_diagram': {
+        const target =
+          a.location === 'selection'
+            ? '当前选区'
+            : a.location === 'after_paragraph'
+              ? typeof a.paragraphIndex === 'number' && Number.isSafeInteger(a.paragraphIndex) && a.paragraphIndex >= 0
+                ? `第 ${a.paragraphIndex + 1} 段后`
+                : '（缺少 paragraphIndex）'
+              : '文档末尾';
+        return `渲染并插入 ${a.format === 'svg' ? 'SVG' : 'Mermaid'} 图表到${target}`;
+      }
       default:
         return call.name;
     }
@@ -2856,8 +3008,9 @@ export class WordHostAdapter implements HostAdapter {
         para.select(Word.SelectionMode.select);
         await context.sync();
       } else if (target.kind === 'search') {
-        const matches = context.document.body.search(target.query, {
+        const matches = context.document.body.search(escapeWordFindLiteral(target.query), {
           matchCase: false,
+          matchWildcards: false,
           ignorePunct: true,
         });
         matches.load('items');
@@ -2901,7 +3054,7 @@ export class WordHostAdapter implements HostAdapter {
       let headings: Array<Record<string, unknown>> = [];
       let deletedHeadings: Array<{ index: number; style: string; deletedText: string }> = [];
 
-      if (rawHeadingItems.length > 0 && bodyHasTrackedChanges !== false) {
+      if (rawHeadingItems.length > 0) {
         const headingViews = await inspectParagraphsRevisions(
           context,
           rawHeadingItems.map((h) => h.para),
@@ -2926,12 +3079,6 @@ export class WordHostAdapter implements HostAdapter {
             });
           }
         }
-      } else {
-        headings = rawHeadingItems.map((h) => ({
-          index: h.index,
-          style: h.style,
-          text: h.text,
-        }));
       }
 
       let nonEmptyPreview: Array<Record<string, unknown>> | undefined;
@@ -2940,7 +3087,7 @@ export class WordHostAdapter implements HostAdapter {
           .map((p, index) => ({ index, para: p, style: p.style, text: p.text.trim() }))
           .filter((p) => p.text.length > 0)
           .slice(0, 18);
-        if (previewCandidates.length > 0 && bodyHasTrackedChanges !== false) {
+        if (previewCandidates.length > 0) {
           const previewViews = await inspectParagraphsRevisions(
             context,
             previewCandidates.map((p) => p.para),
@@ -3098,7 +3245,7 @@ export class WordHostAdapter implements HostAdapter {
       const bodyHasTrackedChanges = readHasTrackedChangesProbe(trackedProbe);
       const rawSelText = sel.text;
       const selView =
-        rawSelText.length > 0 && bodyHasTrackedChanges !== false
+        rawSelText.length > 0
           ? await inspectRangeRevision(context, sel, rawSelText, { bodyHasTrackedChanges })
           : ({ currentText: rawSelText, rawText: rawSelText, revisionStatus: 'none' } as ParagraphRevisionView);
 
@@ -3384,109 +3531,130 @@ export class WordHostAdapter implements HostAdapter {
       const cleanedValuesMap = new Map<number, string[][]>();
       const tableCellRevisionsMap = new Map<number, Array<Record<string, unknown>>>();
 
-      if (bodyHasTrackedChanges !== false) {
-        for (const { index, table } of selected) {
-          const tblHasTc = readHasTrackedChangesProbe(tableTrackedProbes.get(index) ?? null);
-          if (tblHasTc === false) continue;
-
+      for (const { index, table } of selected) {
+        const tblHasTc =
+          bodyHasTrackedChanges === false
+            ? false
+            : readHasTrackedChangesProbe(tableTrackedProbes.get(index) ?? null);
+        let tblHasMath = false;
+        if (tblHasTc === false && typeof table.getRange === 'function') {
           try {
-            const rowsCol = tableRowsMap.get(index);
-            if (!rowsCol) continue;
-            const rowItems = rowsCol.items;
-            const cellCols = rowItems.map((r) => {
-              const cells = r.cells;
-              cells.load('items');
-              return cells;
-            });
-            await context.sync();
-
-            // Probe each cell for tracked changes in one batch
-            const cellRefs: Array<{
-              row: number;
-              col: number;
-              cell: Word.TableCell;
-              probe: Word.TrackedChange | null;
-            }> = [];
-            for (let r = 0; r < cellCols.length; r++) {
-              const cItems = cellCols[r]!.items;
-              for (let c = 0; c < cItems.length; c++) {
-                cellRefs.push({
-                  row: r,
-                  col: c,
-                  cell: cItems[c]!,
-                  probe: queueHasTrackedChangesProbe(cItems[c]!.body),
-                });
-              }
-            }
-            if (cellRefs.some((cr) => cr.probe !== null)) {
+            const tr = table.getRange();
+            if (typeof tr.getOoxml === 'function') {
+              const ooxmlRes = tr.getOoxml();
               await context.sync();
+              tblHasMath = Boolean(ooxmlRes.value && ooxmlRes.value.includes('oMath'));
             }
+          } catch {
+            tblHasMath = false;
+          }
+        }
+        if (tblHasTc === false && !tblHasMath) continue;
 
-            const dirtyCells = cellRefs.filter((cr) => {
-              const hasTc = readHasTrackedChangesProbe(cr.probe);
-              return hasTc !== false;
-            });
-            if (dirtyCells.length === 0) continue;
+        try {
+          const rowsCol = tableRowsMap.get(index);
+          if (!rowsCol) continue;
+          const rowItems = rowsCol.items;
+          const cellCols = rowItems.map((r) => {
+            const cells = r.cells;
+            cells.load('items');
+            return cells;
+          });
+          await context.sync();
 
-            // Load paragraphs only for dirty cells
-            const cellParaCols = dirtyCells.map((dc) => {
-              const paras = dc.cell.body.paragraphs;
-              paras.load('items/text');
-              return { dc, paras };
-            });
-            await context.sync();
-
-            const flatParas: Word.Paragraph[] = [];
-            const flatRawTexts: string[] = [];
-            const cellRanges: Array<{ row: number; col: number; start: number; count: number }> = [];
-            for (const { dc, paras } of cellParaCols) {
-              cellRanges.push({
-                row: dc.row,
-                col: dc.col,
-                start: flatParas.length,
-                count: paras.items.length,
+          // Probe each cell for tracked changes in one batch
+          const cellRefs: Array<{
+            row: number;
+            col: number;
+            cell: Word.TableCell;
+            probe: Word.TrackedChange | null;
+          }> = [];
+          for (let r = 0; r < cellCols.length; r++) {
+            const cItems = cellCols[r]!.items;
+            for (let c = 0; c < cItems.length; c++) {
+              cellRefs.push({
+                row: r,
+                col: c,
+                cell: cItems[c]!,
+                probe: tblHasTc === false ? null : queueHasTrackedChangesProbe(cItems[c]!.body),
               });
-              for (const p of paras.items) {
-                flatParas.push(p);
-                flatRawTexts.push(p.text);
-              }
             }
+          }
+          if (cellRefs.some((cr) => cr.probe !== null)) {
+            await context.sync();
+          }
 
-            const views = await inspectParagraphsRevisions(context, flatParas, flatRawTexts, {
-              bodyHasTrackedChanges: true,
+          const dirtyCells = tblHasMath
+            ? cellRefs.slice(0, 120)
+            : cellRefs.filter((cr) => {
+                const hasTc = readHasTrackedChangesProbe(cr.probe);
+                return hasTc !== false;
+              });
+          if (dirtyCells.length === 0) continue;
+
+          // Load paragraphs only for dirty/math-bearing cells
+          const cellParaCols = dirtyCells.map((dc) => {
+            const paras = dc.cell.body.paragraphs;
+            paras.load('items/text');
+            return { dc, paras };
+          });
+          await context.sync();
+
+          const flatParas: Word.Paragraph[] = [];
+          const flatRawTexts: string[] = [];
+          const cellRanges: Array<{ row: number; col: number; start: number; count: number }> = [];
+          for (const { dc, paras } of cellParaCols) {
+            cellRanges.push({
+              row: dc.row,
+              col: dc.col,
+              start: flatParas.length,
+              count: paras.items.length,
             });
+            for (const p of paras.items) {
+              flatParas.push(p);
+              flatRawTexts.push(p.text);
+            }
+          }
 
-            const clonedValues = (table.values || []).map((row) => [...row]);
-            const cellRevs: Array<Record<string, unknown>> = [];
+          const views = await inspectParagraphsRevisions(context, flatParas, flatRawTexts, {
+            bodyHasTrackedChanges: tblHasTc === false ? false : true,
+          });
 
-            for (const cr of cellRanges) {
-              const sliceViews = views.slice(cr.start, cr.start + cr.count);
-              const anyRev = sliceViews.some((v) => v.revisionStatus !== 'none');
-              if (!anyRev) continue;
+          const clonedValues = (table.values || []).map((row) => [...row]);
+          const cellRevs: Array<Record<string, unknown>> = [];
+          let anyCellUpdated = false;
 
-              const activeText = sliceViews
-                .filter((v) => v.revisionStatus !== 'deleted')
-                .map((v) => v.currentText)
-                .join('\n');
-              const deletedText = sliceViews
-                .map((v) => v.deletedText || '')
-                .filter(Boolean)
-                .join('\n');
-              const annotatedText = sliceViews
-                .map((v) =>
-                  v.revisionStatus === 'deleted'
-                    ? `[-${v.deletedText || v.rawText}-]`
-                    : v.revisionStatus === 'inserted'
-                      ? `{+${v.currentText}+}`
-                      : v.revisionStatus === 'modified' && v.annotatedText
-                        ? v.annotatedText
-                        : v.currentText,
-                )
-                .join('\n');
+          for (const cr of cellRanges) {
+            const sliceViews = views.slice(cr.start, cr.start + cr.count);
+            const anyRev = sliceViews.some((v) => v.revisionStatus !== 'none');
+            const anyMath = sliceViews.some((v) => v.hasMath);
+            if (!anyRev && !anyMath) continue;
 
-              if (clonedValues[cr.row] && cr.col < clonedValues[cr.row]!.length) {
-                clonedValues[cr.row]![cr.col] = activeText;
-              }
+            const activeText = sliceViews
+              .filter((v) => v.revisionStatus !== 'deleted')
+              .map((v) => v.currentText)
+              .join('\n');
+            if (clonedValues[cr.row] && cr.col < clonedValues[cr.row]!.length) {
+              clonedValues[cr.row]![cr.col] = activeText;
+              anyCellUpdated = true;
+            }
+            if (!anyRev) continue;
+
+            const deletedText = sliceViews
+              .map((v) => v.deletedText || '')
+              .filter(Boolean)
+              .join('\n');
+            const annotatedText = sliceViews
+              .map((v) =>
+                v.revisionStatus === 'deleted'
+                  ? `[-${v.deletedText || v.rawText}-]`
+                  : v.revisionStatus === 'inserted'
+                    ? `{+${v.currentText}+}`
+                    : v.revisionStatus === 'modified' && v.annotatedText
+                      ? v.annotatedText
+                      : v.currentText,
+              )
+              .join('\n');
               const allDeleted =
                 sliceViews.every((v) => v.revisionStatus === 'deleted' || !v.currentText.trim()) &&
                 sliceViews.some((v) => v.revisionStatus === 'deleted');
@@ -3504,15 +3672,16 @@ export class WordHostAdapter implements HostAdapter {
               });
             }
 
-            if (cellRevs.length > 0) {
+            if (anyCellUpdated || cellRevs.length > 0) {
               cleanedValuesMap.set(index, clonedValues);
+            }
+            if (cellRevs.length > 0) {
               tableCellRevisionsMap.set(index, cellRevs);
             }
           } catch {
-            // Best-effort cell revision cleanup; never fail table reading
+            // Best-effort cell revision / OMML cleanup; never fail table reading
           }
         }
-      }
 
       return {
         totalTables: total,
@@ -3809,10 +3978,7 @@ export class WordHostAdapter implements HostAdapter {
           }
           const searchNorm = searchText.replace(/\r\n/g, '\n');
 
-          // Word's Range.search() fails when the search string exceeds 255 characters or contains
-          // certain control chars. Fall back to JS substring matching inside the paragraph's effective
-          // current text and apply the fine-grained diff strictly to the matched slice.
-          if (searchNorm.length > MAX_SAFE_WORD_SEARCH_LEN || containsUnsafeWordFindChar(searchNorm)) {
+          const replaceViaEffectiveParagraphs = async () => {
             const paragraphs = body.paragraphs;
             paragraphs.load('items/text');
             const trackedProbe = queueHasTrackedChangesProbe(body);
@@ -3997,6 +4163,13 @@ export class WordHostAdapter implements HostAdapter {
               newText,
               ...applied,
             };
+          };
+
+          // Word's Range.search() fails when the search string exceeds 255 characters or contains
+          // certain control chars. Fall back to JS substring matching inside the paragraph's effective
+          // current text and apply the fine-grained diff strictly to the matched slice.
+          if (searchNorm.length > MAX_SAFE_WORD_SEARCH_LEN || containsUnsafeWordFindChar(searchNorm)) {
+            return await replaceViaEffectiveParagraphs();
           }
 
           let scope: Word.Body | Word.Paragraph = body;
@@ -4093,6 +4266,18 @@ export class WordHostAdapter implements HostAdapter {
           }
 
           if (!hit) {
+            if (bodyHasTrackedChanges !== false) {
+              // Short phrases (<=220 chars) spanning across an inline <w:del> revision won't be matched
+              // by Word's Range.search(); fall back to matching against effective currentText before failing.
+              try {
+                return await replaceViaEffectiveParagraphs();
+              } catch (effErr) {
+                const effMsg = effErr instanceof Error ? effErr.message : String(effErr);
+                if (!effMsg.includes('未找到精确匹配文本')) {
+                  throw effErr;
+                }
+              }
+            }
             const existedInDeleted =
               deletedHitCount > 0 ||
               Boolean(
@@ -4290,7 +4475,10 @@ export class WordHostAdapter implements HostAdapter {
           await context.sync();
           if (paras.items[paragraphIndex]) scope = paras.items[paragraphIndex]!;
         }
-        const matches = scope.search(searchText, { matchCase: false });
+        const matches = scope.search(escapeWordFindLiteral(searchText), {
+          matchCase: false,
+          matchWildcards: false,
+        });
         matches.load('items');
         await context.sync();
         if (!matches.items[0]) {
@@ -4383,8 +4571,19 @@ export class WordHostAdapter implements HostAdapter {
       return { callId: call.id, name: call.name, ok: false, error: 'html 不能为空' };
     }
     const location = String(call.args.location || 'end');
+    const rawParaIdx = call.args.paragraphIndex;
     const paragraphIndex =
-      call.args.paragraphIndex !== undefined ? Number(call.args.paragraphIndex) : undefined;
+      typeof rawParaIdx === 'number' && Number.isSafeInteger(rawParaIdx) && rawParaIdx >= 0
+        ? rawParaIdx
+        : undefined;
+    if (location === 'after_paragraph' && paragraphIndex === undefined) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: 'location 为 "after_paragraph" 时必须提供有效的非负整数 paragraphIndex',
+      };
+    }
     const trackChanges = call.args.trackChanges !== false;
 
     const res = await Word.run(async (context) => {
@@ -4521,6 +4720,25 @@ export class WordHostAdapter implements HostAdapter {
                 nextCellText,
               );
             } else {
+              if (typeof cell.body.getOoxml === 'function') {
+                try {
+                  const cellOoxmlRes = cell.body.getOoxml();
+                  await context.sync();
+                  const cellOoxml = cellOoxmlRes.value || '';
+                  if (cellOoxml.includes('oMath')) {
+                    const parsedCell = parseWordRangeOoxml(cellOoxml);
+                    if (parsedCell?.hasMath) {
+                      throw new Error(
+                        `第 ${r + 1} 行第 ${col + 1} 列单元格包含原生 Word 公式对象（OMML），已阻止整格替换以防覆盖公式结构。`,
+                      );
+                    }
+                  }
+                } catch (err) {
+                  if (err instanceof Error && err.message.includes('OMML')) {
+                    throw err;
+                  }
+                }
+              }
               cell.body.insertText(nextCellText, Word.InsertLocation.replace);
               await context.sync();
             }
@@ -4660,64 +4878,131 @@ export class WordHostAdapter implements HostAdapter {
       };
     }
 
-    const columnWidthsPt = Array.isArray(rawArgs.columnWidthsPt)
-      ? rawArgs.columnWidthsPt.map((v) => Number(v)).filter((n) => Number.isFinite(n) && n > 0)
-      : undefined;
-    const columnWidthPercents = Array.isArray(rawArgs.columnWidthPercents)
-      ? rawArgs.columnWidthPercents.map((v) => Number(v)).filter((n) => Number.isFinite(n) && n > 0)
-      : undefined;
+    let columnWidthsPt: number[] | undefined;
+    if (rawArgs.columnWidthsPt !== undefined && rawArgs.columnWidthsPt !== null) {
+      if (!Array.isArray(rawArgs.columnWidthsPt) || rawArgs.columnWidthsPt.length === 0) {
+        return { callId: call.id, name: call.name, ok: false, error: 'columnWidthsPt 必须是非空正数数组' };
+      }
+      const parsed = rawArgs.columnWidthsPt.map((v) => Number(v));
+      if (parsed.some((n) => !Number.isFinite(n) || n < 12 || n > 2000)) {
+        return {
+          callId: call.id,
+          name: call.name,
+          ok: false,
+          error: 'columnWidthsPt 每列宽度必须在 12–2000 pt 之间（不得包含 0、负数或非数字）',
+        };
+      }
+      columnWidthsPt = parsed;
+    }
 
-    const columns = Array.isArray(rawArgs.columns)
-      ? (rawArgs.columns as Array<Record<string, unknown>>)
-          .filter((c) => c && typeof c === 'object' && Number.isInteger(Number(c.index)) && Number(c.index) >= 0)
-          .map((c) => ({
-            index: Number(c.index),
-            widthPt:
-              typeof c.widthPt === 'number' && Number.isFinite(c.widthPt) && c.widthPt > 0
-                ? c.widthPt
-                : undefined,
-            widthPercent:
-              typeof c.widthPercent === 'number' && Number.isFinite(c.widthPercent) && c.widthPercent > 0
-                ? c.widthPercent
-                : undefined,
-            horizontalAlignment: (c.horizontalAlignment === 'Left' ||
-            c.horizontalAlignment === 'Centered' ||
-            c.horizontalAlignment === 'Right' ||
-            c.horizontalAlignment === 'Justified'
-              ? c.horizontalAlignment
-              : undefined) as 'Left' | 'Centered' | 'Right' | 'Justified' | undefined,
-          }))
-      : undefined;
+    let columnWidthPercents: number[] | undefined;
+    if (rawArgs.columnWidthPercents !== undefined && rawArgs.columnWidthPercents !== null) {
+      if (!Array.isArray(rawArgs.columnWidthPercents) || rawArgs.columnWidthPercents.length === 0) {
+        return { callId: call.id, name: call.name, ok: false, error: 'columnWidthPercents 必须是非空正数数组' };
+      }
+      const parsed = rawArgs.columnWidthPercents.map((v) => Number(v));
+      if (parsed.some((n) => !Number.isFinite(n) || n <= 0 || n > 100)) {
+        return {
+          callId: call.id,
+          name: call.name,
+          ok: false,
+          error: 'columnWidthPercents 每列比例必须在 (0, 100] 之间',
+        };
+      }
+      columnWidthPercents = parsed;
+    }
 
-    const tableWidthPt =
-      typeof rawArgs.tableWidthPt === 'number' && Number.isFinite(rawArgs.tableWidthPt) && rawArgs.tableWidthPt > 0
-        ? rawArgs.tableWidthPt
-        : undefined;
-    const tableWidthPercent =
-      typeof rawArgs.tableWidthPercent === 'number' &&
-      Number.isFinite(rawArgs.tableWidthPercent) &&
-      rawArgs.tableWidthPercent > 0
-        ? rawArgs.tableWidthPercent
-        : undefined;
+    let columns: WordTableFormatComApiRequest['columns'];
+    if (rawArgs.columns !== undefined && rawArgs.columns !== null) {
+      if (!Array.isArray(rawArgs.columns) || rawArgs.columns.length === 0) {
+        return { callId: call.id, name: call.name, ok: false, error: 'columns 必须是非空数组' };
+      }
+      const parsedCols: NonNullable<WordTableFormatComApiRequest['columns']> = [];
+      for (const item of rawArgs.columns) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          return { callId: call.id, name: call.name, ok: false, error: 'columns 元素必须是对象' };
+        }
+        const c = item as Record<string, unknown>;
+        const idx = Number(c.index);
+        if (!Number.isInteger(idx) || idx < 0) {
+          return { callId: call.id, name: call.name, ok: false, error: 'columns[].index 必须是 >= 0 的整数' };
+        }
+        const spec: NonNullable<WordTableFormatComApiRequest['columns']>[number] = { index: idx };
+        if (c.widthPt !== undefined && c.widthPt !== null) {
+          const w = Number(c.widthPt);
+          if (!Number.isFinite(w) || w < 12 || w > 2000) {
+            return { callId: call.id, name: call.name, ok: false, error: 'columns[].widthPt 必须在 12–2000 pt 之间' };
+          }
+          spec.widthPt = w;
+        }
+        if (c.widthPercent !== undefined && c.widthPercent !== null) {
+          const p = Number(c.widthPercent);
+          if (!Number.isFinite(p) || p <= 0 || p > 100) {
+            return { callId: call.id, name: call.name, ok: false, error: 'columns[].widthPercent 必须在 (0, 100] 之间' };
+          }
+          spec.widthPercent = p;
+        }
+        if (c.horizontalAlignment !== undefined && c.horizontalAlignment !== null) {
+          if (
+            c.horizontalAlignment !== 'Left' &&
+            c.horizontalAlignment !== 'Centered' &&
+            c.horizontalAlignment !== 'Right' &&
+            c.horizontalAlignment !== 'Justified'
+          ) {
+            return { callId: call.id, name: call.name, ok: false, error: 'columns[].horizontalAlignment 仅支持 Left / Centered / Right / Justified' };
+          }
+          spec.horizontalAlignment = c.horizontalAlignment;
+        }
+        parsedCols.push(spec);
+      }
+      columns = parsedCols;
+    }
+
+    let tableWidthPt: number | undefined;
+    if (rawArgs.tableWidthPt !== undefined && rawArgs.tableWidthPt !== null) {
+      const w = Number(rawArgs.tableWidthPt);
+      if (!Number.isFinite(w) || w < 20 || w > 3000) {
+        return { callId: call.id, name: call.name, ok: false, error: 'tableWidthPt 必须在 20–3000 pt 之间' };
+      }
+      tableWidthPt = w;
+    }
+
+    let tableWidthPercent: number | undefined;
+    if (rawArgs.tableWidthPercent !== undefined && rawArgs.tableWidthPercent !== null) {
+      const p = Number(rawArgs.tableWidthPercent);
+      if (!Number.isFinite(p) || p < 5 || p > 150) {
+        return { callId: call.id, name: call.name, ok: false, error: 'tableWidthPercent 必须在 5–150 之间' };
+      }
+      tableWidthPercent = p;
+    }
 
     let cellPadding: { top?: number; bottom?: number; left?: number; right?: number } | undefined;
-    if (rawArgs.cellPadding && typeof rawArgs.cellPadding === 'object') {
+    if (rawArgs.cellPadding !== undefined && rawArgs.cellPadding !== null) {
+      if (typeof rawArgs.cellPadding !== 'object' || Array.isArray(rawArgs.cellPadding)) {
+        return { callId: call.id, name: call.name, ok: false, error: 'cellPadding 必须是对象' };
+      }
       const p = rawArgs.cellPadding as Record<string, unknown>;
       const parsed: { top?: number; bottom?: number; left?: number; right?: number } = {};
       for (const side of ['top', 'bottom', 'left', 'right'] as const) {
-        if (typeof p[side] === 'number' && Number.isFinite(p[side]) && (p[side] as number) >= 0) {
-          parsed[side] = p[side] as number;
+        if (p[side] !== undefined && p[side] !== null) {
+          const val = Number(p[side]);
+          if (!Number.isFinite(val) || val < 0 || val > 144) {
+            return { callId: call.id, name: call.name, ok: false, error: `cellPadding.${side} 必须在 0–144 pt 之间` };
+          }
+          parsed[side] = val;
         }
       }
       if (Object.keys(parsed).length > 0) cellPadding = parsed;
     }
 
-    const cellSpacingPt =
-      typeof rawArgs.cellSpacingPt === 'number' &&
-      Number.isFinite(rawArgs.cellSpacingPt) &&
-      rawArgs.cellSpacingPt >= 0
-        ? rawArgs.cellSpacingPt
-        : undefined;
+    let cellSpacingPt: number | undefined;
+    if (rawArgs.cellSpacingPt !== undefined && rawArgs.cellSpacingPt !== null) {
+      const s = Number(rawArgs.cellSpacingPt);
+      if (!Number.isFinite(s) || s < 0 || s > 72) {
+        return { callId: call.id, name: call.name, ok: false, error: 'cellSpacingPt 必须在 0–72 pt 之间' };
+      }
+      cellSpacingPt = s;
+    }
     const alignment =
       rawArgs.alignment === 'Left' || rawArgs.alignment === 'Centered' || rawArgs.alignment === 'Right'
         ? rawArgs.alignment
@@ -4735,20 +5020,28 @@ export class WordHostAdapter implements HostAdapter {
       rawArgs.verticalAlignment === 'Bottom'
         ? rawArgs.verticalAlignment
         : undefined;
-    const rowHeightPt =
-      typeof rawArgs.rowHeightPt === 'number' && Number.isFinite(rawArgs.rowHeightPt) && rawArgs.rowHeightPt > 0
-        ? rawArgs.rowHeightPt
-        : undefined;
+    let rowHeightPt: number | undefined;
+    if (rawArgs.rowHeightPt !== undefined && rawArgs.rowHeightPt !== null) {
+      const h = Number(rawArgs.rowHeightPt);
+      if (!Number.isFinite(h) || h <= 0 || h > 1000) {
+        return { callId: call.id, name: call.name, ok: false, error: 'rowHeightPt 必须在 (0, 1000] pt 之间' };
+      }
+      rowHeightPt = h;
+    }
     const rowHeightRule =
       rawArgs.rowHeightRule === 'Auto' ||
       rawArgs.rowHeightRule === 'AtLeast' ||
       rawArgs.rowHeightRule === 'Exactly'
         ? rawArgs.rowHeightRule
         : undefined;
-    const fontSizePt =
-      typeof rawArgs.fontSizePt === 'number' && Number.isFinite(rawArgs.fontSizePt) && rawArgs.fontSizePt >= 4
-        ? rawArgs.fontSizePt
-        : undefined;
+    let fontSizePt: number | undefined;
+    if (rawArgs.fontSizePt !== undefined && rawArgs.fontSizePt !== null) {
+      const fs = Number(rawArgs.fontSizePt);
+      if (!Number.isFinite(fs) || fs < 4 || fs > 72) {
+        return { callId: call.id, name: call.name, ok: false, error: 'fontSizePt 必须在 4–72 pt 之间' };
+      }
+      fontSizePt = fs;
+    }
     const clearCellIndents =
       typeof rawArgs.clearCellIndents === 'boolean' ? rawArgs.clearCellIndents : undefined;
     const fillPageWidth = typeof rawArgs.fillPageWidth === 'boolean' ? rawArgs.fillPageWidth : undefined;
@@ -4827,27 +5120,31 @@ export class WordHostAdapter implements HostAdapter {
       const padLR = `${comRes.after.paddingPt.left}/${comRes.after.paddingPt.right}pt`;
       const formulaNote =
         comRes.after.ommlCount > 0 ? `，已完整保留 ${comRes.after.ommlCount} 处原生公式` : '';
+      const warnings = Array.isArray(comRes.warnings) ? comRes.warnings.filter(Boolean) : [];
+      const warnNote = warnings.length > 0 ? `（${warnings.length} 条提醒）` : '';
       return {
         callId: call.id,
         name: call.name,
         ok: true,
-        summary: `已原位调整表 ${resolvedIdx + 1} 排版（列宽 [${widthsStr}] pt，左右边距 ${padLR}，换行单元格 ${beforeWrap} → ${afterWrap}${formulaNote}）`,
+        summary: `已原位调整表 ${resolvedIdx + 1} 排版（列宽 [${widthsStr}] pt，左右边距 ${padLR}，换行单元格 ${beforeWrap} → ${afterWrap}${formulaNote}）${warnNote}`,
         output: {
           method: 'com',
           tableIndex: resolvedIdx,
           ommlPreserved: true,
           appliedActions: comRes.appliedActions || [],
+          ...(warnings.length > 0 ? { warnings } : {}),
           before: comRes.before,
           after: comRes.after,
         },
       };
     }
 
-    // Surface deterministic domain validation errors from COM directly rather than silently masking them
+    // Surface deterministic validation / domain errors from COM directly rather than silently masking them
     const comErr = comRes.error || '';
     if (
-      !comRes.unsupported &&
-      (comErr.includes('越界') || comErr.includes('没有表格') || comErr.includes('未指定 tableIndex'))
+      comRes.validationError ||
+      (!comRes.unsupported &&
+        (comErr.includes('越界') || comErr.includes('没有表格') || comErr.includes('未指定 tableIndex')))
     ) {
       return { callId: call.id, name: call.name, ok: false, error: comErr };
     }
@@ -5263,8 +5560,19 @@ export class WordHostAdapter implements HostAdapter {
     }
 
     const location = String(call.args.location || 'end');
+    const rawImgParaIdx = call.args.paragraphIndex;
     const paragraphIndex =
-      call.args.paragraphIndex !== undefined ? Math.floor(Number(call.args.paragraphIndex)) : undefined;
+      typeof rawImgParaIdx === 'number' && Number.isSafeInteger(rawImgParaIdx) && rawImgParaIdx >= 0
+        ? rawImgParaIdx
+        : undefined;
+    if (location === 'after_paragraph' && paragraphIndex === undefined) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: 'location 为 "after_paragraph" 时必须提供有效的非负整数 paragraphIndex',
+      };
+    }
     const caption = typeof call.args.caption === 'string' ? call.args.caption.trim() : '';
 
     await Word.run(async (context) => {
@@ -5369,8 +5677,19 @@ export class WordHostAdapter implements HostAdapter {
     }
 
     const location = String(call.args.location || 'end');
+    const rawDiagParaIdx = call.args.paragraphIndex;
     const paragraphIndex =
-      call.args.paragraphIndex !== undefined ? Math.floor(Number(call.args.paragraphIndex)) : undefined;
+      typeof rawDiagParaIdx === 'number' && Number.isSafeInteger(rawDiagParaIdx) && rawDiagParaIdx >= 0
+        ? rawDiagParaIdx
+        : undefined;
+    if (location === 'after_paragraph' && paragraphIndex === undefined) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: 'location 为 "after_paragraph" 时必须提供有效的非负整数 paragraphIndex',
+      };
+    }
     const caption = typeof call.args.caption === 'string' ? call.args.caption.trim() : '';
 
     await Word.run(async (context) => {

@@ -478,12 +478,14 @@ namespace GeminiPdfSidebar
             string cachedFittedTitle,
             int delayMs,
             bool lockAfterFit,
+            Func<bool> isStale,
             Action<int, int, int, string, bool> onCompleted)
         {
             if (acroHwnd == IntPtr.Zero) return;
             Thread t = new Thread(new ThreadStart(delegate
             {
                 if (delayMs > 0) Thread.Sleep(delayMs);
+                if (isStale != null && isStale()) return;
                 int prevType = -1;
                 int prevScale = 0;
                 int finalScale = 0;
@@ -492,6 +494,7 @@ namespace GeminiPdfSidebar
                 bool locked = false;
                 lock (ComLock)
                 {
+                    if (isStale != null && isStale()) return;
                     if (!Native.IsWindow(acroHwnd) || !Native.IsWindowVisible(acroHwnd) || Native.IsIconic(acroHwnd))
                     {
                         return;
@@ -721,6 +724,7 @@ namespace GeminiPdfSidebar
         private DateTime _lastIconApplyUtc = DateTime.MinValue;
         private Process _browserProc = null;
         private bool _sidebarExpanded = false;
+        private bool _standaloneMode = false;
         private bool _isLaunchingSidebar = false;
         private DateTime _lastLaunchUtc = DateTime.MinValue;
         private int _savedWidthDip = DEFAULT_SIDEBAR_WIDTH_DIP;
@@ -937,6 +941,32 @@ namespace GeminiPdfSidebar
             }
         }
 
+        private bool IsHubPdfPinnedQuick()
+        {
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(_hubBaseUrl + "/api/pdf/active");
+                req.Method = "GET";
+                req.Timeout = 450;
+                req.ReadWriteTimeout = 450;
+                req.Proxy = null;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream s = resp.GetResponseStream())
+                {
+                    if (s == null) return false;
+                    using (StreamReader sr = new StreamReader(s, Encoding.UTF8))
+                    {
+                        string body = sr.ReadToEnd();
+                        return body != null && body.IndexOf("\"pinned\":true", StringComparison.OrdinalIgnoreCase) >= 0;
+                    }
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private void OnContextHintTick(object sender, EventArgs e)
         {
             _contextHintTimer.Stop();
@@ -1062,6 +1092,8 @@ namespace GeminiPdfSidebar
             }
         }
 
+        private long _fitWidthGeneration = 0;
+
         private void TriggerFitWidthForAcrobat(IntPtr acroHwnd, bool captureSavedZoom, bool lockAfterFit, int delayMs)
         {
             if (acroHwnd == IntPtr.Zero || !Native.IsWindow(acroHwnd) || !Native.IsWindowVisible(acroHwnd) || Native.IsIconic(acroHwnd))
@@ -1069,7 +1101,12 @@ namespace GeminiPdfSidebar
                 return;
             }
             DateTime now = DateTime.UtcNow;
-            if (!captureSavedZoom && lockAfterFit && (now - _lastFitWidthTriggerUtc).TotalMilliseconds < 150)
+            // Never drop a post-drag lockAfterFit=true request due to a prior lockAfterFit=false live drag tick
+            if (!captureSavedZoom && !lockAfterFit && (now - _lastFitWidthTriggerUtc).TotalMilliseconds < 150)
+            {
+                return;
+            }
+            if (!captureSavedZoom && lockAfterFit && !_acrobatZoomIsLiveFitWidth && (now - _lastFitWidthTriggerUtc).TotalMilliseconds < 150)
             {
                 return;
             }
@@ -1080,6 +1117,7 @@ namespace GeminiPdfSidebar
                 _acrobatZoomIsLiveFitWidth = true;
             }
 
+            long myGen = Interlocked.Increment(ref _fitWidthGeneration);
             int targetW = Native.GetVisualRect(acroHwnd).Width;
             int cachedW = _cachedFittedAcroWidthPx;
             int cachedScale = _cachedFittedZoomScale;
@@ -1093,11 +1131,14 @@ namespace GeminiPdfSidebar
                 cachedTitle,
                 delayMs,
                 lockAfterFit,
+                delegate { return Interlocked.Read(ref _fitWidthGeneration) != myGen; },
                 delegate(int prevType, int prevScale, int finalScale, string docTitle, bool locked)
                 {
+                    if (Interlocked.Read(ref _fitWidthGeneration) != myGen) return;
                     _acrobatZoomIsLiveFitWidth = !locked;
                     Dispatcher.BeginInvoke(new Action(delegate
                     {
+                        if (Interlocked.Read(ref _fitWidthGeneration) != myGen) return;
                         if (locked && finalScale >= 10)
                         {
                             _cachedFittedAcroWidthPx = Native.IsWindow(acroHwnd) ? Native.GetVisualRect(acroHwnd).Width : targetW;
@@ -1550,14 +1591,28 @@ namespace GeminiPdfSidebar
             catch { return false; }
         }
 
+        private string GetHubHostPortHint()
+        {
+            try
+            {
+                Uri u = new Uri(_hubBaseUrl);
+                return u.Authority;
+            }
+            catch
+            {
+                return "localhost:3443";
+            }
+        }
+
         private IntPtr FindSidebarWindow()
         {
+            string hubHint = GetHubHostPortHint();
             if (_sidebarHwnd != IntPtr.Zero && Native.IsWindow(_sidebarHwnd))
             {
                 string t = Native.GetWindowTextStr(_sidebarHwnd);
                 if (!string.IsNullOrEmpty(t) &&
                     (t.IndexOf(SIDEBAR_TITLE_KEY, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                     t.IndexOf("Gemini Office", StringComparison.OrdinalIgnoreCase) >= 0))
+                     (_isLaunchingSidebar && t.IndexOf(hubHint, StringComparison.OrdinalIgnoreCase) >= 0)))
                 {
                     return _sidebarHwnd;
                 }
@@ -1573,8 +1628,7 @@ namespace GeminiPdfSidebar
                 string title = Native.GetWindowTextStr(h);
                 if (!string.IsNullOrEmpty(title) &&
                     (title.IndexOf(SIDEBAR_TITLE_KEY, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                     title.IndexOf("Gemini Office", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                     (_isLaunchingSidebar && title.IndexOf("localhost:3443", StringComparison.OrdinalIgnoreCase) >= 0)))
+                     (_isLaunchingSidebar && title.IndexOf(hubHint, StringComparison.OrdinalIgnoreCase) >= 0)))
                 {
                     matched = h;
                     return false;
@@ -2045,13 +2099,16 @@ namespace GeminiPdfSidebar
             UpdatePillVisual();
             if (hasAcroTargets)
             {
+                _standaloneMode = false;
                 int seamX = (_hasAppliedSb && sb != IntPtr.Zero) ? _lastAppliedSbVisual.Left : acroTarget.Right;
                 UpdatePillPositionOnly(seamX, acroTarget.Top, acroTarget.Bottom, work, scale, true, IntPtr.Zero);
                 _pillLockUntilUtc = DateTime.UtcNow.AddMilliseconds(120);
             }
             else
             {
-                PositionWindows(true);
+                _standaloneMode = true;
+                HidePill();
+                Logger.Info("Opened PDF sidebar in standalone/pinned mode (no active Acrobat window).");
             }
 
             if (_acroHwnd != IntPtr.Zero && Native.IsWindow(_acroHwnd) && !Native.IsIconic(_acroHwnd))
@@ -2080,6 +2137,7 @@ namespace GeminiPdfSidebar
             CancelMoveSize();
             CancelPendingHideSb();
             _sidebarExpanded = false;
+            _standaloneMode = false;
             _hasAppliedSb = false;
             _lastFitWidthTitle = "";
             _suppressExternalDetectUntilUtc = DateTime.UtcNow.AddMilliseconds(250);
@@ -2487,6 +2545,14 @@ namespace GeminiPdfSidebar
                     {
                         bool rightEdgeResize = Math.Abs(curAcro.Left - _dragStartAcroRect.Left) <= 4 &&
                                                Math.Abs(curAcro.Right - _dragStartAcroRect.Right) >= 2;
+                        bool manuallyMovedOrSized =
+                            Math.Abs(curAcro.Left - _dragStartAcroRect.Left) > 4 ||
+                            Math.Abs(curAcro.Top - _dragStartAcroRect.Top) > 4 ||
+                            Math.Abs(curAcro.Height - _dragStartAcroRect.Height) > 4;
+                        if (manuallyMovedOrSized)
+                        {
+                            st.WasZoomed = false;
+                        }
                         st.GroupLeft = Math.Max(work.Left, curAcro.Left);
                         st.GroupTop = Math.Max(work.Top, curAcro.Top);
                         st.GroupBottom = Math.Min(work.Bottom, curAcro.Bottom);
@@ -3000,8 +3066,42 @@ namespace GeminiPdfSidebar
             if (acro == IntPtr.Zero)
             {
                 ObserveAcrobatContextChange(IntPtr.Zero);
+                if (_sidebarExpanded && !_standaloneMode && IsHubPdfPinnedQuick())
+                {
+                    _standaloneMode = true;
+                    Logger.Info("Acrobat closed while local PDF is pinned; keeping sidebar open in standalone mode.");
+                }
+                if (_standaloneMode && _sidebarExpanded)
+                {
+                    HidePill();
+                    _pillTopmostState = false;
+                    IntPtr sbStandalone = FindSidebarWindow();
+                    if (_isLaunchingSidebar)
+                    {
+                        if (sbStandalone != IntPtr.Zero)
+                        {
+                            _isLaunchingSidebar = false;
+                            Native.ShowWindow(sbStandalone, Native.SW_SHOWNOACTIVATE);
+                            Native.SetForegroundWindow(sbStandalone);
+                        }
+                        return;
+                    }
+                    if (sbStandalone == IntPtr.Zero || !Native.IsWindowVisible(sbStandalone))
+                    {
+                        _standaloneMode = false;
+                        _sidebarExpanded = false;
+                        UpdatePillVisual();
+                    }
+                    return;
+                }
                 HideSidebarForAcrobatHidden("acrobat-not-found");
                 return;
+            }
+
+            if (_standaloneMode && _sidebarExpanded)
+            {
+                _standaloneMode = false;
+                Logger.Info("Acrobat became available while in standalone mode; transitioning sidebar to docked mode.");
             }
 
             IntPtr prevAcro = _acroHwnd;

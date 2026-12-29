@@ -27,7 +27,17 @@ function buildHeaders(profile: ProviderProfile): Record<string, string> {
   };
 }
 
-function toAnthropicMessages(messages: WireMessage[]) {
+const ANTHROPIC_SUPPORTED_IMAGE_MIMES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/gif',
+  'image/webp',
+]);
+
+const TEXT_ATTACHMENT_EXT_RE =
+  /\.(?:csv|tsv|txt|md|markdown|json|xml|yaml|yml|log|ini|toml|html?|css|js|jsx|ts|tsx|py|sql|sh|ps1|tex)$/i;
+
+export function toAnthropicMessages(messages: WireMessage[]) {
   const out: Array<{ role: 'user' | 'assistant'; content: Array<Record<string, unknown>> }> = [];
 
   for (const msg of messages) {
@@ -35,16 +45,17 @@ function toAnthropicMessages(messages: WireMessage[]) {
       const blocks: Array<Record<string, unknown>> = [];
       if (msg.attachments) {
         for (const att of msg.attachments) {
-          if (att.mimeType.startsWith('image/')) {
+          const mime = (att.mimeType || '').toLowerCase().trim();
+          if (ANTHROPIC_SUPPORTED_IMAGE_MIMES.has(mime)) {
             blocks.push({
               type: 'image',
               source: {
                 type: 'base64',
-                media_type: att.mimeType,
+                media_type: mime,
                 data: att.dataBase64,
               },
             });
-          } else if (att.mimeType === 'application/pdf') {
+          } else if (mime === 'application/pdf') {
             blocks.push({
               type: 'document',
               source: {
@@ -53,9 +64,21 @@ function toAnthropicMessages(messages: WireMessage[]) {
                 data: att.dataBase64,
               },
             });
-          } else if (att.mimeType.startsWith('text/') || att.mimeType === 'application/json') {
+          } else if (
+            mime.startsWith('text/') ||
+            mime === 'application/json' ||
+            mime === 'application/xml' ||
+            mime === 'application/csv' ||
+            (mime === 'application/vnd.ms-excel' && /\.csv$/i.test(att.name || '')) ||
+            TEXT_ATTACHMENT_EXT_RE.test(att.name || '')
+          ) {
             const decoded = Buffer.from(att.dataBase64, 'base64').toString('utf8');
             blocks.push({ type: 'text', text: `[附件 ${att.name}]\n${decoded.slice(0, 60000)}` });
+          } else {
+            blocks.push({
+              type: 'text',
+              text: `[不支持的附件类型：${att.name} (${att.mimeType || 'unknown'})，当前 Anthropic 兼容接口无法直接读取该二进制文件]`,
+            });
           }
         }
       }
@@ -70,6 +93,22 @@ function toAnthropicMessages(messages: WireMessage[]) {
 
     if (msg.role === 'assistant') {
       const blocks: Array<Record<string, unknown>> = [];
+      if (msg.thinkingBlocks && msg.thinkingBlocks.length > 0) {
+        for (const tb of msg.thinkingBlocks) {
+          if (tb.type === 'thinking' && tb.signature) {
+            blocks.push({
+              type: 'thinking',
+              thinking: tb.thinking ?? '',
+              signature: tb.signature,
+            });
+          } else if (tb.type === 'redacted_thinking' && tb.data) {
+            blocks.push({
+              type: 'redacted_thinking',
+              data: tb.data,
+            });
+          }
+        }
+      }
       if (msg.text) {
         blocks.push({ type: 'text', text: msg.text });
       }
@@ -222,6 +261,10 @@ export const anthropicCompatibleProvider: LLMProviderAdapter = {
     let streamErrorSeen = false;
 
     const activeTools = new Map<number, { id: string; name: string; inputJson: string }>();
+    const activeThinking = new Map<
+      number,
+      { type: 'thinking' | 'redacted_thinking'; thinking: string; signature: string; data: string }
+    >();
     const finalizedTools: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
 
     const handleEvent = (dataStr: string) => {
@@ -240,12 +283,28 @@ export const anthropicCompatibleProvider: LLMProviderAdapter = {
         }
       } else if (type === 'content_block_start') {
         const index = Number(ev.index ?? 0);
-        const block = ev.content_block as { type?: string; id?: string; name?: string } | undefined;
+        const block = ev.content_block as
+          | { type?: string; id?: string; name?: string; thinking?: string; signature?: string; data?: string }
+          | undefined;
         if (block?.type === 'tool_use' && block.name) {
           activeTools.set(index, {
             id: block.id || `call_${crypto.randomUUID().slice(0, 12)}`,
             name: block.name,
             inputJson: '',
+          });
+        } else if (block?.type === 'thinking') {
+          activeThinking.set(index, {
+            type: 'thinking',
+            thinking: typeof block.thinking === 'string' ? block.thinking : '',
+            signature: typeof block.signature === 'string' ? block.signature : '',
+            data: '',
+          });
+        } else if (block?.type === 'redacted_thinking') {
+          activeThinking.set(index, {
+            type: 'redacted_thinking',
+            thinking: '',
+            signature: '',
+            data: typeof block.data === 'string' ? block.data : '',
           });
         }
       } else if (type === 'content_block_delta') {
@@ -254,18 +313,43 @@ export const anthropicCompatibleProvider: LLMProviderAdapter = {
           type?: string;
           text?: string;
           thinking?: string;
+          signature?: string;
           partial_json?: string;
         };
         if (delta?.type === 'text_delta' && delta.text) {
           emit({ type: 'text_delta', text: delta.text });
         } else if (delta?.type === 'thinking_delta' && delta.thinking) {
+          const tb = activeThinking.get(index);
+          if (tb && tb.type === 'thinking') {
+            tb.thinking += delta.thinking;
+          }
           emit({ type: 'thinking_delta', text: delta.thinking });
+        } else if (delta?.type === 'signature_delta' && typeof delta.signature === 'string') {
+          const tb = activeThinking.get(index);
+          if (tb && tb.type === 'thinking') {
+            tb.signature += delta.signature;
+          }
         } else if (delta?.type === 'input_json_delta' && delta.partial_json) {
           const entry = activeTools.get(index);
           if (entry) entry.inputJson += delta.partial_json;
         }
       } else if (type === 'content_block_stop') {
         const index = Number(ev.index ?? 0);
+        const tb = activeThinking.get(index);
+        if (tb) {
+          activeThinking.delete(index);
+          if (tb.type === 'thinking' && tb.signature) {
+            emit({
+              type: 'thinking_block',
+              block: { type: 'thinking', thinking: tb.thinking, signature: tb.signature },
+            });
+          } else if (tb.type === 'redacted_thinking' && tb.data) {
+            emit({
+              type: 'thinking_block',
+              block: { type: 'redacted_thinking', data: tb.data },
+            });
+          }
+        }
         const entry = activeTools.get(index);
         if (entry) {
           activeTools.delete(index);

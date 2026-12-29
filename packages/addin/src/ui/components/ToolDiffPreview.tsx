@@ -26,6 +26,45 @@ const Badge: React.FC<{ tone: 'slate' | 'emerald' | 'rose' | 'blue' | 'amber'; c
   );
 };
 
+const CUSTOM_PREVIEW_TOOL_NAMES = new Set([
+  'word_propose_edit',
+  'word_edit_table',
+  'word_format_table',
+  'excel_write_range',
+  'excel_modify_rows_cols',
+  'excel_sort_filter',
+  'ppt_update_shape_text',
+  'ppt_move_resize_shape',
+  'ppt_set_notes',
+  'ppt_insert_image',
+  'word_insert_image',
+  'ppt_insert_diagram',
+  'word_insert_diagram',
+  'pdf_add_annotations',
+  'pdf_delete_annotations',
+  'pdf_edit_body_text',
+  'pdf_manage_pages',
+  'pdf_ocr_pages',
+  'pdf_form_fill',
+  'pdf_redact',
+  'pdf_compare',
+  'pdf_translate',
+  'pdf_stamp',
+  'pdf_structure',
+  'pdf_export',
+  'pdf_review_annotations',
+  'pdf_restore_snapshot',
+  'pdf_insert_image',
+  'python_exec',
+]);
+
+export function hasCustomToolDiffPreview(request: ToolCallRequest): boolean {
+  if (request.name === 'excel_write_range') {
+    return Array.isArray(request.args?.data);
+  }
+  return CUSTOM_PREVIEW_TOOL_NAMES.has(request.name) || request.name.startsWith('mcp__');
+}
+
 export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => {
   const a = request.args || {};
 
@@ -99,14 +138,18 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
     const tableNum = Number(a.tableIndex ?? 0) + 1;
     const isAdd = action.startsWith('add_');
     const isDel = action.startsWith('delete_');
-    const cells = Array.isArray(a.cells)
-      ? (a.cells as Array<{ row?: number; col?: number; text?: unknown }>).slice(0, 12)
+    const allCells = Array.isArray(a.cells)
+      ? (a.cells as Array<{ row?: number; col?: number; text?: unknown }>)
       : [];
+    const cells = allCells.slice(0, 12);
     return (
       <div className="space-y-1.5 text-[12px]">
         <div className="flex flex-wrap items-center gap-1">
           <Badge tone="slate">表 {tableNum}</Badge>
           <Badge tone={isAdd ? 'emerald' : isDel ? 'rose' : 'blue'}>{action}</Badge>
+          {action === 'set_cells' && allCells.length > 0 && (
+            <Badge tone="slate">共 {allCells.length} 格</Badge>
+          )}
           {isAdd && (
             <Badge tone="emerald">
               + {Number(a.count ?? 1)} {action === 'add_rows' ? '行' : '列'}（{a.location === 'start' ? '开头' : '末尾'}）
@@ -140,6 +183,11 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
                 ))}
               </tbody>
             </table>
+            {allCells.length > cells.length && (
+              <div className="px-2 py-0.5 text-[11px] text-slate-500 bg-slate-50 border-t border-slate-200">
+                仅显示前 {cells.length} 格，共 {allCells.length} 格（展开下方「查看原始 JSON」可查看全部）
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -392,9 +440,16 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
           {typeof a.caption === 'string' && a.caption && <Badge tone="slate">图注：{a.caption}</Badge>}
         </div>
         {typeof a.code === 'string' && a.code && (
-          <pre className="text-[11px] bg-slate-900 text-slate-100 px-2 py-1.5 rounded overflow-x-auto max-h-28">
-            {a.code.slice(0, 600)}
-          </pre>
+          <>
+            <pre className="text-[11px] bg-slate-900 text-slate-100 px-2 py-1.5 rounded overflow-x-auto max-h-28">
+              {a.code.slice(0, 600)}
+            </pre>
+            {a.code.length > 600 && (
+              <div className="text-[11px] text-amber-800">
+                图表代码预览已截断（显示前 600 / 共 {a.code.length} 字符，可点击下方「查看原始 JSON」审阅完整内容）
+              </div>
+            )}
+          </>
         )}
       </div>
     );
@@ -610,15 +665,18 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
   }
 
   if (request.name === 'pdf_form_fill') {
-    const entries =
+    const allEntries =
       a.values && typeof a.values === 'object'
-        ? Object.entries(a.values as Record<string, unknown>).slice(0, 10)
+        ? Object.entries(a.values as Record<string, unknown>)
         : [];
+    const entries = allEntries.slice(0, 10);
     return (
       <div className="space-y-1 text-[12px]">
         <div className="flex flex-wrap items-center gap-1">
           <Badge tone="amber">填写 PDF 表单</Badge>
-          <Badge tone="blue">{entries.length} 项</Badge>
+          <Badge tone="blue">
+            共 {allEntries.length} 项{allEntries.length > entries.length ? `（预览前 ${entries.length} 项）` : ''}
+          </Badge>
         </div>
         {entries.length > 0 && (
           <div className="rounded border border-slate-200 bg-white overflow-hidden">
@@ -632,6 +690,11 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
                 ))}
               </tbody>
             </table>
+            {allEntries.length > entries.length && (
+              <div className="px-2 py-0.5 text-[11px] text-amber-800 bg-amber-50/70 border-t border-amber-200">
+                另有 {allEntries.length - entries.length} 项字段未展开，请点击下方「查看原始 JSON」核对全部内容
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -639,9 +702,10 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
   }
 
   if (request.name === 'pdf_redact') {
-    const targets = Array.isArray(a.targets)
-      ? (a.targets as Array<{ preset?: string; searchText?: string; regex?: string; page?: number }>).slice(0, 8)
+    const allTargets = Array.isArray(a.targets)
+      ? (a.targets as Array<{ preset?: string; searchText?: string; regex?: string; page?: number }>)
       : [];
+    const targets = allTargets.slice(0, 8);
     const dryRun = a.dryRun !== false;
     return (
       <div className="space-y-1 text-[12px]">
@@ -649,7 +713,9 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
           <Badge tone={dryRun ? 'blue' : a.inPlace === true ? 'rose' : 'amber'}>
             {dryRun ? '脱敏预览 (dryRun)' : a.inPlace === true ? '原地真脱敏（高危）' : '另存脱敏副本'}
           </Badge>
-          <Badge tone="slate">{targets.length} 条规则</Badge>
+          <Badge tone="slate">
+            共 {allTargets.length} 条规则{allTargets.length > targets.length ? `（预览前 ${targets.length} 条）` : ''}
+          </Badge>
           {a.scrubMetadata === true && <Badge tone="rose">清除元数据</Badge>}
         </div>
         <div className="flex flex-wrap gap-1">
@@ -659,6 +725,9 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
               {t.page ? ` (P${t.page})` : ''}
             </Badge>
           ))}
+          {allTargets.length > targets.length && (
+            <Badge tone="amber">另隐藏 {allTargets.length - targets.length} 条（见原始 JSON）</Badge>
+          )}
         </div>
       </div>
     );
@@ -804,9 +873,16 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
           )}
         </div>
         {typeof a.code === 'string' && a.code && (
-          <pre className="text-[11px] bg-slate-900 text-slate-100 px-2 py-1.5 rounded overflow-x-auto max-h-36">
-            {a.code.slice(0, 800)}
-          </pre>
+          <>
+            <pre className="text-[11px] bg-slate-900 text-slate-100 px-2 py-1.5 rounded overflow-x-auto max-h-36">
+              {a.code.slice(0, 800)}
+            </pre>
+            {a.code.length > 800 && (
+              <div className="text-[11px] text-rose-800 bg-rose-50 border border-rose-200 rounded px-2 py-0.5">
+                注意：Python 代码预览已截断（仅显示前 800 / 共 {a.code.length} 字符），批准前请点击下方「查看原始 JSON」完整审阅代码！
+              </div>
+            )}
+          </>
         )}
       </div>
     );
@@ -814,6 +890,7 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
 
   if (request.name.startsWith('mcp__')) {
     const hasArgs = Object.keys(a).length > 0;
+    const rawJson = hasArgs ? JSON.stringify(a, null, 2) : '';
     return (
       <div className="space-y-1 text-[12px]">
         <div className="flex flex-wrap items-center gap-1">
@@ -821,9 +898,16 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
           <Badge tone="slate">{request.name}</Badge>
         </div>
         {hasArgs && (
-          <pre className="text-[11px] bg-slate-50 border border-slate-200 text-slate-800 px-2 py-1 rounded overflow-x-auto max-h-24">
-            {JSON.stringify(a, null, 2).slice(0, 500)}
-          </pre>
+          <>
+            <pre className="text-[11px] bg-slate-50 border border-slate-200 text-slate-800 px-2 py-1 rounded overflow-x-auto max-h-24">
+              {rawJson.slice(0, 500)}
+            </pre>
+            {rawJson.length > 500 && (
+              <div className="text-[11px] text-amber-800">
+                参数预览已截断（显示前 500 / 共 {rawJson.length} 字符，可点击下方「查看原始 JSON」审阅完整参数）
+              </div>
+            )}
+          </>
         )}
       </div>
     );

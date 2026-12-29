@@ -43,9 +43,22 @@ export interface PythonExecResult {
   error?: string;
 }
 
+export function isSafePythonExecutablePath(rawPath?: string): boolean {
+  const trimmed = rawPath?.trim();
+  if (!trimmed) return true;
+  if (/[\r\n\0]/.test(trimmed)) return false;
+  const base = path.basename(trimmed).toLowerCase();
+  return /^(?:python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?$/.test(base);
+}
+
 function defaultPythonExecutable(customPath?: string): string {
   const trimmed = customPath?.trim();
-  if (trimmed) return trimmed;
+  if (trimmed) {
+    if (!isSafePythonExecutablePath(trimmed)) {
+      throw new Error(`不允许的 Python 解释器路径：${trimmed}（可执行文件名必须为 python / python3 / py）`);
+    }
+    return trimmed;
+  }
   return process.platform === 'win32' ? 'python' : 'python3';
 }
 
@@ -114,7 +127,17 @@ export function buildMinimalPythonEnv(tmpDir?: string): NodeJS.ProcessEnv {
 }
 
 export function probePythonRuntime(customPath?: string): Promise<PythonStatusResult> {
-  const exe = defaultPythonExecutable(customPath);
+  let exe: string;
+  try {
+    exe = defaultPythonExecutable(customPath);
+  } catch (err) {
+    return Promise.resolve({
+      ok: false,
+      executable: String(customPath || ''),
+      packages: {},
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
   const probeScript = [
     'import json, sys',
     'pkgs = {}',
@@ -243,24 +266,28 @@ export async function runPythonInSandbox(req: PythonExecRequest): Promise<Python
       timedOut: boolean;
       spawnErr?: string;
     }>((resolve) => {
-      execFile(
+      let didTimeout = false;
+      let settled = false;
+      const child = execFile(
         exe,
         [scriptPath],
         {
           cwd: tmpDir,
           encoding: 'utf8',
           windowsHide: true,
-          timeout: timeoutMs,
           maxBuffer: 4 * 1024 * 1024,
           env: buildMinimalPythonEnv(tmpDir),
         },
         (err, stdout, stderr) => {
+          clearTimeout(killTimer);
+          if (settled) return;
+          settled = true;
           if (err) {
             const codeVal =
               typeof (err as NodeJS.ErrnoException & { code?: unknown }).code === 'number'
-                ? ((err as { code: number }).code)
+                ? (err as { code: number }).code
                 : null;
-            const killed = Boolean((err as { killed?: boolean }).killed);
+            const killed = didTimeout || Boolean((err as { killed?: boolean }).killed);
             resolve({
               stdout: stdout || '',
               stderr: stderr || '',
@@ -278,6 +305,30 @@ export async function runPythonInSandbox(req: PythonExecRequest): Promise<Python
           });
         },
       );
+
+      const killTimer = setTimeout(() => {
+        didTimeout = true;
+        if (process.platform === 'win32' && child.pid) {
+          execFile(
+            'taskkill',
+            ['/PID', String(child.pid), '/T', '/F'],
+            { windowsHide: true },
+            () => {
+              try {
+                child.kill('SIGKILL');
+              } catch {
+                // ignore
+              }
+            },
+          );
+        } else {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+      }, timeoutMs);
     });
 
     const images: ToolResultImage[] = [];
@@ -285,8 +336,13 @@ export async function runPythonInSandbox(req: PythonExecRequest): Promise<Python
     for (const entry of fs.readdirSync(tmpDir)) {
       if (inputNames.has(entry)) continue;
       const fullPath = path.join(tmpDir, entry);
-      const stat = fs.statSync(fullPath);
-      if (!stat.isFile()) continue;
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(fullPath);
+      } catch {
+        continue;
+      }
+      if (stat.isSymbolicLink() || !stat.isFile()) continue;
       outputFiles.push({ name: entry, sizeBytes: stat.size });
       const mimeType = imageMimeFromExt(path.extname(entry));
       if (mimeType && images.length < MAX_RETURN_IMAGES && stat.size > 0 && stat.size <= MAX_IMAGE_BYTES) {
@@ -319,6 +375,10 @@ export async function runPythonInSandbox(req: PythonExecRequest): Promise<Python
       error: errMsg,
     };
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    } catch {
+      // Never mask the primary execution result if a lingering handle temporarily locks tmpDir on Windows
+    }
   }
 }

@@ -97,3 +97,88 @@ test('validateToolCallArgs rejects _raw, missing required fields, bad enums, and
     false,
   );
 });
+
+test('validateToolCallArgs accepts ppt_generate_native_slides mixed cells & optional nulls, and rejects rows:[null]', () => {
+  const pptBuildTool: ToolDefinition = {
+    name: 'ppt_generate_native_slides',
+    description: 'build native slides',
+    category: 'write',
+    host: 'powerpoint',
+    parameters: {
+      type: 'object',
+      properties: {
+        slides: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              subtitle: { type: 'string' },
+              table: {
+                type: 'object',
+                properties: {
+                  headers: { type: 'array', items: { type: 'string' } },
+                  rows: { type: 'array', items: { type: 'array', items: { type: 'string' } } },
+                },
+                required: ['headers', 'rows'],
+              },
+            },
+            required: ['title'],
+          },
+        },
+      },
+      required: ['slides'],
+    },
+  };
+
+  // Numeric cells inside slides[*].table.rows and optional null subtitle should pass and strip null
+  const okRes = validateToolCallArgs(pptBuildTool, {
+    slides: [
+      {
+        title: 'Q4 Summary',
+        subtitle: null,
+        table: {
+          headers: ['Metric', 2025, 2026],
+          rows: [['Revenue', 120.5, true], ['Margin', null, 0.35]],
+        },
+      },
+    ],
+  });
+  assert.equal(okRes.ok, true);
+  if (okRes.ok) {
+    const slides = okRes.args.slides as Array<Record<string, unknown>>;
+    assert.equal('subtitle' in slides[0]!, false);
+  }
+
+  // Structural null row inside rows: [null] MUST be rejected (both for excel_write_range and ppt_generate_native_slides)
+  assert.equal(
+    validateToolCallArgs(excelWriteTool, {
+      startCell: 'A1',
+      data: [null],
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateToolCallArgs(pptBuildTool, {
+      slides: [
+        {
+          title: 'Bad Table',
+          table: {
+            headers: ['A'],
+            rows: [null],
+          },
+        },
+      ],
+    }).ok,
+    false,
+  );
+
+  // Required field set to null MUST still be rejected
+  assert.equal(validateToolCallArgs(wordResolveTool, { action: null }).ok, false);
+  // Optional top-level field set to null is stripped cleanly
+  const optNull = validateToolCallArgs(wordResolveTool, { action: 'accept', containsText: null });
+  assert.equal(optNull.ok, true);
+  if (optNull.ok) {
+    assert.equal('containsText' in optNull.args, false);
+  }
+});
