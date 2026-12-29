@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -65,10 +65,11 @@ import {
   type UIMessageToolRecord,
 } from '../core/agentRunner';
 import type { HostAdapter, HostContextSnapshot, SelectionQuote } from '../core/hostAdapter';
+import { getOfficeDocumentFileName } from '../core/hostAdapter';
+import { TurnLifecycleManager } from '../core/turnManager';
 import { extractClipboardPaste, inferMimeType } from '../core/clipboardFiles';
 import { MarkdownWithCitations } from './components/MarkdownWithCitations';
 import { ExecutionTracePanel } from './components/ExecutionTracePanel';
-import { ImagePreviewModal } from './components/ImagePreviewModal';
 import { ModelPickerPopover } from './components/ModelPickerPopover';
 import { PendingCommentsTray } from './components/PendingCommentsTray';
 import {
@@ -84,11 +85,25 @@ import {
   type RichComposerHandle,
   type TriggerState,
 } from './components/RichComposerInput';
-import { HistoryDrawer } from './components/HistoryDrawer';
-import { PdfPasswordModal } from './components/PdfPasswordModal';
-import { PdfSnapshotsDrawer } from './components/PdfSnapshotsDrawer';
-import { SettingsModal } from './components/SettingsModal';
-import { WorkspaceDrawer } from './components/WorkspaceDrawer';
+
+const ImagePreviewModal = lazy(() =>
+  import('./components/ImagePreviewModal').then((m) => ({ default: m.ImagePreviewModal })),
+);
+const HistoryDrawer = lazy(() =>
+  import('./components/HistoryDrawer').then((m) => ({ default: m.HistoryDrawer })),
+);
+const PdfPasswordModal = lazy(() =>
+  import('./components/PdfPasswordModal').then((m) => ({ default: m.PdfPasswordModal })),
+);
+const PdfSnapshotsDrawer = lazy(() =>
+  import('./components/PdfSnapshotsDrawer').then((m) => ({ default: m.PdfSnapshotsDrawer })),
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })),
+);
+const WorkspaceDrawer = lazy(() =>
+  import('./components/WorkspaceDrawer').then((m) => ({ default: m.WorkspaceDrawer })),
+);
 
 interface AppProps {
   adapter: HostAdapter;
@@ -139,10 +154,21 @@ function loadPendingQuotes(host: HostAdapter['host']): PendingQuoteItem[] {
   }
 }
 
+function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${bytes} B`;
+}
+
 function readFileAsAttachment(file: File): Promise<AttachmentItem> {
   return new Promise((resolve, reject) => {
     if (file.size > MAX_ATTACHMENT_BYTES) {
-      reject(new Error(`文件「${file.name}」超过 12MB 限制`));
+      reject(
+        new Error(
+          `文件「${file.name}」超过单文件 12 MiB 限制（当前 ${formatByteSize(file.size)}）`,
+        ),
+      );
       return;
     }
     const reader = new FileReader();
@@ -158,7 +184,12 @@ function readFileAsAttachment(file: File): Promise<AttachmentItem> {
         sizeBytes: file.size,
       });
     };
-    reader.onerror = () => reject(new Error(`读取文件「${file.name}」失败`));
+    reader.onerror = () =>
+      reject(
+        new Error(
+          `读取文件「${file.name}」失败（${reader.error?.message || '文件不可读或已被占用'}）`,
+        ),
+      );
     reader.readAsDataURL(file);
   });
 }
@@ -217,8 +248,14 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   >({});
   const [undoVersion, setUndoVersion] = useState(0);
   const [undoBusy, setUndoBusy] = useState(false);
+  const [stoppingInFlightCount, setStoppingInFlightCount] = useState(0);
+  const [pendingResendConfirm, setPendingResendConfirm] = useState<{
+    userIndex: number;
+    targetMsg: UIMessage;
+    priorWriteSummaries: string[];
+  } | null>(null);
   const [turnCheckpoints, setTurnCheckpoints] = useState<
-    Record<string, { startDepth: number; count: number; filePath?: string }>
+    Record<string, { startDepth: number; startSeq?: number; count: number; filePath?: string }>
   >({});
   const [triggerState, setTriggerState] = useState<TriggerState>({ trigger: null, query: '' });
   const [autocompleteIdx, setAutocompleteIdx] = useState(0);
@@ -229,8 +266,9 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     left: number;
   } | null>(null);
 
-  const abortRef = useRef<AbortController | null>(null);
-  const approvalResolversRef = useRef<Map<string, (d: ApprovalDecision) => void>>(new Map());
+  const turnManagerRef = useRef<TurnLifecycleManager>(new TurnLifecycleManager());
+  const seenBubbleEventIdsRef = useRef<Set<string>>(new Set());
+  const contextSnapRef = useRef<HostContextSnapshot>(contextSnap);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const messageFeedRef = useRef<HTMLElement | null>(null);
   const isDraggingInFeedRef = useRef(false);
@@ -289,6 +327,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   const refreshContext = useCallback(async () => {
     try {
       const snap = await adapter.getContextSnapshot();
+      contextSnapRef.current = snap;
       setContextSnap(snap);
       if (adapter.host === 'pdf' && snap.pdfState?.filePath) {
         setNeedsPasswordPath((prev) => {
@@ -298,12 +337,31 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
         });
       }
     } catch (err) {
-      setContextSnap({
+      const errSnap = {
         badge: '未能读取选区',
         promptContext: err instanceof Error ? err.message : String(err),
-      });
+      };
+      contextSnapRef.current = errSnap;
+      setContextSnap(errSnap);
     }
   }, [adapter]);
+
+  const getCurrentDocId = useCallback((): string | undefined => {
+    if (adapter.host === 'pdf') {
+      const fp = contextSnapRef.current?.pdfState?.filePath?.trim();
+      return fp ? fp.replace(/\//g, '\\').toLowerCase() : undefined;
+    }
+    try {
+      const rawUrl = typeof Office !== 'undefined' ? Office?.context?.document?.url : '';
+      if (typeof rawUrl === 'string' && rawUrl.trim()) {
+        return rawUrl.trim().replace(/\//g, '\\').toLowerCase();
+      }
+    } catch {
+      // ignore
+    }
+    const name = getOfficeDocumentFileName();
+    return name ? name.toLowerCase() : undefined;
+  }, [adapter.host]);
 
   const refreshWorkspace = useCallback(async () => {
     try {
@@ -343,6 +401,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       if (!options.force && lastReportedSelectionKeyRef.current === reportKey) {
         return;
       }
+      const docId = getCurrentDocId();
       const ok = await reportSelectionState(
         quote
           ? {
@@ -354,6 +413,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
               label: quote.label,
               text: quote.text,
               clientId: clientIdRef.current,
+              docId,
               gestureId: options.gestureId,
               reason: options.reason,
             }
@@ -361,6 +421,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
               host: adapter.host,
               hasSelection: false,
               clientId: clientIdRef.current,
+              docId,
               gestureId: options.gestureId,
               reason: options.reason,
             },
@@ -369,7 +430,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
         lastReportedSelectionKeyRef.current = reportKey;
       }
     },
-    [adapter.host],
+    [adapter.host, getCurrentDocId],
   );
 
   const syncLiveSelection = useCallback(
@@ -779,6 +840,20 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     const unsubscribe = subscribeBubbleActions(
       (ev) => {
       if (ev.host && ev.host !== adapter.host) return;
+      if (ev.targetClientId && ev.targetClientId !== clientIdRef.current) return;
+      if (ev.id) {
+        if (seenBubbleEventIdsRef.current.has(ev.id)) return;
+        seenBubbleEventIdsRef.current.add(ev.id);
+        if (seenBubbleEventIdsRef.current.size > 200) {
+          const oldest = seenBubbleEventIdsRef.current.values().next().value;
+          if (oldest) seenBubbleEventIdsRef.current.delete(oldest);
+        }
+      }
+      const curDocId = getCurrentDocId();
+      const normDoc = (d: string) => d.trim().replace(/\//g, '\\').toLowerCase();
+      const docMismatch = Boolean(
+        ev.targetDocId && curDocId && normDoc(ev.targetDocId) !== normDoc(curDocId),
+      );
       void (async () => {
         let resolvedQuote: SelectionQuote | null = ev.selection?.text
           ? {
@@ -789,7 +864,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             }
           : null;
 
-        if (!resolvedQuote) {
+        if (!resolvedQuote && !docMismatch) {
           try {
             if (adapter.getLiveSelection) {
               resolvedQuote = await adapter.getLiveSelection();
@@ -807,6 +882,17 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             return added.length > 0 ? [...prev, ...added] : prev;
           });
         };
+
+        if (docMismatch) {
+          if (resolvedQuote) appendPendingQuote(resolvedQuote);
+          if (ev.prompt?.trim()) {
+            setInputText(ev.prompt.trim());
+            composerRef.current?.setText(ev.prompt.trim());
+          }
+          showToast('info', '悬浮操作来自另一份文档，已保留为草稿而未自动发送');
+          focusComposer();
+          return;
+        }
 
         if (ev.action === 'quote') {
           if (resolvedQuote) {
@@ -884,6 +970,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     {
       host: adapter.host,
       clientId: clientIdRef.current,
+      docId: getCurrentDocId(),
       onSelectionProbe: (probe) => {
         if (probe.host !== adapter.host) return;
         if (selectionDebounceRef.current !== null) {
@@ -896,7 +983,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     );
 
     return () => unsubscribe();
-  }, [adapter, appendPendingQuote, syncLiveSelection]);
+  }, [adapter, appendPendingQuote, getCurrentDocId, showToast, syncLiveSelection]);
 
   const activeProvider = useMemo(() => {
     if (!config) return undefined;
@@ -1015,19 +1102,83 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   }, [adapter, undoVersion, contextSnap.pdfState?.filePath]);
 
   const latestTurnCheckpoint = useMemo(() => {
+    void undoVersion;
     const norm = (p: string) => p.trim().replace(/\//g, '\\').toLowerCase();
     const activeFp = contextSnap.pdfState?.filePath ? norm(contextSnap.pdfState.filePath) : '';
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       const m = messages[i]!;
       const cp = turnCheckpoints[m.id];
-      if (!cp || undoDepth <= cp.startDepth) continue;
+      if (!cp) continue;
       if (adapter.host === 'pdf' && cp.filePath && activeFp && norm(cp.filePath) !== activeFp) {
         continue;
       }
-      return { msgId: m.id, startDepth: cp.startDepth, remaining: undoDepth - cp.startDepth };
+      if (cp.startSeq !== undefined && adapter.getTurnUndoSummary) {
+        const summary = adapter.getTurnUndoSummary(cp.startSeq);
+        if (summary.count <= 0) continue;
+        return {
+          msgId: m.id,
+          startDepth: cp.startDepth,
+          startSeq: cp.startSeq,
+          remaining: summary.count,
+          restorableCount: summary.restorableCount,
+          nonRestorableLabels: summary.nonRestorableLabels,
+        };
+      }
+      if (undoDepth <= cp.startDepth) continue;
+      return {
+        msgId: m.id,
+        startDepth: cp.startDepth,
+        startSeq: cp.startSeq,
+        remaining: undoDepth - cp.startDepth,
+        restorableCount: undoDepth - cp.startDepth,
+        nonRestorableLabels: [] as string[],
+      };
     }
     return null;
-  }, [adapter.host, contextSnap.pdfState?.filePath, messages, turnCheckpoints, undoDepth]);
+  }, [adapter, contextSnap.pdfState?.filePath, messages, turnCheckpoints, undoDepth, undoVersion]);
+
+  const historyAttachments = useMemo(() => {
+    const out: Array<{
+      msgId: string;
+      attId: string;
+      name: string;
+      mimeType: string;
+      sizeBytes: number;
+    }> = [];
+    for (const msg of messages) {
+      if (msg.role === 'user' && msg.attachments && msg.attachments.length > 0) {
+        for (const att of msg.attachments) {
+          out.push({
+            msgId: msg.id,
+            attId: att.id,
+            name: att.name,
+            mimeType: att.mimeType,
+            sizeBytes: att.sizeBytes,
+          });
+        }
+      }
+    }
+    return out;
+  }, [messages]);
+
+  const handleRemoveHistoryAttachment = useCallback((msgId: string, attId: string) => {
+    setMessages((prev) =>
+      prev.map((m) => {
+        if (m.id !== msgId || !m.attachments) return m;
+        const nextAtts = m.attachments.filter((a) => a.id !== attId);
+        return { ...m, attachments: nextAtts.length > 0 ? nextAtts : undefined };
+      }),
+    );
+  }, []);
+
+  const handleClearAllHistoryAttachments = useCallback(() => {
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.role === 'user' && m.attachments?.length ? { ...m, attachments: undefined } : m,
+      ),
+    );
+    showToast('info', '已从历史上下文移除旧附件，后续请求不再重复发送');
+  }, [showToast]);
 
   const handleToggleWebSearch = async () => {
     if (!config) return;
@@ -1044,15 +1195,19 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   const handleFilesSelected = async (fileList: FileList | File[] | null) => {
     if (!fileList || fileList.length === 0) return;
     const added: AttachmentItem[] = [];
+    const errors: string[] = [];
     for (const f of Array.from(fileList)) {
       try {
         added.push(await readFileAsAttachment(f));
-      } catch {
-        // skip unreadable or oversized files
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : `文件「${f.name}」读取失败`);
       }
     }
     if (added.length > 0) {
       setAttachments((prev) => [...prev, ...added]);
+    }
+    if (errors.length > 0) {
+      showToast('error', errors.join('；'));
     }
   };
 
@@ -1187,18 +1342,28 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     }
   };
 
-  const handleRollbackTurn = async (startDepth: number) => {
-    if (!adapter.undoToDepth || undoBusyRef.current) return;
+  const handleRollbackTurn = async (startDepth: number, startSeq?: number) => {
+    if ((!adapter.undoSinceSequence && !adapter.undoToDepth) || undoBusyRef.current) return;
     undoBusyRef.current = true;
     setUndoBusy(true);
     try {
-      const res = await adapter.undoToDepth(startDepth);
+      const res =
+        startSeq !== undefined && adapter.undoSinceSequence
+          ? await adapter.undoSinceSequence(startSeq)
+          : await adapter.undoToDepth!(startDepth);
       showToast(res.ok ? 'info' : 'error', res.message);
       if (res.ok) {
         setTurnCheckpoints((prev) => {
-          const next: Record<string, { startDepth: number; count: number; filePath?: string }> = {};
+          const next: Record<
+            string,
+            { startDepth: number; startSeq?: number; count: number; filePath?: string }
+          > = {};
           for (const [k, v] of Object.entries(prev)) {
-            if (v.startDepth < startDepth) next[k] = v;
+            if (startSeq !== undefined && v.startSeq !== undefined) {
+              if (v.startSeq < startSeq) next[k] = v;
+            } else if (v.startDepth < startDepth) {
+              next[k] = v;
+            }
           }
           return next;
         });
@@ -1214,11 +1379,11 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   };
 
   const handleStop = () => {
-    abortRef.current?.abort();
-    for (const [, resolver] of approvalResolversRef.current.entries()) {
-      resolver('reject');
+    const res = turnManagerRef.current.stopActiveTurn();
+    if (res.hadInFlightWrite) {
+      setStoppingInFlightCount((c) => c + 1);
+      showToast('info', '正在结束，等待宿主确认已发出写入的执行结果…');
     }
-    approvalResolversRef.current.clear();
     isStreamingRef.current = false;
     setIsStreaming(false);
   };
@@ -1251,25 +1416,36 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     isStreamingRef.current = true;
     setIsStreaming(true);
 
-    const controller = new AbortController();
-    abortRef.current = controller;
+    const turnHandle = turnManagerRef.current.startTurn();
+    let stoppedWithInFlightWrite = false;
 
     const updateAssistant = (updater: (prev: UIMessage) => UIMessage) => {
       finalAssistantMsg = updater(finalAssistantMsg);
+      turnHandle.hasInFlightWrite = Boolean(
+        finalAssistantMsg.toolCalls?.some(
+          (tc) => tc.category === 'write' && tc.status === 'running',
+        ),
+      );
       const snapshot = finalAssistantMsg;
       setMessages((prev) =>
         prev.map((m) => (m.id === assistantId ? snapshot : m)),
       );
     };
 
-    const requestApproval = (record: UIMessageToolRecord): Promise<ApprovalDecision> => {
-      return new Promise((resolve) => {
-        approvalResolversRef.current.set(record.request.id, resolve);
-      });
+    const onAbortNotify = () => {
+      if (turnHandle.hasInFlightWrite) {
+        stoppedWithInFlightWrite = true;
+      }
     };
+    turnHandle.signal.addEventListener('abort', onAbortNotify, { once: true });
+
+    const requestApproval = (record: UIMessageToolRecord): Promise<ApprovalDecision> =>
+      turnHandle.requestApproval(record.request.id);
 
     const turnStartDepth = adapter.getUndoDepth ? adapter.getUndoDepth() : 0;
+    const turnStartSeq = adapter.getMutationSequence ? adapter.getMutationSequence() : undefined;
 
+    let turnAppliedMutation = false;
     try {
       await runAgentConversationTurn({
         adapter,
@@ -1286,38 +1462,53 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
         brandRules: config.brandRules,
         workspaceArtifacts,
         history: nextHistory,
-        signal: controller.signal,
+        signal: turnHandle.signal,
         onAssistantUpdate: updateAssistant,
         requestApproval,
         onWorkspaceChanged: () => void refreshWorkspace(),
         onMutationApplied: () => {
+          turnAppliedMutation = true;
           setUndoVersion((v) => v + 1);
-          void refreshContext();
         },
       });
     } catch (err) {
-      if (!controller.signal.aborted) {
+      if (!turnHandle.signal.aborted) {
         const errMsg = err instanceof Error ? err.message : String(err);
         updateAssistant((prev) => ({ ...prev, error: errMsg }));
       }
     } finally {
+      turnHandle.signal.removeEventListener('abort', onAbortNotify);
       const endDepth = adapter.getUndoDepth ? adapter.getUndoDepth() : 0;
-      if (endDepth > turnStartDepth) {
+      const endSeq = adapter.getMutationSequence ? adapter.getMutationSequence() : undefined;
+      const recordedCount =
+        turnStartSeq !== undefined && endSeq !== undefined
+          ? Math.max(0, endSeq - turnStartSeq)
+          : Math.max(0, endDepth - turnStartDepth);
+      if (recordedCount > 0) {
         setTurnCheckpoints((prev) => ({
           ...prev,
           [assistantId]: {
             startDepth: turnStartDepth,
-            count: endDepth - turnStartDepth,
-            filePath: contextSnap.pdfState?.filePath,
+            startSeq: turnStartSeq,
+            count: recordedCount,
+            filePath: contextSnapRef.current?.pdfState?.filePath,
           },
         }));
       }
       setUndoVersion((v) => v + 1);
-      abortRef.current = null;
-      approvalResolversRef.current.clear();
-      isStreamingRef.current = false;
-      setIsStreaming(false);
-      void refreshContext();
+      // Only clean up global streaming state if THIS turn is still the active turn
+      const wasStillActive = turnHandle.finish();
+      if (wasStillActive) {
+        isStreamingRef.current = false;
+        setIsStreaming(false);
+      }
+      if (stoppedWithInFlightWrite) {
+        setStoppingInFlightCount((c) => Math.max(0, c - 1));
+      }
+      // Refresh host snapshot on demand (only when a mutation happened or for PDF live state)
+      if (turnAppliedMutation || adapter.host === 'pdf') {
+        void refreshContext();
+      }
       void saveConversation(convId, {
         host: adapter.host,
         model: modelUsed,
@@ -1428,6 +1619,46 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     createdAt: Date.now(),
   });
 
+  const runResendConfirmed = async (
+    userIndex: number,
+    strategy: 'answer_only' | 'reexecute_preserve_history' | 'replace_readonly_turn',
+  ) => {
+    const srcUser = messages[userIndex];
+    if (!srcUser) return;
+    const resentUserMsg = cloneUserMessageForResend(srcUser);
+
+    if (strategy === 'replace_readonly_turn') {
+      const removedIds = new Set(messages.slice(userIndex).map((m) => m.id));
+      setTurnCheckpoints((prev) => {
+        let changed = false;
+        const next: Record<
+          string,
+          { startDepth: number; startSeq?: number; count: number; filePath?: string }
+        > = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (removedIds.has(k)) {
+            changed = true;
+          } else {
+            next[k] = v;
+          }
+        }
+        return changed ? next : prev;
+      });
+      await executeTurn([...messages.slice(0, userIndex), resentUserMsg], permissionMode);
+      return;
+    }
+
+    // Preserve prior executed-write history so the user never loses visibility of applied changes
+    const nextHistory = [...messages, resentUserMsg];
+    const modeForTurn: PermissionMode =
+      strategy === 'answer_only'
+        ? 'ask'
+        : permissionMode === 'auto'
+          ? 'review'
+          : permissionMode;
+    await executeTurn(nextHistory, modeForTurn);
+  };
+
   const handleResend = async (targetMsg: UIMessage) => {
     if (isStreamingRef.current || !config || !activeProvider) return;
 
@@ -1456,38 +1687,39 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     }
     if (userIndex < 0) return;
 
-    const resentUserMsg = cloneUserMessageForResend(messages[userIndex]!);
     const isLastUserTurn = !messages.slice(userIndex + 1).some((m) => m.role === 'user');
+    // Check if the corresponding assistant response(s) already executed document writes
+    let nextUserIdx = messages.length;
+    for (let i = userIndex + 1; i < messages.length; i += 1) {
+      if (messages[i]?.role === 'user') {
+        nextUserIdx = i;
+        break;
+      }
+    }
+    const turnSlice = messages.slice(userIndex + 1, nextUserIdx);
+    const priorWriteSummaries = turnSlice.flatMap((m) =>
+      (m.toolCalls || [])
+        .filter((tc) => tc.category === 'write' && tc.status === 'completed')
+        .map((tc) => tc.result?.summary || tc.preview),
+    );
 
-    if (isLastUserTurn) {
-      const removedIds = new Set(messages.slice(userIndex).map((m) => m.id));
-      setTurnCheckpoints((prev) => {
-        let changed = false;
-        const next: Record<string, { startDepth: number; count: number; filePath?: string }> = {};
-        for (const [k, v] of Object.entries(prev)) {
-          if (removedIds.has(k)) {
-            changed = true;
-          } else {
-            next[k] = v;
-          }
-        }
-        return changed ? next : prev;
+    if (priorWriteSummaries.length > 0) {
+      setPendingResendConfirm({
+        userIndex,
+        targetMsg,
+        priorWriteSummaries,
       });
+      return;
     }
 
-    const nextHistory = isLastUserTurn
-      ? [...messages.slice(0, userIndex), resentUserMsg]
-      : [...messages, resentUserMsg];
-
-    await executeTurn(nextHistory, permissionMode);
+    await runResendConfirmed(
+      userIndex,
+      isLastUserTurn ? 'replace_readonly_turn' : 'reexecute_preserve_history',
+    );
   };
 
   const handleDecision = (callId: string, decision: ApprovalDecision) => {
-    const resolver = approvalResolversRef.current.get(callId);
-    if (resolver) {
-      approvalResolversRef.current.delete(callId);
-      resolver(decision);
-    }
+    turnManagerRef.current.resolveApproval(callId, decision);
   };
 
   const handleRunSkill = (skill: PromptSkill) => {
@@ -1926,31 +2158,56 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
         </div>
       )}
 
+      {/* In-flight write stopping status bar */}
+      {stoppingInFlightCount > 0 && (
+        <div className="shrink-0 px-3 py-1.5 border-b bg-amber-50 border-amber-200 text-amber-900 flex items-center gap-2 text-[12.5px]">
+          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+          <span className="truncate">正在结束，等待确认已发出写入的执行结果…</span>
+        </div>
+      )}
+
       {/* Conditional Undo Bar */}
-      {undoState.canUndo && (
+      {(undoState.canUndo || (latestTurnCheckpoint && latestTurnCheckpoint.remaining > 0)) && (
         <div className="shrink-0 bg-white border-b border-slate-200 pl-3 pr-6 py-1.5 flex items-center justify-end gap-1.5">
-          {latestTurnCheckpoint && latestTurnCheckpoint.remaining >= 2 && adapter.undoToDepth && (
+          {latestTurnCheckpoint &&
+            latestTurnCheckpoint.remaining >= 2 &&
+            (adapter.undoSinceSequence || adapter.undoToDepth) && (
+              <button
+                type="button"
+                disabled={undoBusy}
+                onClick={() =>
+                  void handleRollbackTurn(
+                    latestTurnCheckpoint.startDepth,
+                    latestTurnCheckpoint.startSeq,
+                  )
+                }
+                title={
+                  latestTurnCheckpoint.nonRestorableLabels.length > 0
+                    ? `回滚本轮可恢复修改（含 ${latestTurnCheckpoint.nonRestorableLabels.length} 项不可自动恢复操作）`
+                    : `一次回滚本轮全部 ${latestTurnCheckpoint.remaining} 步可恢复修改`
+                }
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-50 border border-rose-300 text-rose-900 hover:bg-rose-100 text-[12.5px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <RotateCcw className="w-3 h-3" />
+                回滚本轮 ({latestTurnCheckpoint.remaining})
+              </button>
+            )}
+          {undoState.canUndo && (
             <button
               type="button"
               disabled={undoBusy}
-              onClick={() => void handleRollbackTurn(latestTurnCheckpoint.startDepth)}
-              title={`一次回滚本轮全部 ${latestTurnCheckpoint.remaining} 步修改`}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-50 border border-rose-300 text-rose-900 hover:bg-rose-100 text-[12.5px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              onClick={() => void handleUndoMutation()}
+              title={
+                adapter.host === 'word'
+                  ? `${undoState.label || '回退上一次插件修改'}（Word 正文修改请使用原生修订接受/拒绝）`
+                  : undoState.label || '回退上一次 AI 修改'
+              }
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-300 text-black hover:bg-amber-100 text-[12.5px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <RotateCcw className="w-3 h-3" />
-              回滚本轮 ({latestTurnCheckpoint.remaining})
+              撤销
             </button>
           )}
-          <button
-            type="button"
-            disabled={undoBusy}
-            onClick={() => void handleUndoMutation()}
-            title={undoState.label || '回退上一次 AI 修改'}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-300 text-black hover:bg-amber-100 text-[12.5px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            <RotateCcw className="w-3 h-3" />
-            撤销
-          </button>
         </div>
       )}
 
@@ -2252,23 +2509,48 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                   (assistantCopyText || msg.generatedImages?.length || hasPrecedingUser)) ||
                 (isLastAssistant && (msg.text || msg.generatedImages?.length)) ? (
                   <div className="flex items-center justify-between pt-1 text-[12.5px] text-black">
-                    <span className="text-slate-500">
-                      {msg.usage?.outputTokens
-                        ? `Tokens: ${msg.usage.inputTokens ?? '-'} in / ${msg.usage.outputTokens} out`
+                    <span className="text-slate-500 text-[11.5px]">
+                      {msg.usage &&
+                      (msg.usage.inputTokens !== undefined || msg.usage.outputTokens !== undefined)
+                        ? (() => {
+                            const base = `Tokens: ${msg.usage.inputTokens ?? '-'} in / ${msg.usage.outputTokens ?? '-'} out`;
+                            const extras: string[] = [];
+                            if (msg.usage.requestCount && msg.usage.requestCount > 1) {
+                              extras.push(
+                                msg.usage.partial
+                                  ? `${msg.usage.reportedRequestCount ?? 0}/${msg.usage.requestCount} 次请求已统计`
+                                  : `${msg.usage.requestCount} 次请求累计`,
+                              );
+                            } else if (msg.usage.partial) {
+                              extras.push('部分统计');
+                            }
+                            if (msg.usage.internalInputTokens || msg.usage.internalOutputTokens) {
+                              extras.push(
+                                `内部工具 ${msg.usage.internalInputTokens ?? 0}/${msg.usage.internalOutputTokens ?? 0}`,
+                              );
+                            }
+                            return extras.length > 0 ? `${base}（${extras.join(' · ')}）` : base;
+                          })()
                         : ''}
                     </span>
                     <span className="flex items-center gap-0.5">
-                      {latestTurnCheckpoint?.msgId === msg.id && adapter.undoToDepth && (
-                        <button
-                          type="button"
-                          disabled={undoBusy}
-                          onClick={() => void handleRollbackTurn(latestTurnCheckpoint.startDepth)}
-                          className="inline-flex items-center gap-1 mr-1.5 text-rose-800 hover:underline cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" />
-                          <span>回滚本轮({latestTurnCheckpoint.remaining})</span>
-                        </button>
-                      )}
+                      {latestTurnCheckpoint?.msgId === msg.id &&
+                        (adapter.undoSinceSequence || adapter.undoToDepth) && (
+                          <button
+                            type="button"
+                            disabled={undoBusy}
+                            onClick={() =>
+                              void handleRollbackTurn(
+                                latestTurnCheckpoint.startDepth,
+                                latestTurnCheckpoint.startSeq,
+                              )
+                            }
+                            className="inline-flex items-center gap-1 mr-1.5 text-rose-800 hover:underline cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>回滚本轮({latestTurnCheckpoint.remaining})</span>
+                          </button>
+                        )}
                       {assistantCopyText && (
                         <button
                           type="button"
@@ -2392,6 +2674,62 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
           onClearAll={handleClearDocQuotes}
           onLocateQuote={(item) => void handleLocateQuote(item)}
         />
+
+        {/* Cross-request attachment transparency bar (shows provider, total size, and allows removing old attachments) */}
+        {(historyAttachments.length > 0 || attachments.length > 0) && (() => {
+          const allBytes =
+            historyAttachments.reduce((sum, a) => sum + (a.sizeBytes || 0), 0) +
+            attachments.reduce((sum, a) => sum + (a.sizeBytes || 0), 0);
+          const totalCount = historyAttachments.length + attachments.length;
+          const hasBinaryPdfOnOpenAI =
+            activeProvider?.kind === 'openai-compatible' &&
+            [...historyAttachments, ...attachments].some((a) => a.mimeType === 'application/pdf');
+          return (
+            <div className="rounded-lg border border-slate-200 bg-slate-50/90 px-2.5 py-1.5 text-[11.5px] text-slate-700 space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate">
+                  将随请求发送至 <strong>{activeProvider?.name || '当前服务商'}</strong>：{totalCount} 个附件（共 {formatByteSize(allBytes)}）
+                </span>
+                {historyAttachments.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleClearAllHistoryAttachments}
+                    className="shrink-0 text-rose-700 hover:underline cursor-pointer font-medium"
+                  >
+                    移除全部旧附件 ({historyAttachments.length})
+                  </button>
+                )}
+              </div>
+              {hasBinaryPdfOnOpenAI && (
+                <div className="text-[11px] text-amber-800">
+                  提示：当前 OpenAI 兼容接口不原生读取 PDF 二进制文件，建议移除旧 PDF 或切换至 Gemini / Anthropic。
+                </div>
+              )}
+              {historyAttachments.length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {historyAttachments.map((att) => (
+                    <span
+                      key={`${att.msgId}:${att.attId}`}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white border border-slate-300 text-[11px] text-slate-700"
+                    >
+                      <Paperclip className="w-3 h-3 shrink-0 text-slate-500" />
+                      <span className="truncate max-w-[120px]">旧：{att.name}</span>
+                      <span className="text-slate-400">({formatByteSize(att.sizeBytes)})</span>
+                      <button
+                        type="button"
+                        title="从历史上下文移除此旧附件"
+                        onClick={() => handleRemoveHistoryAttachment(att.msgId, att.attId)}
+                        className="hover:text-rose-700 cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* Attachment preview chips */}
         {attachments.length > 0 && (
@@ -2691,135 +3029,205 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
         </div>
       )}
 
-      {previewImage && (
-        <ImagePreviewModal
-          src={previewImage.src}
-          name={previewImage.name}
-          onClose={() => setPreviewImage(null)}
-        />
+      {/* Resend duplicate-write confirmation modal */}
+      {pendingResendConfirm && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[1px] flex items-center justify-center p-3"
+          onClick={() => setPendingResendConfirm(null)}
+        >
+          <div
+            className="bg-white rounded-xl shadow-xl border border-slate-300 w-full max-w-[390px] overflow-hidden text-black"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-slate-200 bg-amber-50 flex items-center justify-between">
+              <div className="flex items-center gap-1.5 font-semibold text-[14px] text-amber-950">
+                <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>上一轮已执行写入操作</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingResendConfirm(null)}
+                className="p-1 rounded hover:bg-amber-100 text-black cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-3 text-[13px]">
+              <div className="text-slate-700">
+                当前目标：<strong>{contextSnap.badge}</strong>。上一轮已执行以下 {pendingResendConfirm.priorWriteSummaries.length} 项写入（将保留历史记录以便追溯）：
+              </div>
+              <ul className="list-disc pl-5 space-y-1 text-[12px] text-slate-800 max-h-28 overflow-y-auto bg-slate-50 rounded-md p-2 border border-slate-200">
+                {pendingResendConfirm.priorWriteSummaries.slice(0, 8).map((item, i) => (
+                  <li key={i} className="break-words">{item}</li>
+                ))}
+              </ul>
+              <div className="flex flex-col gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const idx = pendingResendConfirm.userIndex;
+                    setPendingResendConfirm(null);
+                    void runResendConfirmed(idx, 'answer_only');
+                  }}
+                  className="w-full px-3 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white font-medium text-[12.5px] cursor-pointer"
+                >
+                  仅重新回答（只读模式，不重复写入）
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const idx = pendingResendConfirm.userIndex;
+                    setPendingResendConfirm(null);
+                    void runResendConfirmed(idx, 'reexecute_preserve_history');
+                  }}
+                  className="w-full px-3 py-1.5 rounded-md bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-950 font-medium text-[12.5px] cursor-pointer"
+                >
+                  再次执行（保留历史记录，写入前逐项确认）
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingResendConfirm(null)}
+                  className="w-full px-3 py-1.5 rounded-md bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 text-[12.5px] cursor-pointer"
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
-      {showSettings && config && (
-        <SettingsModal
-          config={config}
-          onClose={() => setShowSettings(false)}
-          onSaved={(next) => {
-            setConfig(next);
-            void refreshHistory();
-          }}
-        />
-      )}
+      <Suspense fallback={null}>
+        {previewImage && (
+          <ImagePreviewModal
+            src={previewImage.src}
+            name={previewImage.name}
+            onClose={() => setPreviewImage(null)}
+          />
+        )}
 
-      {showHistory && (
-        <HistoryDrawer
-          host={adapter.host}
-          items={historyItems}
-          storageDir={historyDir}
-          activeConversationId={activeConversationId}
-          loading={loadingHistory}
-          error={historyError}
-          onRefresh={refreshHistory}
-          onSelect={async (id) => {
-            try {
-              const rec = await getConversation(id);
-              if (isStreaming) handleStop();
-              activeConversationIdRef.current = rec.id;
-              setActiveConversationId(rec.id);
-              setMessages(rec.messages);
-              setTurnCheckpoints({});
-              setShowHistory(false);
-            } catch (err) {
-              setHistoryError(err instanceof Error ? err.message : String(err));
-            }
-          }}
-          onDelete={async (id) => {
-            try {
-              await deleteConversation(id);
-              if (activeConversationIdRef.current === id) {
-                activeConversationIdRef.current = null;
-                setActiveConversationId(null);
-                setMessages([]);
+        {showSettings && config && (
+          <SettingsModal
+            config={config}
+            onClose={() => setShowSettings(false)}
+            onSaved={(next) => {
+              setConfig(next);
+              void refreshHistory();
+            }}
+          />
+        )}
+
+        {showHistory && (
+          <HistoryDrawer
+            host={adapter.host}
+            items={historyItems}
+            storageDir={historyDir}
+            activeConversationId={activeConversationId}
+            loading={loadingHistory}
+            error={historyError}
+            onRefresh={refreshHistory}
+            onSelect={async (id) => {
+              try {
+                const rec = await getConversation(id);
+                if (isStreaming) handleStop();
+                activeConversationIdRef.current = rec.id;
+                setActiveConversationId(rec.id);
+                setMessages(rec.messages);
+                setTurnCheckpoints({});
+                setShowHistory(false);
+              } catch (err) {
+                setHistoryError(err instanceof Error ? err.message : String(err));
               }
-              await refreshHistory();
-            } catch (err) {
-              setHistoryError(err instanceof Error ? err.message : String(err));
-            }
-          }}
-          onDeleteMany={async (ids) => {
-            if (ids.length === 0) return;
-            try {
-              const result = await deleteConversations(ids);
-              if (
-                activeConversationIdRef.current &&
-                result.deletedIds.includes(activeConversationIdRef.current)
-              ) {
-                activeConversationIdRef.current = null;
-                setActiveConversationId(null);
-                setMessages([]);
+            }}
+            onDelete={async (id) => {
+              try {
+                await deleteConversation(id);
+                if (activeConversationIdRef.current === id) {
+                  activeConversationIdRef.current = null;
+                  setActiveConversationId(null);
+                  setMessages([]);
+                }
+                await refreshHistory();
+              } catch (err) {
+                setHistoryError(err instanceof Error ? err.message : String(err));
               }
-              await refreshHistory();
-              if (result.failedIds.length > 0) {
-                setHistoryError(`部分对话删除失败（${result.failedIds.length} 条），请重试`);
-              } else if (result.invalidIds.length > 0) {
-                setHistoryError(`有 ${result.invalidIds.length} 条记录 ID 无效，未能删除`);
+            }}
+            onDeleteMany={async (ids) => {
+              if (ids.length === 0) return;
+              try {
+                const result = await deleteConversations(ids);
+                if (
+                  activeConversationIdRef.current &&
+                  result.deletedIds.includes(activeConversationIdRef.current)
+                ) {
+                  activeConversationIdRef.current = null;
+                  setActiveConversationId(null);
+                  setMessages([]);
+                }
+                await refreshHistory();
+                if (result.failedIds.length > 0) {
+                  setHistoryError(`部分对话删除失败（${result.failedIds.length} 条），请重试`);
+                } else if (result.invalidIds.length > 0) {
+                  setHistoryError(`有 ${result.invalidIds.length} 条记录 ID 无效，未能删除`);
+                }
+              } catch (err) {
+                setHistoryError(err instanceof Error ? err.message : String(err));
               }
-            } catch (err) {
-              setHistoryError(err instanceof Error ? err.message : String(err));
-            }
-          }}
-          onOpenSettings={() => setShowSettings(true)}
-          onClose={() => setShowHistory(false)}
-        />
-      )}
+            }}
+            onOpenSettings={() => setShowSettings(true)}
+            onClose={() => setShowHistory(false)}
+          />
+        )}
 
-      {showWorkspace && (
-        <WorkspaceDrawer
-          host={adapter.host}
-          artifacts={workspaceArtifacts}
-          selectionText={contextSnap.selectionText}
-          onRefresh={refreshWorkspace}
-          onInsertReference={(artifact) => {
-            composerRef.current?.appendText(
-              `请参考共享工作区素材 @「${artifact.title}」(id:${artifact.id}) `,
-            );
-          }}
-          onClose={() => setShowWorkspace(false)}
-        />
-      )}
-
-      {adapter.host === 'pdf' && showPdfSnapshots && (
-        <PdfSnapshotsDrawer
-          filePath={contextSnap.pdfState?.filePath}
-          hasDoc={contextSnap.pdfState?.hasDoc}
-          onRestored={async (info) => {
-            if (info?.backupSnapshotId) {
-              adapter.recordExternalSnapshot?.(
-                info.backupSnapshotId,
-                '恢复历史快照前版本',
-                info.filePath,
+        {showWorkspace && (
+          <WorkspaceDrawer
+            host={adapter.host}
+            artifacts={workspaceArtifacts}
+            selectionText={contextSnap.selectionText}
+            onRefresh={refreshWorkspace}
+            onInsertReference={(artifact) => {
+              composerRef.current?.appendText(
+                `请参考共享工作区素材 @「${artifact.title}」(id:${artifact.id}) `,
               );
-            }
-            setUndoVersion((v) => v + 1);
-            await refreshContext();
-          }}
-          onClose={() => setShowPdfSnapshots(false)}
-          onAutoClose={(msg) => {
-            setShowPdfSnapshots(false);
-            showToast('info', msg);
-          }}
-        />
-      )}
+            }}
+            onClose={() => setShowWorkspace(false)}
+          />
+        )}
 
-      {adapter.host === 'pdf' && pdfPasswordTarget.open && (
-        <PdfPasswordModal
-          filePath={pdfPasswordTarget.filePath || contextSnap.pdfState?.filePath}
-          onUnlocked={() => {
-            setNeedsPasswordPath(null);
-            void refreshContext();
-          }}
-          onClose={() => setPdfPasswordTarget({ open: false })}
-        />
-      )}
+        {adapter.host === 'pdf' && showPdfSnapshots && (
+          <PdfSnapshotsDrawer
+            filePath={contextSnap.pdfState?.filePath}
+            hasDoc={contextSnap.pdfState?.hasDoc}
+            onRestored={async (info) => {
+              if (info?.backupSnapshotId) {
+                adapter.recordExternalSnapshot?.(
+                  info.backupSnapshotId,
+                  '恢复历史快照前版本',
+                  info.filePath,
+                );
+              }
+              setUndoVersion((v) => v + 1);
+              await refreshContext();
+            }}
+            onClose={() => setShowPdfSnapshots(false)}
+            onAutoClose={(msg) => {
+              setShowPdfSnapshots(false);
+              showToast('info', msg);
+            }}
+          />
+        )}
+
+        {adapter.host === 'pdf' && pdfPasswordTarget.open && (
+          <PdfPasswordModal
+            filePath={pdfPasswordTarget.filePath || contextSnap.pdfState?.filePath}
+            onUnlocked={() => {
+              setNeedsPasswordPath(null);
+              void refreshContext();
+            }}
+            onClose={() => setPdfPasswordTarget({ open: false })}
+          />
+        )}
+      </Suspense>
     </div>
   );
 };

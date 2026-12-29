@@ -984,6 +984,7 @@ export async function reportSelectionState(payload: {
   label?: string;
   text?: string;
   clientId?: string;
+  docId?: string;
   gestureId?: number;
   reason?: SelectionSyncReason;
 }): Promise<boolean> {
@@ -1019,6 +1020,7 @@ export function subscribeBubbleActions(
   options?: {
     host?: OfficeHostType;
     clientId?: string;
+    docId?: string;
     onSelectionProbe?: (event: SelectionProbeEvent) => void;
   },
 ): () => void {
@@ -1032,6 +1034,9 @@ export function subscribeBubbleActions(
   }
   if (options?.clientId) {
     params.set('clientId', options.clientId);
+  }
+  if (options?.docId) {
+    params.set('docId', options.docId);
   }
   const qs = params.toString();
   const url = qs ? `/api/bubble/events?${qs}` : '/api/bubble/events';
@@ -1084,6 +1089,8 @@ export interface PdfActiveDocResponse {
   hasActiveDoc: boolean;
   pinned?: boolean;
   needsPassword?: boolean;
+  reopening?: boolean;
+  docVersion?: string;
   title?: string;
   fileName?: string;
   filePath?: string;

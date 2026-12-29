@@ -12,9 +12,9 @@ const END_MARKER = "<!-- AUTO:PROJECT_INDEX_END -->";
 const isCheckMode = process.argv.includes("--check");
 
 const PACKAGE_DESCRIPTIONS = {
-  "@gemini-office/shared": "共享类型定义、Word OOXML 修订解析（wordOoxml）、细粒度文本 Diff（textDiff）、分宿主品牌规范（brandRules）、Citation 协议、模型模糊搜索与工具契约",
-  "@gemini-office/server": "本地 HTTPS Hub、多模型网关、联网检索/抓取、Python 沙盒、MCP 客户端、会话历史存储、原生目录选择、SSE 选区桥接、Office COM/PPT 合成与 Adobe PDF/PyMuPDF 引擎",
-  "@gemini-office/addin": "Office.js 与 PDF 任务窗格（React + Vite，Word/Excel/PPT/PDF 适配器、图像裁剪与缩放预览、Mermaid/SVG 渲染、内联引用输入框、工具差异预览、历史抽屉与托盘组件）",
+  "@gemini-office/shared": "共享类型定义、工具参数严格校验（toolValidation）、Word OOXML 修订解析（wordOoxml）、细粒度文本 Diff（textDiff）、分宿主品牌规范（brandRules）、Citation 协议、模型模糊搜索与工具契约",
+  "@gemini-office/server": "本地 HTTPS Hub、多模型网关、联网检索/抓取、本机 Python 执行、MCP 客户端、会话历史存储、原生目录选择、SSE 定向选区桥接、Office COM/PPT 合成与 Adobe PDF/PyMuPDF 引擎",
+  "@gemini-office/addin": "Office.js 与 PDF 任务窗格（React + Vite，按宿主代码分割与弹窗懒加载、Word/Excel/PPT/PDF 适配器、多轮并发隔离与安全回滚、图像裁剪与缩放预览、Mermaid/SVG 渲染、内联引用输入框、工具差异预览、历史抽屉与托盘组件）",
 };
 
 const SCRIPT_DESCRIPTIONS = {
@@ -23,7 +23,7 @@ const SCRIPT_DESCRIPTIONS = {
   "build:pdf-sidebar": "编译原生 Windows Adobe Acrobat PDF 贴靠侧边栏伴侣",
   "start:pdf": "一键启动 Adobe Acrobat PDF 贴靠侧边栏伴侣（自动确保后台 Hub 运行）",
   typecheck: "全仓 TypeScript 类型检查",
-  test: "运行 `shared` 与 `server` 单元测试",
+  test: "运行 `shared`、`server` 与 `addin` 单元测试",
   dev: "启动热更新开发模式（Vite HTTPS + Node API）",
   start: "启动已编译的本地 Hub 服务",
   "certs:install": "安装本地 HTTPS 开发证书",

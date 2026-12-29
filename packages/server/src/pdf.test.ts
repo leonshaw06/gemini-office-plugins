@@ -22,8 +22,10 @@ import {
 } from './system/pdfBackupStore.js';
 import {
   getPinnedPdf,
+  managePdfPages,
   probePdfEngine,
   resolveActiveOrExplicitPdfPath,
+  restorePdfSnapshot,
   runPdfWorker,
   setPinnedPdf,
 } from './system/pdfEngine.js';
@@ -1834,4 +1836,109 @@ dx.close()
   assert.equal(leftCols.length, 1, JSON.stringify(ext.blocks));
   assert.equal(rightCols.length, 1, JSON.stringify(ext.blocks));
   assert.notEqual(leftCols[0]!.id, rightCols[0]!.id, 'Two-column paragraphs must not merge');
+});
+
+test('Stage 10 safety: save failure aborts without mutating/reopening, concurrent writes serialize, and empty translate_apply fails', async (t) => {
+  const probe = await probePdfEngine();
+  if (!probe.ok) {
+    t.skip(`PyMuPDF not available: ${probe.error}`);
+    return;
+  }
+  const prevBak = process.env.GEMINI_OFFICE_PDF_BACKUP_DIR;
+  const prevLinger = process.env.GEMINI_OFFICE_PDF_REOPEN_LINGER_MS;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-pdf-safety-'));
+  process.env.GEMINI_OFFICE_PDF_BACKUP_DIR = path.join(tmpDir, 'bak');
+  process.env.GEMINI_OFFICE_PDF_REOPEN_LINGER_MS = '0';
+  const pdfPath = path.join(tmpDir, 'doc.pdf');
+  const pythonExe = process.platform === 'win32' ? 'python' : 'python3';
+
+  t.after(async () => {
+    await flushPendingReopens().catch(() => {});
+    __setAcrobatReloadHooksForTests(null);
+    if (prevBak === undefined) delete process.env.GEMINI_OFFICE_PDF_BACKUP_DIR;
+    else process.env.GEMINI_OFFICE_PDF_BACKUP_DIR = prevBak;
+    if (prevLinger === undefined) delete process.env.GEMINI_OFFICE_PDF_REOPEN_LINGER_MS;
+    else process.env.GEMINI_OFFICE_PDF_REOPEN_LINGER_MS = prevLinger;
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  });
+
+  execFileSync(
+    pythonExe,
+    [
+      '-c',
+      `import fitz; d=fitz.open(); p=d.new_page(); p.insert_text((60,60),"Hello World Safety Test"); d.save(r"${pdfPath.replace(/\\/g, '\\\\')}"); d.close()`,
+    ],
+    { windowsHide: true },
+  );
+
+  // 1) Acrobat saveAndClose returns ok=false (unsaved dirty save failure) -> must abort, NOT mutate, NOT call reopen
+  let reopenCalled = 0;
+  let mutateCalled = 0;
+  __setAcrobatReloadHooksForTests({
+    saveAndClose: async () => ({
+      ok: false,
+      wasOpen: true,
+      savedDirty: false,
+      error: 'simulated read-only save failure',
+    }),
+    reopen: async () => {
+      reopenCalled += 1;
+      return { ok: true, page: 1 };
+    },
+  });
+  await assert.rejects(
+    withAcrobatReloadLock(pdfPath, async () => {
+      mutateCalled += 1;
+      return { ok: true };
+    }),
+    /simulated read-only save failure/,
+  );
+  assert.equal(mutateCalled, 0);
+  assert.equal(reopenCalled, 0);
+
+  // 2) Concurrent two mutations on the same file serialize safely with two distinct valid snapshots
+  __setAcrobatReloadHooksForTests({
+    saveAndClose: async () => ({ ok: true, wasOpen: false }),
+    reopen: async () => ({ ok: true, page: 1 }),
+  });
+  const [rot1, rot2] = await Promise.all([
+    managePdfPages({ filePath: pdfPath, action: 'rotate', pages: [1], angle: 90 }),
+    managePdfPages({ filePath: pdfPath, action: 'rotate', pages: [1], angle: 90 }),
+  ]);
+  assert.equal(rot1.ok, true);
+  assert.equal(rot2.ok, true);
+  assert.notEqual(rot1.snapshotId, rot2.snapshotId);
+  const rotAfterTwo = execFileSync(
+    pythonExe,
+    ['-c', `import fitz; d=fitz.open(r"${pdfPath.replace(/\\/g, '\\\\')}"); print(d[0].rotation); d.close()`],
+    { encoding: 'utf8', windowsHide: true },
+  ).trim();
+  assert.equal(rotAfterTwo, '180');
+
+  // Restoring second snapshot brings rotation back to 90; restoring first brings it to 0
+  const restore2 = await restorePdfSnapshot(String(rot2.snapshotId));
+  assert.equal(restore2.ok, true);
+  const rotAfterR2 = execFileSync(
+    pythonExe,
+    ['-c', `import fitz; d=fitz.open(r"${pdfPath.replace(/\\/g, '\\\\')}"); print(d[0].rotation); d.close()`],
+    { encoding: 'utf8', windowsHide: true },
+  ).trim();
+  assert.equal(rotAfterR2, '90');
+
+  // 3) translate_apply with empty translations array must return ok=false and NOT create fake translated PDF
+  const fakeOut = path.join(tmpDir, 'empty_out.pdf');
+  const emptyTrans = await runPdfWorker<{ ok: boolean; error?: string }>({
+    command: 'translate_apply',
+    filePath: pdfPath,
+    outputPath: fakeOut,
+    mode: 'overlay',
+    blocks: [{ id: 'p1b0', page: 1, bbox: [50, 50, 200, 80], text: 'Hello World' }],
+    translations: [],
+  });
+  assert.equal(emptyTrans.ok, false);
+  assert.equal(fs.existsSync(fakeOut), false);
 });

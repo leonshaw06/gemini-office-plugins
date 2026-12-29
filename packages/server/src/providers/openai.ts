@@ -227,6 +227,8 @@ export const openaiCompatibleProvider: LLMProviderAdapter = {
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
     let finishReason: string | undefined;
+    let seenDoneMarker = false;
+    let streamErrorMessage: string | null = null;
 
     const toolBuilders = new Map<number, { id: string; name: string; argsText: string }>();
 
@@ -234,12 +236,26 @@ export const openaiCompatibleProvider: LLMProviderAdapter = {
       const trimmed = line.trim();
       if (!trimmed || !trimmed.startsWith('data:')) return;
       const dataStr = trimmed.slice(5).trim();
-      if (dataStr === '[DONE]') return;
+      if (dataStr === '[DONE]') {
+        seenDoneMarker = true;
+        return;
+      }
 
       let parsed: Record<string, unknown>;
       try {
         parsed = JSON.parse(dataStr) as Record<string, unknown>;
       } catch {
+        return;
+      }
+
+      const apiError = parsed.error as { message?: string } | string | undefined;
+      if (apiError) {
+        const msg =
+          typeof apiError === 'string'
+            ? apiError
+            : apiError.message || 'OpenAI compatible stream error';
+        streamErrorMessage = msg;
+        emit({ type: 'error', message: msg });
         return;
       }
 
@@ -313,27 +329,75 @@ export const openaiCompatibleProvider: LLMProviderAdapter = {
       processLine(buffer);
     }
 
-    // Emit finalized tool calls in index order
-    const orderedIndices = Array.from(toolBuilders.keys()).sort((a, b) => a - b);
-    for (const idx of orderedIndices) {
-      const builder = toolBuilders.get(idx);
-      if (!builder || !builder.name) continue;
-      let args: Record<string, unknown> = {};
-      if (builder.argsText.trim()) {
-        try {
-          args = JSON.parse(builder.argsText) as Record<string, unknown>;
-        } catch {
-          args = { _raw: builder.argsText };
-        }
-      }
+    if (signal.aborted || streamErrorMessage) {
+      return;
+    }
+
+    if (!finishReason && !seenDoneMarker) {
       emit({
-        type: 'tool_call',
-        call: {
+        type: 'error',
+        message: 'OpenAI 兼容接口响应流异常中断（未收到 finish_reason 或 [DONE]），已中止执行。',
+      });
+      return;
+    }
+
+    // Validate and emit finalized tool calls in index order
+    const orderedIndices = Array.from(toolBuilders.keys()).sort((a, b) => a - b);
+    if (orderedIndices.length > 0) {
+      const normFinish = (finishReason || '').trim().toLowerCase();
+      if (normFinish === 'length' || normFinish === 'content_filter') {
+        emit({
+          type: 'error',
+          message: `模型输出达到上限或被截断（finish_reason=${finishReason}），工具参数可能不完整，已中止执行。`,
+        });
+        emit({ type: 'done', finishReason });
+        return;
+      }
+
+      const validatedCalls: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
+      for (const idx of orderedIndices) {
+        const builder = toolBuilders.get(idx);
+        if (!builder || !builder.name) {
+          emit({
+            type: 'error',
+            message: '模型返回了缺少工具名称的残缺工具调用（incomplete tool_call），已中止执行。',
+          });
+          emit({ type: 'done', finishReason });
+          return;
+        }
+        let args: Record<string, unknown> = {};
+        if (builder.argsText.trim()) {
+          let parsedArgs: unknown;
+          try {
+            parsedArgs = JSON.parse(builder.argsText);
+          } catch {
+            emit({
+              type: 'error',
+              message: `工具调用「${builder.name}」参数 JSON 截断或解析失败（invalid JSON），已中止执行。`,
+            });
+            emit({ type: 'done', finishReason });
+            return;
+          }
+          if (typeof parsedArgs !== 'object' || parsedArgs === null || Array.isArray(parsedArgs)) {
+            emit({
+              type: 'error',
+              message: `工具调用「${builder.name}」参数必须是 JSON 对象（invalid JSON object），已中止执行。`,
+            });
+            emit({ type: 'done', finishReason });
+            return;
+          }
+          args = parsedArgs as Record<string, unknown>;
+        }
+        validatedCalls.push({
           id: builder.id,
           name: builder.name,
           args,
-        },
-      });
+        });
+      }
+
+      for (const call of validatedCalls) {
+        emit({ type: 'tool_call', call });
+      }
     }
 
     emit({ type: 'done', finishReason });

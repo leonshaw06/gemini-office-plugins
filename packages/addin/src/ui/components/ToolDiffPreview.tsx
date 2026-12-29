@@ -783,7 +783,7 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
     return (
       <div className="space-y-1 text-[12px]">
         <div className="flex flex-wrap items-center gap-1">
-          <Badge tone="amber">Python 沙盒</Badge>
+          <Badge tone="rose">本机 Python 执行（无系统隔离）</Badge>
           {typeof a.timeoutSec === 'number' && <Badge tone="slate">超时 {a.timeoutSec}s</Badge>}
           {inputs.length > 0 && (
             <Badge tone="blue">输入：{inputs.join(', ').slice(0, 60)}</Badge>

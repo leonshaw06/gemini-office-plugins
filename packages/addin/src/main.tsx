@@ -7,21 +7,25 @@ import './ui/index.css';
 
 let root: ReactDOM.Root | null = null;
 let mountedHost: OfficeHostType | null = null;
+let mountSeq = 0;
 
 function mountApp(host: OfficeHostType) {
   const rootEl = document.getElementById('root');
   if (!rootEl) return;
   if (mountedHost === host) return;
   mountedHost = host;
+  const seq = ++mountSeq;
   if (!root) {
     root = ReactDOM.createRoot(rootEl);
   }
-  const adapter = createHostAdapter(host);
-  root.render(
-    <React.StrictMode>
-      <App key={host} adapter={adapter} />
-    </React.StrictMode>,
-  );
+  void createHostAdapter(host).then((adapter) => {
+    if (seq !== mountSeq || !root) return;
+    root.render(
+      <React.StrictMode>
+        <App key={host} adapter={adapter} />
+      </React.StrictMode>,
+    );
+  });
 }
 
 // Wait for Office.onReady when running inside Word / Excel / PowerPoint,

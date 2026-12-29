@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { completeText, mapWithConcurrency } from '../providers/complete.js';
+import { completeTextWithUsage, mapWithConcurrency } from '../providers/complete.js';
 import { withAcrobatReloadLock } from './acrobatCom.js';
 import {
   createPdfBackupSnapshot,
@@ -138,30 +138,43 @@ export async function runPdfOp(
   };
 
   if (def.mutates(args)) {
-    const snap = createPdfBackupSnapshot(resolved.filePath, `${def.label(args)}前备份`);
-    try {
-      const res = await withAcrobatReloadLock(resolved.filePath, () => def.run(ctx));
-      const noWriteOcr =
-        name === 'pdf_ocr_pages' || name === 'ocr'
-          ? res.textLayerWritten === false
-          : false;
-      if (res.ok === false || noWriteOcr) {
+    let snapshotId: string | undefined;
+    const res = await withAcrobatReloadLock(resolved.filePath, async () => {
+      const snap = createPdfBackupSnapshot(resolved.filePath, `${def.label(args)}前备份`);
+      snapshotId = snap.snapshotId;
+      try {
+        const innerRes = await def.run(ctx);
+        const noWriteOcr =
+          name === 'pdf_ocr_pages' || name === 'ocr'
+            ? innerRes.textLayerWritten === false
+            : false;
+        if (innerRes.ok === false || noWriteOcr) {
+          deletePdfBackupSnapshot(snap.snapshotId);
+          snapshotId = undefined;
+        }
+        return innerRes;
+      } catch (err) {
         deletePdfBackupSnapshot(snap.snapshotId);
-        return {
-          ...res,
-          snapshotId: undefined,
-          filePath: resolved.filePath,
-        };
+        snapshotId = undefined;
+        throw err;
       }
+    });
+    const noWriteOcr =
+      name === 'pdf_ocr_pages' || name === 'ocr'
+        ? res.textLayerWritten === false
+        : false;
+    if (res.ok === false || noWriteOcr) {
       return {
         ...res,
-        snapshotId: snap.snapshotId,
+        snapshotId: undefined,
         filePath: resolved.filePath,
       };
-    } catch (err) {
-      deletePdfBackupSnapshot(snap.snapshotId);
-      throw err;
     }
+    return {
+      ...res,
+      snapshotId,
+      filePath: resolved.filePath,
+    };
   }
 
   const res = await def.run(ctx);
@@ -392,18 +405,29 @@ registerPdfOp('summarize', {
     }
 
     const focusLine = focus ? `\n本次总结重点关注：${focus}` : '';
+    let sumInputTokens = 0;
+    let sumOutputTokens = 0;
+    let sumUsageRequests = 0;
+    let sumReportedRequests = 0;
+
     const sectionSummaries = await mapWithConcurrency(sections, 4, async (sec) => {
-      const text = await completeText({
+      sumUsageRequests += 1;
+      const res = await completeTextWithUsage({
         providerId,
         model,
         systemPrompt:
           '你是严谨的文档分析助手。请用中文以精炼要点总结给定 PDF 片段，每条要点末尾务必附上页码引用标记 [[pdf:page:N]]（N 为对应页码）。不要编造原文没有的信息。',
         userText: `请总结以下第 ${sec.startPage}–${sec.endPage} 页内容：${focusLine}\n\n${sec.text}`,
       });
+      if (res.usage) {
+        sumReportedRequests += 1;
+        sumInputTokens += res.usage.inputTokens ?? 0;
+        sumOutputTokens += res.usage.outputTokens ?? 0;
+      }
       return {
         startPage: sec.startPage,
         endPage: sec.endPage,
-        summary: text,
+        summary: res.text,
       };
     });
 
@@ -420,13 +444,31 @@ registerPdfOp('summarize', {
       const mergedInput = sectionSummaries
         .map((s) => `### 第 ${s.startPage}–${s.endPage} 页要点\n${s.summary}`)
         .join('\n\n');
-      finalSummary = await completeText({
+      sumUsageRequests += 1;
+      const mergedRes = await completeTextWithUsage({
         providerId,
         model,
         systemPrompt: `你是资深文档编辑。请将各分段要点汇总成一份连贯的中文文档摘要，保留并整理原有的 [[pdf:page:N]] 页码引用标记，去重合并。${detailHint}`,
         userText: `${focus ? `关注点：${focus}\n\n` : ''}${mergedInput}`,
       });
+      if (mergedRes.usage) {
+        sumReportedRequests += 1;
+        sumInputTokens += mergedRes.usage.inputTokens ?? 0;
+        sumOutputTokens += mergedRes.usage.outputTokens ?? 0;
+      }
+      finalSummary = mergedRes.text;
     }
+
+    const summaryUsage =
+      sumReportedRequests > 0
+        ? {
+            inputTokens: sumInputTokens,
+            outputTokens: sumOutputTokens,
+            requestCount: sumUsageRequests,
+            reportedRequestCount: sumReportedRequests,
+            partial: sumReportedRequests < sumUsageRequests,
+          }
+        : undefined;
 
     try {
       fs.mkdirSync(summariesDir, { recursive: true });
@@ -457,6 +499,7 @@ registerPdfOp('summarize', {
       sections: sectionSummaries,
       pagesWithoutText: pagesRes.pagesWithoutText || [],
       cached: false,
+      ...(summaryUsage ? { usage: summaryUsage } : {}),
     };
   },
 });
@@ -691,37 +734,107 @@ registerPdfOp('translate', {
     if (curBatch.length > 0) batches.push(curBatch);
 
     const translations: Record<string, string> = {};
+    const failedBlocks: Array<{ id: string; page: number; reason: string }> = [];
+    const batchErrors: string[] = [];
+    let usageInputTokens = 0;
+    let usageOutputTokens = 0;
+    let usageRequests = 0;
+    let usageReported = 0;
+
     const sysPrompt = `你是专业文档翻译助手。请将输入 JSON 数组中的每一项 text 翻译为 ${targetLang}，严格只返回 JSON 数组 [{ "id": "...", "text": "..." }]，保留 id 不变，不要添加解释或多余文字。${glossary ? `\n术语表要求：${glossary}` : ''}`;
 
     await mapWithConcurrency(batches, 4, async (batch) => {
+      const expectedById = new Map(batch.map((b) => [b.id, b]));
       const inputJson = JSON.stringify(batch.map((b) => ({ id: b.id, text: b.text })));
-      let parsed: Array<{ id: string; text: string }> | null = null;
+      let validById = new Map<string, string>();
+      let lastError = '';
+
       for (let attempt = 0; attempt < 2; attempt++) {
+        usageRequests += 1;
         try {
-          const outText = await completeText({
+          const outRes = await completeTextWithUsage({
             providerId,
             model,
             systemPrompt: sysPrompt,
             userText: inputJson,
           });
-          parsed = parseJsonArrayLoose(outText);
-          if (parsed) break;
-        } catch {
-          // retry once
+          if (outRes.usage) {
+            usageReported += 1;
+            usageInputTokens += outRes.usage.inputTokens ?? 0;
+            usageOutputTokens += outRes.usage.outputTokens ?? 0;
+          }
+          const parsed = parseJsonArrayLoose(outRes.text);
+          if (parsed && parsed.length > 0) {
+            const matched = new Map<string, string>();
+            for (const item of parsed) {
+              if (expectedById.has(item.id) && item.text.trim().length > 0) {
+                matched.set(item.id, item.text);
+              }
+            }
+            if (matched.size > 0) {
+              validById = matched;
+              if (matched.size === batch.length) {
+                break;
+              }
+              lastError = `模型返回译文缺失 ${batch.length - matched.size} 个文本块`;
+            } else {
+              lastError = '模型返回 JSON 中无匹配的有效文本块 ID';
+            }
+          } else {
+            lastError = '模型未返回有效的翻译 JSON 数组';
+          }
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : String(err);
         }
       }
-      if (parsed) {
-        for (const item of parsed) {
-          translations[item.id] = item.text;
-        }
-      } else {
-        for (const b of batch) {
-          translations[b.id] = b.text;
+
+      if (lastError && validById.size < batch.length) {
+        batchErrors.push(lastError);
+      }
+
+      for (const b of batch) {
+        const tr = validById.get(b.id);
+        if (tr !== undefined) {
+          translations[b.id] = tr;
+        } else {
+          failedBlocks.push({
+            id: b.id,
+            page: b.page,
+            reason: lastError || '未返回对应译文块',
+          });
         }
       }
     });
 
-    return runPdfWorker(
+    const translatedCount = Object.keys(translations).length;
+    const failedBlockIds = failedBlocks.map((f) => f.id);
+    const failedPages = Array.from(new Set(failedBlocks.map((f) => f.page))).sort((a, b) => a - b);
+    const usage =
+      usageReported > 0
+        ? {
+            inputTokens: usageInputTokens,
+            outputTokens: usageOutputTokens,
+            requestCount: usageRequests,
+            reportedRequestCount: usageReported,
+            partial: usageReported < usageRequests,
+          }
+        : undefined;
+
+    if (translatedCount === 0) {
+      const uniqueErr = Array.from(new Set(batchErrors.filter(Boolean))).slice(0, 3).join('；');
+      return {
+        ok: false,
+        error: `PDF 翻译失败：全部 ${blocks.length} 个文本块均未能获得译文${uniqueErr ? `（${uniqueErr}）` : ''}。`,
+        totalBlocks: blocks.length,
+        translatedCount: 0,
+        appliedCount: 0,
+        failedBlockIds,
+        failedPages,
+        ...(usage ? { usage } : {}),
+      };
+    }
+
+    const applyRes = await runPdfWorker<Record<string, unknown>>(
       {
         command: 'translate_apply',
         filePath,
@@ -732,6 +845,36 @@ registerPdfOp('translate', {
       },
       180_000,
     );
+
+    const partialFailure = failedBlocks.length > 0;
+    const warning = partialFailure
+      ? `部分文本块翻译失败：模型成功翻译 ${translatedCount}/${blocks.length} 块（排版写入 ${String(applyRes.appliedCount ?? 0)} 块），未完整翻译页码：第 ${failedPages.join(', ')} 页，请对上述页码重试。`
+      : undefined;
+
+    return {
+      ...applyRes,
+      totalBlocks: blocks.length,
+      translatedCount,
+      appliedCount: Number(applyRes.appliedCount ?? 0),
+      partialFailure,
+      failedBlockIds,
+      failedPages,
+      ...(partialFailure
+        ? {
+            retrySuggestion: {
+              tool: 'pdf_translate',
+              filePath,
+              targetLang,
+              mode,
+              startPage: failedPages[0],
+              endPage: failedPages[failedPages.length - 1],
+              failedPages,
+            },
+          }
+        : {}),
+      ...(warning ? { warning } : {}),
+      ...(usage ? { usage } : {}),
+    };
   },
 });
 

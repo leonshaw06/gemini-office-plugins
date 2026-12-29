@@ -11,3 +11,4 @@ native/windows-pdf-sidebar/bin/
 *.pptx
 __pycache__/
 *.pyc
+docs/

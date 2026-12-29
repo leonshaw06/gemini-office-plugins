@@ -152,6 +152,14 @@ export interface ToolCallResult {
   summary?: string;
   /** Optional rendered visual previews returned by tools (e.g. slide screenshots) for multimodal inspection */
   images?: ToolResultImage[];
+  /** Optional internal LLM token usage consumed by compound tools (e.g. PDF translate/summarize) */
+  usage?: {
+    inputTokens?: number;
+    outputTokens?: number;
+    requestCount?: number;
+    reportedRequestCount?: number;
+    partial?: boolean;
+  };
 }
 
 export interface GroundingSource {
@@ -323,6 +331,7 @@ export interface SelectionStateSnapshot {
   text?: string;
   updatedAt: number;
   clientId?: string;
+  docId?: string;
   gestureId?: number;
   reason?: SelectionSyncReason;
 }
@@ -359,6 +368,8 @@ export interface BubbleActionEvent {
   id: string;
   action: BubbleActionType;
   host?: OfficeHostType;
+  targetClientId?: string;
+  targetDocId?: string;
   prompt?: string;
   selection?: {
     source: string;
@@ -383,6 +394,16 @@ export type ComposerSegment =
   | { type: 'text'; text: string }
   | { type: 'quote'; quoteId: string };
 
+export interface UIMessageUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  requestCount?: number;
+  reportedRequestCount?: number;
+  internalInputTokens?: number;
+  internalOutputTokens?: number;
+  partial?: boolean;
+}
+
 export interface UIMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -395,7 +416,7 @@ export interface UIMessage {
   generatedImages?: GeneratedImageItem[];
   toolCalls?: UIMessageToolRecord[];
   groundingSources?: GroundingSource[];
-  usage?: { inputTokens?: number; outputTokens?: number };
+  usage?: UIMessageUsage;
   createdAt: number;
   error?: string;
 }

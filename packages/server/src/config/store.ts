@@ -23,7 +23,7 @@ function defaultProviders(): ProviderProfile[] {
       kind: 'gemini',
       apiKey: process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '',
       baseUrl: process.env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com',
-      defaultModel: 'gemini-2.5-flash',
+      defaultModel: 'gemini-3.5-flash-lite',
     },
     {
       id: 'openai-compat',
@@ -49,7 +49,7 @@ function createDefaultConfig(): AppConfig {
   const proxyUrl = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || '';
   return {
     activeProviderId: 'gemini-official',
-    activeModel: providers[0]?.defaultModel || 'gemini-2.5-flash',
+    activeModel: providers[0]?.defaultModel || 'gemini-3.5-flash-lite',
     providers,
     proxyUrl: proxyUrl || undefined,
     thinkingLevel: 'medium',
@@ -304,6 +304,25 @@ function sanitizeMcpServers(
   return out;
 }
 
+function maskProxyUrl(raw?: string): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username || parsed.password) {
+      const hostPort = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
+      return `${parsed.protocol}//${SECRET_MASK}@${hostPort}${parsed.pathname === '/' ? '' : parsed.pathname}`;
+    }
+    return trimmed;
+  } catch {
+    if (trimmed.includes('@')) {
+      const atIdx = trimmed.lastIndexOf('@');
+      return `${SECRET_MASK}@${trimmed.slice(atIdx + 1)}`;
+    }
+    return trimmed;
+  }
+}
+
 export function saveConfig(patch: SaveConfigPatch): AppConfig {
   const current = loadConfig();
 
@@ -325,7 +344,7 @@ export function saveConfig(patch: SaveConfigPatch): AppConfig {
         apiKey,
         baseUrl: incoming.baseUrl?.trim() || undefined,
         defaultModel: incoming.defaultModel?.trim() || prev?.defaultModel || '',
-        customHeaders: incoming.customHeaders,
+        customHeaders: mergeSecretMap(incoming.customHeaders, prev?.customHeaders),
       };
     });
   }
@@ -351,11 +370,21 @@ export function saveConfig(patch: SaveConfigPatch): AppConfig {
     }
   }
 
+  const currentMaskedProxy = maskProxyUrl(current.proxyUrl);
+  const resolvedProxyUrl =
+    patch.proxyUrl !== undefined
+      ? patch.proxyUrl.trim() === ''
+        ? undefined
+        : patch.proxyUrl.trim() === currentMaskedProxy
+          ? current.proxyUrl
+          : patch.proxyUrl.trim()
+      : current.proxyUrl;
+
   const next: AppConfig = {
     activeProviderId: patch.activeProviderId ?? current.activeProviderId,
     activeModel: patch.activeModel ?? current.activeModel,
     providers: nextProviders,
-    proxyUrl: patch.proxyUrl !== undefined ? patch.proxyUrl.trim() || undefined : current.proxyUrl,
+    proxyUrl: resolvedProxyUrl,
     thinkingLevel: patch.thinkingLevel ?? current.thinkingLevel,
     enableWebSearch: patch.enableWebSearch ?? current.enableWebSearch,
     webSearchBackend: patch.webSearchBackend ?? current.webSearchBackend ?? 'auto',
@@ -421,7 +450,7 @@ export function toPublicConfig(config: AppConfig): AppConfigPublic {
     kind: p.kind,
     baseUrl: p.baseUrl,
     defaultModel: p.defaultModel,
-    customHeaders: p.customHeaders,
+    customHeaders: maskSecretMap(p.customHeaders),
     hasApiKey: p.apiKey.length > 0,
     apiKeyMasked: maskKey(p.apiKey),
   }));
@@ -430,7 +459,7 @@ export function toPublicConfig(config: AppConfig): AppConfigPublic {
     activeProviderId: config.activeProviderId,
     activeModel: config.activeModel,
     providers,
-    proxyUrl: config.proxyUrl,
+    proxyUrl: maskProxyUrl(config.proxyUrl),
     thinkingLevel: config.thinkingLevel,
     enableWebSearch: config.enableWebSearch,
     webSearchBackend: config.webSearchBackend ?? 'auto',

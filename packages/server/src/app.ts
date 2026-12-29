@@ -148,12 +148,14 @@ let lastPdfExtract: {
   interface BubbleClient {
     host?: OfficeHostType;
     clientId?: string;
+    docId?: string;
     sendAction: (ev: BubbleActionEvent) => void;
     sendProbe: (ev: SelectionProbeEvent) => void;
   }
 
   const bubbleClients = new Set<BubbleClient>();
   const lastActiveClientByHost = new Map<OfficeHostType, string>();
+  const lastActiveDocByHost = new Map<OfficeHostType, string>();
   const lastActiveWindowByHost = new Map<OfficeHostType, string>();
   const pendingWindowByHost = new Map<OfficeHostType, { windowKey: string; at: number }>();
   const probePositiveClientByGesture = new Map<string, string>();
@@ -201,18 +203,82 @@ let lastPdfExtract: {
     }
   };
 
-  const broadcastBubbleAction = (ev: BubbleActionEvent) => {
-    for (const client of bubbleClients) {
-      try {
-        client.sendAction(ev);
-      } catch {
-        // ignore broken subscriber
+  const deliverBubbleAction = (
+    ev: BubbleActionEvent,
+  ): { deliveredCount: number; targetMissing?: boolean; ambiguousTarget?: boolean } => {
+    const candidates = ev.host
+      ? Array.from(bubbleClients).filter((cl) => !cl.host || cl.host === ev.host)
+      : Array.from(bubbleClients);
+
+    if (candidates.length === 0) {
+      return { deliveredCount: 0 };
+    }
+
+    // 1. Strict clientId targeting: deliver ONLY to matching window/client
+    if (ev.targetClientId) {
+      const matched = candidates.filter((cl) => cl.clientId === ev.targetClientId);
+      if (matched.length === 0) {
+        return { deliveredCount: 0, targetMissing: true };
       }
+      let delivered = 0;
+      for (const client of matched) {
+        try {
+          client.sendAction(ev);
+          delivered += 1;
+        } catch {
+          // ignore broken subscriber
+        }
+      }
+      return { deliveredCount: delivered };
+    }
+
+    // 2. Fallback: exact docId targeting when unique
+    if (ev.targetDocId) {
+      const matched = candidates.filter((cl) => cl.docId && cl.docId === ev.targetDocId);
+      if (matched.length === 1) {
+        try {
+          matched[0]!.sendAction(ev);
+          return { deliveredCount: 1 };
+        } catch {
+          return { deliveredCount: 0 };
+        }
+      }
+    }
+
+    // 3. Single connected client for this host
+    if (candidates.length === 1) {
+      try {
+        candidates[0]!.sendAction(ev);
+        return { deliveredCount: 1 };
+      } catch {
+        return { deliveredCount: 0 };
+      }
+    }
+
+    // 4. Multiple clients connected with ambiguous target -> never broadcast ask across windows
+    return { deliveredCount: 0, ambiguousTarget: true };
+  };
+
+  const isTrustedLocalOrigin = (rawOrigin: string): boolean => {
+    try {
+      const parsed = new URL(rawOrigin);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return false;
+      }
+      const hostname = parsed.hostname;
+      return (
+        hostname === 'localhost' ||
+        hostname === '127.0.0.1' ||
+        hostname === '::1' ||
+        hostname === '[::1]'
+      );
+    } catch {
+      return false;
     }
   };
 
   const corsMiddleware = cors({
-    origin: '*',
+    origin: (origin) => (origin && isTrustedLocalOrigin(origin) ? origin : ''),
     allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
     allowHeaders: ['Content-Type', 'Authorization'],
   });
@@ -268,25 +334,20 @@ let lastPdfExtract: {
     if (headers.fetchSite && headers.fetchSite.toLowerCase() === 'cross-site') {
       return 'Cross-site access denied';
     }
-    if (headers.origin) {
-      try {
-        const hostname = new URL(headers.origin).hostname;
-        if (
-          hostname !== 'localhost' &&
-          hostname !== '127.0.0.1' &&
-          hostname !== '::1' &&
-          hostname !== '[::1]'
-        ) {
-          return 'Origin not allowed';
-        }
-      } catch {
-        return 'Invalid origin';
-      }
+    if (headers.origin && !isTrustedLocalOrigin(headers.origin)) {
+      return 'Origin not allowed';
     }
     return null;
   };
 
-  app.use('/api/*', (c, next) => {
+  app.use('/api/*', async (c, next) => {
+    const denied = validateLocalSameOrigin({
+      fetchSite: c.req.header('sec-fetch-site'),
+      origin: c.req.header('origin'),
+    });
+    if (denied) {
+      return c.json({ ok: false, error: denied }, 403);
+    }
     if (LOCAL_ONLY_PATHS.has(c.req.path)) {
       return next();
     }
@@ -688,7 +749,7 @@ let lastPdfExtract: {
       return c.json(
         {
           ok: false,
-          error: '本地 Python 计算沙盒尚未启用，请在「设置 → 扩展能力」中勾选启用。',
+          error: '本机 Python 执行尚未启用，请在「设置 → 扩展能力」中确认权限后勾选启用。',
         },
         403,
       );
@@ -761,6 +822,10 @@ let lastPdfExtract: {
       typeof body.clientId === 'string' && body.clientId.trim()
         ? body.clientId.trim().slice(0, 80)
         : undefined;
+    const docId =
+      typeof body.docId === 'string' && body.docId.trim()
+        ? body.docId.trim().slice(0, 260)
+        : undefined;
     const gestureId =
       typeof body.gestureId === 'number' && Number.isFinite(body.gestureId) && body.gestureId > 0
         ? Math.floor(body.gestureId)
@@ -774,11 +839,28 @@ let lastPdfExtract: {
         ? body.reason
         : undefined;
 
+    // Keep connected client's docId up to date
+    if (clientId && docId) {
+      for (const cl of bubbleClients) {
+        if (cl.clientId === clientId && (!cl.host || cl.host === host)) {
+          cl.docId = docId;
+        }
+      }
+    }
+
     // Track active taskpane client & window binding for multi-window hosts
     if (host !== 'browser' && clientId) {
       const hostClients = getHostClients(host);
-      if (reason === 'selection_event' || reason === 'manual' || hostClients.length <= 1) {
+      if (
+        reason === 'selection_event' ||
+        reason === 'manual' ||
+        (reason === 'probe' && hasSelection) ||
+        hostClients.length <= 1
+      ) {
         lastActiveClientByHost.set(host, clientId);
+        if (docId) {
+          lastActiveDocByHost.set(host, docId);
+        }
         const pendingWin = pendingWindowByHost.get(host);
         if (pendingWin && Date.now() - pendingWin.at <= 5000) {
           lastActiveWindowByHost.set(host, pendingWin.windowKey);
@@ -835,6 +917,7 @@ let lastPdfExtract: {
       text: textVal,
       updatedAt: nextMonotonicTimestamp(),
       clientId,
+      docId,
       gestureId,
       reason,
     };
@@ -1021,6 +1104,10 @@ let lastPdfExtract: {
       action?: string;
       prompt?: string;
       host?: string;
+      clientId?: string;
+      targetClientId?: string;
+      docId?: string;
+      targetDocId?: string;
       selection?: {
         source?: string;
         label?: string;
@@ -1073,15 +1160,41 @@ let lastPdfExtract: {
           }
         : undefined;
 
+    const explicitClientId =
+      typeof (body.targetClientId ?? body.clientId) === 'string' &&
+      String(body.targetClientId ?? body.clientId).trim()
+        ? String(body.targetClientId ?? body.clientId).trim().slice(0, 80)
+        : undefined;
+    const explicitDocId =
+      typeof (body.targetDocId ?? body.docId) === 'string' &&
+      String(body.targetDocId ?? body.docId).trim()
+        ? String(body.targetDocId ?? body.docId).trim().slice(0, 260)
+        : undefined;
+
+    // Inherit clientId & docId from the selection that triggered this bubble action
+    const targetClientId =
+      explicitClientId ||
+      (selectionMatchesHost && currentSelection?.clientId ? currentSelection.clientId : undefined) ||
+      (targetHost ? lastActiveClientByHost.get(targetHost) : undefined);
+    const targetDocId =
+      explicitDocId ||
+      (selectionMatchesHost && currentSelection?.docId ? currentSelection.docId : undefined) ||
+      (targetHost ? lastActiveDocByHost.get(targetHost) : undefined);
+
     const ev: BubbleActionEvent = {
       id: `ba_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       action,
       host: targetHost,
+      ...(targetClientId ? { targetClientId } : {}),
+      ...(targetDocId ? { targetDocId } : {}),
       prompt: action === 'ask' || action === 'comment' ? prompt : undefined,
       selection: resolvedSelection,
       createdAt: Date.now(),
     };
     let queued = false;
+    let deliveredCount = 0;
+    let targetMissing = false;
+    let ambiguousTarget = false;
     if (targetHost === 'pdf' && getHostClients('pdf').length === 0) {
       const now = Date.now();
       while (
@@ -1097,7 +1210,10 @@ let lastPdfExtract: {
       queued = true;
       broadcastFocusTaskpane({ host: 'pdf', ts: now });
     } else {
-      broadcastBubbleAction(ev);
+      const delivery = deliverBubbleAction(ev);
+      deliveredCount = delivery.deliveredCount;
+      targetMissing = Boolean(delivery.targetMissing);
+      ambiguousTarget = Boolean(delivery.ambiguousTarget);
       if (targetHost === 'pdf') {
         broadcastFocusTaskpane({
           host: 'pdf',
@@ -1106,7 +1222,15 @@ let lastPdfExtract: {
         });
       }
     }
-    return c.json({ ok: true, event: ev, listenerCount: bubbleClients.size, queued });
+    return c.json({
+      ok: true,
+      event: ev,
+      listenerCount: bubbleClients.size,
+      deliveredCount,
+      queued,
+      ...(targetMissing ? { targetMissing: true } : {}),
+      ...(ambiguousTarget ? { ambiguousTarget: true } : {}),
+    });
   });
 
   app.get('/api/bubble/events', (c) => {
@@ -1123,6 +1247,11 @@ let lastPdfExtract: {
       typeof rawClientId === 'string' && rawClientId.trim()
         ? rawClientId.trim().slice(0, 80)
         : undefined;
+    const rawDocId = c.req.query('docId');
+    const docId =
+      typeof rawDocId === 'string' && rawDocId.trim()
+        ? rawDocId.trim().slice(0, 260)
+        : undefined;
 
     return streamSSE(c, async (stream) => {
       let closed = false;
@@ -1130,6 +1259,7 @@ let lastPdfExtract: {
       const client: BubbleClient = {
         host: clientHost,
         clientId,
+        docId,
         sendAction: (ev: BubbleActionEvent) => {
           if (closed) return;
           void stream
@@ -1158,6 +1288,7 @@ let lastPdfExtract: {
       bubbleClients.add(client);
       if (clientHost && clientId && !lastActiveClientByHost.has(clientHost)) {
         lastActiveClientByHost.set(clientHost, clientId);
+        if (docId) lastActiveDocByHost.set(clientHost, docId);
       }
 
       stream.onAbort(() => {

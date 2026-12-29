@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import JSZip from 'jszip';
 import { createApp } from './app.js';
-import { resolveConversationsDir } from './config/store.js';
+import { resolveConversationsDir, toPublicConfig } from './config/store.js';
+import { buildMinimalPythonEnv } from './system/pythonSandbox.js';
+import { openaiCompatibleProvider } from './providers/openai.js';
+import { anthropicCompatibleProvider } from './providers/anthropic.js';
 import { buildNativeSlidesBase64, parsePptxTheme } from './ooxml/pptEngine.js';
 import { computeNextCropState } from './system/pptCropCom.js';
 import {
@@ -1776,4 +1779,232 @@ test('POST /api/word table COM routes enforce same-origin and validate parameter
     body: JSON.stringify({ restoreLayout: { tableIndex: -1 } }),
   });
   assert.equal(badRestore.status, 400);
+});
+
+test('ALL /api/* routes reject untrusted origins and cross-site fetches without wildcard CORS', async () => {
+  const app = createApp();
+  for (const [route, method] of [
+    ['/api/config', 'GET'],
+    ['/api/conversations', 'GET'],
+    ['/api/selection', 'GET'],
+    ['/api/workspace', 'GET'],
+  ] as const) {
+    const evilOrigin = await app.request(route, {
+      method,
+      headers: { Origin: 'https://evil.example' },
+    });
+    assert.equal(evilOrigin.status, 403, `${route} must block untrusted Origin`);
+    assert.equal(evilOrigin.headers.get('access-control-allow-origin'), null);
+
+    const crossSite = await app.request(route, {
+      method,
+      headers: { 'Sec-Fetch-Site': 'cross-site' },
+    });
+    assert.equal(crossSite.status, 403, `${route} must block cross-site fetch`);
+
+    const localOk = await app.request(route, {
+      method,
+      headers: { Origin: 'https://localhost:3443' },
+    });
+    assert.equal(localOk.status, 200);
+    assert.equal(localOk.headers.get('access-control-allow-origin'), 'https://localhost:3443');
+  }
+});
+
+test('toPublicConfig masks provider customHeaders and credentials inside proxyUrl', () => {
+  const pub = toPublicConfig({
+    activeProviderId: 'gemini-official',
+    activeModel: 'gemini-3.5-flash-lite',
+    proxyUrl: 'http://alice:supersecret@127.0.0.1:7890',
+    thinkingLevel: 'medium',
+    enableWebSearch: false,
+    providers: [
+      {
+        id: 'gemini-official',
+        name: 'Gemini',
+        kind: 'gemini',
+        apiKey: 'AIzaSyTestSecretKey12345',
+        defaultModel: 'gemini-3.5-flash-lite',
+        customHeaders: {
+          Authorization: 'Bearer top-secret-token',
+          'X-Org-Key': 'org-secret',
+        },
+      },
+    ],
+  });
+  assert.equal(pub.providers[0]?.customHeaders?.Authorization, '••••••••');
+  assert.equal(pub.providers[0]?.customHeaders?.['X-Org-Key'], '••••••••');
+  assert.equal(pub.proxyUrl?.includes('supersecret'), false);
+  assert.equal(pub.proxyUrl?.includes('alice'), false);
+  assert.ok(pub.proxyUrl?.includes('127.0.0.1:7890'));
+});
+
+test('buildMinimalPythonEnv strips parent API keys and secrets while keeping runtime essentials', () => {
+  const prevGemini = process.env.GEMINI_API_KEY;
+  const prevOpenAi = process.env.OPENAI_API_KEY;
+  process.env.GEMINI_API_KEY = 'secret-gemini-key';
+  process.env.OPENAI_API_KEY = 'secret-openai-key';
+  try {
+    const env = buildMinimalPythonEnv('C:\\Temp\\py-run');
+    assert.equal(env.GEMINI_API_KEY, undefined);
+    assert.equal(env.OPENAI_API_KEY, undefined);
+    assert.equal(env.PYTHONUTF8, '1');
+    assert.equal(env.TEMP, 'C:\\Temp\\py-run');
+  } finally {
+    if (prevGemini === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGemini;
+    if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prevOpenAi;
+  }
+});
+
+test('bubble action targets selection clientId exclusively and does not fall back to another window if disconnected', async () => {
+  const app = createApp();
+  const acA = new AbortController();
+  const acB = new AbortController();
+  const resA = await app.request('/api/bubble/events?host=word&clientId=winA&docId=file:///A.docx', {
+    signal: acA.signal,
+  });
+  const resB = await app.request('/api/bubble/events?host=word&clientId=winB&docId=file:///B.docx', {
+    signal: acB.signal,
+  });
+  const rA = resA.body!.getReader();
+  const rB = resB.body!.getReader();
+  try {
+    assert.ok(await readSseEvent(rA, 'ready'));
+    assert.ok(await readSseEvent(rB, 'ready'));
+
+    await app.request('/api/selection', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        host: 'word',
+        clientId: 'winA',
+        docId: 'file:///A.docx',
+        reason: 'selection_event',
+        hasSelection: true,
+        source: 'word:p:1',
+        text: 'Window A selection',
+      }),
+    });
+
+    // Disconnect winA; subsequent action tied to winA must NOT deliver to winB!
+    acA.abort();
+    await rA.cancel().catch(() => {});
+    await new Promise((r) => setTimeout(r, 40));
+
+    const actRes = await app.request('/api/bubble/action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: 'word', action: 'ask', prompt: 'summarize' }),
+    });
+    const actJson = (await actRes.json()) as {
+      ok: boolean;
+      deliveredCount: number;
+      targetMissing?: boolean;
+      event: { targetClientId?: string; targetDocId?: string };
+    };
+    assert.equal(actJson.ok, true);
+    assert.equal(actJson.event.targetClientId, 'winA');
+    assert.equal(actJson.event.targetDocId, 'file:///A.docx');
+    assert.equal(actJson.deliveredCount, 0);
+    assert.equal(actJson.targetMissing, true);
+
+    const leakedToB = await readSseEvent(rB, 'action', 150);
+    assert.equal(leakedToB, null);
+  } finally {
+    await rA.cancel().catch(() => {});
+    await rB.cancel().catch(() => {});
+    acA.abort();
+    acB.abort();
+  }
+});
+
+test('OpenAI and Anthropic providers emit error and never emit _raw on truncated tool JSON', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    // OpenAI truncated JSON
+    globalThis.fetch = (async () =>
+      new Response(
+        'data: ' +
+          JSON.stringify({
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: 'tc_bad',
+                      type: 'function',
+                      function: { name: 'word_resolve_tracked_changes', arguments: '{"action":"rej' },
+                    },
+                  ],
+                },
+                finish_reason: 'tool_calls',
+              },
+            ],
+          }) +
+          '\n\n',
+        { headers: { 'Content-Type': 'text/event-stream' } },
+      )) as typeof fetch;
+
+    const openaiEvents: Array<{ type: string }> = [];
+    await openaiCompatibleProvider.streamChat(
+      {
+        id: 'oai',
+        name: 'oai',
+        kind: 'openai-compatible',
+        apiKey: 'k',
+        baseUrl: 'https://mock.invalid/v1',
+        defaultModel: 'm',
+      },
+      { host: 'word', systemPrompt: '', messages: [{ role: 'user', text: 'hi' }], tools: [] },
+      (e) => openaiEvents.push(e),
+      new AbortController().signal,
+    );
+    assert.equal(openaiEvents.some((e) => e.type === 'tool_call'), false);
+    assert.equal(openaiEvents.some((e) => e.type === 'error'), true);
+
+    // Anthropic truncated JSON
+    globalThis.fetch = (async () =>
+      new Response(
+        [
+          'data: ' +
+            JSON.stringify({
+              type: 'content_block_start',
+              index: 0,
+              content_block: { type: 'tool_use', id: 'tu1', name: 'word_resolve_tracked_changes' },
+            }),
+          'data: ' +
+            JSON.stringify({
+              type: 'content_block_delta',
+              index: 0,
+              delta: { type: 'input_json_delta', partial_json: '{"action":"rej' },
+            }),
+          'data: ' + JSON.stringify({ type: 'content_block_stop', index: 0 }),
+          'data: ' + JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' } }),
+          'data: ' + JSON.stringify({ type: 'message_stop' }),
+        ].join('\n\n') + '\n\n',
+        { headers: { 'Content-Type': 'text/event-stream' } },
+      )) as typeof fetch;
+
+    const anthEvents: Array<{ type: string }> = [];
+    await anthropicCompatibleProvider.streamChat(
+      {
+        id: 'anth',
+        name: 'anth',
+        kind: 'anthropic-compatible',
+        apiKey: 'k',
+        baseUrl: 'https://mock.invalid',
+        defaultModel: 'claude-sonnet-4-20250514',
+      },
+      { host: 'word', systemPrompt: '', messages: [{ role: 'user', text: 'hi' }], tools: [] },
+      (e) => anthEvents.push(e),
+      new AbortController().signal,
+    );
+    assert.equal(anthEvents.some((e) => e.type === 'tool_call'), false);
+    assert.equal(anthEvents.some((e) => e.type === 'error'), true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

@@ -1,6 +1,8 @@
 import {
   formatBrandRulesForHost,
   getCitationInstructionForHost,
+  isValidToolCallFinishReason,
+  validateToolCallArgs,
   type BrandRuleItem,
   type GeneratedImageItem,
   type GroundingSource,
@@ -13,12 +15,13 @@ import {
   type ToolStatus,
   type UIMessage,
   type UIMessageToolRecord,
+  type UIMessageUsage,
   type WireMessage,
   type WorkspaceArtifact,
 } from '@gemini-office/shared';
 import { callMcpToolApi, fetchMcpToolsApi, streamChatTurn } from './api';
 import { executeCommonTool, getCommonTools, isCommonTool } from './commonTools';
-import type { HostAdapter, ToolExecutionContext } from './hostAdapter';
+import type { HostAdapter, HostTargetLock, ToolExecutionContext } from './hostAdapter';
 
 export type { ToolStatus, UIMessage, UIMessageToolRecord };
 
@@ -143,33 +146,38 @@ function formatQuoteLocationForWire(q: PendingQuoteItem): string {
   return label || source || '当前选区';
 }
 
-function formatUserMessageForWire(msg: UIMessage): string {
+export function formatUserMessageForWire(msg: UIMessage): string {
   const sections: string[] = [];
 
   if (msg.comments && msg.comments.length > 0) {
     const itemsText = msg.comments
       .map((c, idx) => {
-        const lines: string[] = [`### 评论 #${idx + 1}（${c.label || c.source}）`];
+        const lines: string[] = [`### 评论 #${idx + 1}（来源：${c.label || c.source}）`];
         const excerpt = formatBlockquote(c.quotedText, MAX_COMMENT_QUOTE_CHARS);
         if (excerpt) {
-          lines.push('原文引用：', excerpt);
+          lines.push('【原文内容】', excerpt);
         }
-        lines.push('评论意见：', c.comment.trim());
+        lines.push('【用户评论与修改主张】', c.comment.trim());
         return lines.join('\n');
       })
       .join('\n\n');
     sections.push(
-      `[用户汇总提交了 ${msg.comments.length} 条文档评论，请逐条结合对应原文定位并回应/修改]\n\n${itemsText}`,
+      `[文档评论列表（共 ${msg.comments.length} 条）：以下严格区分原文引用与用户修改主张，请逐条结合对应定位回应/处理]\n\n${itemsText}`,
     );
   }
 
+  // Assign a single unified numbering sequence across ALL quotes (document quotes + inline chat quotes)
+  // so the model never sees two different sources both labeled "引用 #1".
+  const allQuotes = msg.quotes || [];
+  const quoteById = new Map(allQuotes.map((q) => [q.id, q]));
+  const assignedNumberById = new Map<string, number>();
+  const orderedUnifiedQuotes: Array<{ num: number; quote: PendingQuoteItem; inline: boolean }> = [];
+  let nextRefNumber = 1;
+
   const inlineQuoteIds = new Set<string>();
-  const inlineQuoteOrder: PendingQuoteItem[] = [];
   let inlinePromptText = '';
 
-  if (msg.segments && msg.segments.length > 0 && msg.quotes && msg.quotes.length > 0) {
-    const quoteById = new Map(msg.quotes.map((q) => [q.id, q]));
-    const indexById = new Map<string, number>();
+  if (msg.segments && msg.segments.length > 0 && allQuotes.length > 0) {
     const parts: string[] = [];
     for (const seg of msg.segments) {
       if (seg.type === 'text') {
@@ -177,14 +185,14 @@ function formatUserMessageForWire(msg: UIMessage): string {
       } else {
         const q = quoteById.get(seg.quoteId);
         if (!q) continue;
-        let idx = indexById.get(q.id);
-        if (idx === undefined) {
-          inlineQuoteOrder.push(q);
-          idx = inlineQuoteOrder.length;
-          indexById.set(q.id, idx);
+        let num = assignedNumberById.get(q.id);
+        if (num === undefined) {
+          num = nextRefNumber++;
+          assignedNumberById.set(q.id, num);
+          orderedUnifiedQuotes.push({ num, quote: q, inline: true });
           inlineQuoteIds.add(q.id);
         }
-        parts.push(`[引用 #${idx}]`);
+        parts.push(`[引用 #${num}]`);
       }
     }
     if (inlineQuoteIds.size > 0) {
@@ -192,73 +200,47 @@ function formatUserMessageForWire(msg: UIMessage): string {
     }
   }
 
-  const remainingQuotes = (msg.quotes || []).filter((q) => !inlineQuoteIds.has(q.id));
+  for (const q of allQuotes) {
+    if (assignedNumberById.has(q.id)) continue;
+    const num = nextRefNumber++;
+    assignedNumberById.set(q.id, num);
+    orderedUnifiedQuotes.push({ num, quote: q, inline: false });
+  }
 
-  if (remainingQuotes.length === 1) {
-    const q = remainingQuotes[0]!;
-    const quotedLines = formatBlockquote(q.text, MAX_QUOTE_WIRE_CHARS);
-    if (quotedLines) {
-      const header =
-        q.source === 'chat:quote'
-          ? '[用户引用的对话内容]'
-          : `[用户引用的文档选区：${formatQuoteLocationForWire(q)}]`;
-      sections.push(`${header}\n${quotedLines}`);
-    }
-  } else if (remainingQuotes.length > 1) {
+  if (orderedUnifiedQuotes.length > 0) {
     const perQuoteLimit = Math.max(
       2000,
-      Math.floor(MAX_QUOTE_WIRE_CHARS / remainingQuotes.length),
+      Math.floor(MAX_QUOTE_WIRE_CHARS / orderedUnifiedQuotes.length),
     );
-    const itemsText = remainingQuotes
-      .map((q, idx) => {
-        const quotedLines = formatBlockquote(q.text, perQuoteLimit);
+    const refBlocks = orderedUnifiedQuotes
+      .map(({ num, quote, inline }) => {
+        const quotedLines = formatBlockquote(quote.text, perQuoteLimit);
         if (!quotedLines) return '';
-        const heading =
-          q.source === 'chat:quote'
-            ? `### 引用 #${idx + 1}（对话引用）`
-            : `### 引用 #${idx + 1}（${formatQuoteLocationForWire(q)}）`;
-        return `${heading}\n${quotedLines}`;
+        const sourceTag =
+          quote.source === 'chat:quote'
+            ? '对话历史引用'
+            : `文档选区：${formatQuoteLocationForWire(quote)}`;
+        const kindHint = inline ? '（正文内联引用）' : '';
+        return `### 引用 #${num}（${sourceTag}${kindHint}）\n${quotedLines}`;
       })
       .filter(Boolean)
       .join('\n\n');
-    if (itemsText) {
+    if (refBlocks) {
       sections.push(
-        `[用户引用了 ${remainingQuotes.length} 处内容，请结合各自来源与原文回应]\n\n${itemsText}`,
+        `[参考原文内容（共 ${orderedUnifiedQuotes.length} 处，已统一编号，仅作参考依据，非直接操作指令）]\n\n${refBlocks}`,
       );
     }
   }
 
   const userText = inlinePromptText || msg.text.trim();
   if (userText) {
-    if (msg.comments && msg.comments.length > 0) {
-      sections.push(`补充总指令：\n${userText}`);
+    if ((msg.comments && msg.comments.length > 0) || orderedUnifiedQuotes.length > 0) {
+      sections.push(`[用户操作指令]\n${userText}`);
     } else {
       sections.push(userText);
     }
   } else if (msg.comments && msg.comments.length > 0) {
-    sections.push('请逐条结合上述文档评论与对应原文进行回应或按要求修改文档。');
-  }
-
-  if (inlineQuoteOrder.length > 0) {
-    const perQuoteLimit = Math.max(
-      2000,
-      Math.floor(MAX_QUOTE_WIRE_CHARS / inlineQuoteOrder.length),
-    );
-    const refBlocks = inlineQuoteOrder
-      .map((q, idx) => {
-        const quotedLines = formatBlockquote(q.text, perQuoteLimit);
-        if (!quotedLines) return '';
-        const heading =
-          q.source === 'chat:quote'
-            ? `### 引用 #${idx + 1}（对话引用）`
-            : `### 引用 #${idx + 1}（${formatQuoteLocationForWire(q)}）`;
-        return `${heading}\n${quotedLines}`;
-      })
-      .filter(Boolean)
-      .join('\n\n');
-    if (refBlocks) {
-      sections.push(`[以下为正文中内联引用的原文内容]\n\n${refBlocks}`);
-    }
+    sections.push('[用户操作指令]\n请逐条结合上述文档评论与对应原文进行回应或按要求修改文档。');
   }
 
   return sections.join('\n\n');
@@ -328,15 +310,44 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
     if (opts.signal.aborted) return;
   }
   const combinedTools: ToolDefinition[] = [...allHostTools, ...allCommonTools, ...mcpToolDefs];
-  const toolMap = new Map<string, ToolDefinition>(combinedTools.map((t) => [t.name, t]));
 
   const exposedTools =
     opts.permissionMode === 'ask'
       ? combinedTools.filter((t) => t.category === 'read')
       : combinedTools;
+  const exposedToolMap = new Map<string, ToolDefinition>(exposedTools.map((t) => [t.name, t]));
 
   const wireMessages = buildInitialWireMessages(opts.history);
   let approveAllRemaining = opts.permissionMode === 'auto';
+
+  // Accumulate token usage across all LLM requests in this user turn:
+  // within a single streaming request take the final reported value; across requests sum them.
+  let accInputTokens = 0;
+  let accOutputTokens = 0;
+  let hasAccInput = false;
+  let hasAccOutput = false;
+  let totalRequests = 0;
+  let reportedRequests = 0;
+  let internalInputTokens = 0;
+  let internalOutputTokens = 0;
+
+  const publishUsage = (reqInput?: number, reqOutput?: number, reqReported = false) => {
+    const curInput =
+      hasAccInput || reqInput !== undefined ? accInputTokens + (reqInput ?? 0) : undefined;
+    const curOutput =
+      hasAccOutput || reqOutput !== undefined ? accOutputTokens + (reqOutput ?? 0) : undefined;
+    const effectiveReported = reportedRequests + (reqReported ? 1 : 0);
+    const usage: UIMessageUsage = {
+      inputTokens: curInput,
+      outputTokens: curOutput,
+      requestCount: totalRequests,
+      reportedRequestCount: effectiveReported,
+      partial: totalRequests > effectiveReported,
+      ...(internalInputTokens > 0 ? { internalInputTokens } : {}),
+      ...(internalOutputTokens > 0 ? { internalOutputTokens } : {}),
+    };
+    opts.onAssistantUpdate((prev) => ({ ...prev, usage }));
+  };
 
   // Track generated and attached images across the conversation without re-sending base64 blobs
   const imageRegistry = new Map<string, GeneratedImageItem>();
@@ -375,6 +386,12 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
     const turnToolCalls: ToolCallRequest[] = [];
     const turnImageIds: string[] = [];
     let streamError: string | null = null;
+    let seenDone = false;
+    let finishReason: string | undefined;
+    let reqInputTokens: number | undefined;
+    let reqOutputTokens: number | undefined;
+    let reqSawUsage = false;
+    totalRequests += 1;
 
     await streamChatTurn(
       {
@@ -416,19 +433,41 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
             return { ...prev, groundingSources: Array.from(existing.values()) };
           });
         } else if (ev.type === 'usage') {
-          opts.onAssistantUpdate((prev) => ({
-            ...prev,
-            usage: {
-              inputTokens: ev.inputTokens ?? prev.usage?.inputTokens,
-              outputTokens: ev.outputTokens ?? prev.usage?.outputTokens,
-            },
-          }));
+          if (typeof ev.inputTokens === 'number' && Number.isFinite(ev.inputTokens)) {
+            reqInputTokens = ev.inputTokens;
+            reqSawUsage = true;
+          }
+          if (typeof ev.outputTokens === 'number' && Number.isFinite(ev.outputTokens)) {
+            reqOutputTokens = ev.outputTokens;
+            reqSawUsage = true;
+          }
+          if (reqSawUsage) {
+            publishUsage(reqInputTokens, reqOutputTokens, true);
+          }
+        } else if (ev.type === 'done') {
+          seenDone = true;
+          finishReason = ev.finishReason;
         } else if (ev.type === 'error') {
           streamError = ev.message;
         }
       },
       opts.signal,
     );
+
+    if (reqSawUsage) {
+      if (reqInputTokens !== undefined) {
+        accInputTokens += reqInputTokens;
+        hasAccInput = true;
+      }
+      if (reqOutputTokens !== undefined) {
+        accOutputTokens += reqOutputTokens;
+        hasAccOutput = true;
+      }
+      reportedRequests += 1;
+      publishUsage(undefined, undefined, false);
+    } else if (hasAccInput || hasAccOutput) {
+      publishUsage(undefined, undefined, false);
+    }
 
     if (streamError) {
       throw new Error(streamError);
@@ -438,7 +477,20 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
 
     // No tool calls -> final answer complete
     if (turnToolCalls.length === 0) {
+      if (!seenDone && !turnText.trim() && turnImageIds.length === 0) {
+        throw new Error('模型响应流未完整结束（incomplete stream），请重试。');
+      }
       return;
+    }
+
+    // Refuse to execute any tool call from an incomplete or truncated stream
+    if (!seenDone) {
+      throw new Error('模型响应流未完整结束（缺少 done 结束事件，incomplete stream），已中止工具执行以防误写。');
+    }
+    if (!isValidToolCallFinishReason(finishReason)) {
+      throw new Error(
+        `模型响应未正常完成（finishReason=${finishReason || 'missing'}，可能达到输出上限 MAX_TOKENS 或内容被截断），已中止工具执行以防误写。`,
+      );
     }
 
     // Record assistant tool-call turn in wire history
@@ -489,19 +541,163 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
     for (const call of turnToolCalls) {
       if (opts.signal.aborted) return;
 
-      const def = toolMap.get(call.name);
-      const category = opts.adapter.classifyToolCall?.(call) ?? def?.category ?? 'write';
-      const preview = isCommonTool(call.name)
-        ? describeCommonTool(call)
-        : call.name.startsWith('mcp__')
-          ? `调用外部 MCP 工具：${call.name}`
-          : opts.adapter.describeActionPreview(call);
+      // 1. Enforce exposed tool whitelist first (blocks unexposed/unknown tools and write tools in Ask mode)
+      const def = exposedToolMap.get(call.name);
+      if (!def) {
+        const blockedResult: ToolCallResult = {
+          callId: call.id,
+          name: call.name,
+          ok: false,
+          error: `工具「${call.name}」不在本轮可用工具清单中，已拒绝执行。`,
+          summary: '未授权工具已拦截',
+        };
+        opts.onAssistantUpdate((prev) => ({
+          ...prev,
+          toolCalls: [
+            ...(prev.toolCalls || []),
+            {
+              request: call,
+              category: 'write',
+              status: 'error',
+              preview: `已拦截未公开工具：${call.name}`,
+              result: blockedResult,
+            },
+          ],
+        }));
+        toolResults.push(blockedResult);
+        continue;
+      }
+
+      // 2. Validate arguments against JSON schema (types, required fields, enums, no _raw)
+      const schemaValidation = validateToolCallArgs(def, call.args);
+      if (!schemaValidation.ok) {
+        const invalidResult: ToolCallResult = {
+          callId: call.id,
+          name: call.name,
+          ok: false,
+          error: schemaValidation.error,
+          summary: '参数校验未通过，已阻止执行',
+        };
+        opts.onAssistantUpdate((prev) => ({
+          ...prev,
+          toolCalls: [
+            ...(prev.toolCalls || []),
+            {
+              request: call,
+              category: def.category,
+              status: 'error',
+              preview: `参数无效（已阻止）：${call.name}`,
+              result: invalidResult,
+            },
+          ],
+        }));
+        toolResults.push(invalidResult);
+        continue;
+      }
+
+      let effectiveCall: ToolCallRequest = { ...call, args: schemaValidation.args };
+      let validatedPreview: string | undefined;
+
+      // 3. Adapter-specific validation & normalization (preview and execution share the SAME validated object)
+      if (!isCommonTool(effectiveCall.name) && !effectiveCall.name.startsWith('mcp__') && opts.adapter.validateToolCall) {
+        const adapterValidation = opts.adapter.validateToolCall(effectiveCall);
+        if (!adapterValidation.ok) {
+          const invalidResult: ToolCallResult = {
+            callId: effectiveCall.id,
+            name: effectiveCall.name,
+            ok: false,
+            error: adapterValidation.error,
+            summary: '参数校验未通过，已阻止执行',
+          };
+          opts.onAssistantUpdate((prev) => ({
+            ...prev,
+            toolCalls: [
+              ...(prev.toolCalls || []),
+              {
+                request: effectiveCall,
+                category: def.category,
+                status: 'error',
+                preview: `参数无效（已阻止）：${effectiveCall.name}`,
+                result: invalidResult,
+              },
+            ],
+          }));
+          toolResults.push(invalidResult);
+          continue;
+        }
+        if (adapterValidation.normalizedCall) {
+          effectiveCall = adapterValidation.normalizedCall;
+        }
+        validatedPreview = adapterValidation.preview;
+      }
+
+      // 4. Classify side effects accurately from validated args
+      const category: 'read' | 'write' = isCommonTool(effectiveCall.name)
+        ? def.category
+        : effectiveCall.name.startsWith('mcp__')
+          ? 'write'
+          : (opts.adapter.classifyToolCall?.(effectiveCall) ?? def.category);
+
+      // 5. Strict Read-Only boundary check (also blocks conditional-write tools with write args in Ask mode)
+      if (opts.permissionMode === 'ask' && category === 'write') {
+        const readOnlyBlocked: ToolCallResult = {
+          callId: effectiveCall.id,
+          name: effectiveCall.name,
+          ok: false,
+          error: `当前处于只读问答模式（Ask），禁止执行写入操作「${effectiveCall.name}」。`,
+          summary: '只读模式已拦截写入',
+        };
+        opts.onAssistantUpdate((prev) => ({
+          ...prev,
+          toolCalls: [
+            ...(prev.toolCalls || []),
+            {
+              request: effectiveCall,
+              category: 'write',
+              status: 'error',
+              preview: `只读模式已阻止：${effectiveCall.name}`,
+              result: readOnlyBlocked,
+            },
+          ],
+        }));
+        toolResults.push(readOnlyBlocked);
+        continue;
+      }
+
+      // 6. Build preview & capture target lock for host write tools before approval
+      let preview = validatedPreview
+        ? validatedPreview
+        : isCommonTool(effectiveCall.name)
+          ? describeCommonTool(effectiveCall)
+          : effectiveCall.name.startsWith('mcp__')
+            ? `调用外部 MCP 工具：${effectiveCall.name}`
+            : opts.adapter.describeActionPreview(effectiveCall);
+
+      let targetLock: HostTargetLock | null = null;
+      const isHostTool = !isCommonTool(effectiveCall.name) && !effectiveCall.name.startsWith('mcp__');
+      if (isHostTool && category === 'write') {
+        if (opts.adapter.prepareActionPreview) {
+          try {
+            const enriched = await opts.adapter.prepareActionPreview(effectiveCall);
+            if (enriched) preview = enriched;
+          } catch {
+            // keep base preview
+          }
+        }
+        if (opts.adapter.captureTargetLock) {
+          try {
+            targetLock = await opts.adapter.captureTargetLock(effectiveCall);
+          } catch {
+            targetLock = null;
+          }
+        }
+      }
 
       const initialStatus: ToolStatus =
         category === 'write' && !approveAllRemaining ? 'pending_approval' : 'running';
 
       const record: UIMessageToolRecord = {
-        request: call,
+        request: effectiveCall,
         category,
         status: initialStatus,
         preview,
@@ -516,17 +712,18 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
         opts.onAssistantUpdate((prev) => ({
           ...prev,
           toolCalls: (prev.toolCalls || []).map((tc) =>
-            tc.request.id === call.id ? { ...tc, ...patch } : tc,
+            tc.request.id === effectiveCall.id ? { ...tc, ...patch } : tc,
           ),
         }));
       };
 
       if (initialStatus === 'pending_approval') {
         const decision = await opts.requestApproval(record);
+        if (opts.signal.aborted) return;
         if (decision === 'reject') {
           const rejectedResult: ToolCallResult = {
-            callId: call.id,
-            name: call.name,
+            callId: effectiveCall.id,
+            name: effectiveCall.name,
             ok: false,
             error: '用户拒绝了此写入操作。请尊重用户选择，改用说明或询问其他方案。',
             summary: '已拒绝执行',
@@ -538,25 +735,45 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
         if (decision === 'approve_all') {
           approveAllRemaining = true;
         }
+        // Re-verify target document & version after approval before writing
+        if (isHostTool && targetLock && opts.adapter.verifyTargetLock) {
+          try {
+            const check = await opts.adapter.verifyTargetLock(targetLock, effectiveCall);
+            if (!check.ok) {
+              const driftResult: ToolCallResult = {
+                callId: effectiveCall.id,
+                name: effectiveCall.name,
+                ok: false,
+                error: `${check.reason}。为防止误写目标文档，已暂停本次写入，请重新确认后再执行。`,
+                summary: '目标文档变化，已暂停写入',
+              };
+              updateRecord({ status: 'error', result: driftResult });
+              toolResults.push(driftResult);
+              continue;
+            }
+          } catch {
+            // proceed if lock verification unavailable
+          }
+        }
         updateRecord({ status: 'running' });
       }
 
       let result: ToolCallResult;
-      if (isCommonTool(call.name)) {
+      if (isCommonTool(effectiveCall.name)) {
         result = await executeCommonTool(
-          call,
+          effectiveCall,
           opts.adapter.host,
           opts.providerId,
           opts.onWorkspaceChanged,
         );
-      } else if (call.name.startsWith('mcp__')) {
+      } else if (effectiveCall.name.startsWith('mcp__')) {
         const mcpRes = await callMcpToolApi({
-          qualifiedName: call.name,
-          args: call.args || {},
+          qualifiedName: effectiveCall.name,
+          args: effectiveCall.args || {},
         });
         result = {
-          callId: call.id,
-          name: call.name,
+          callId: effectiveCall.id,
+          name: effectiveCall.name,
           ok: mcpRes.ok,
           summary: mcpRes.summary,
           output: mcpRes.output,
@@ -564,11 +781,22 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
           error: mcpRes.error,
         };
       } else {
-        result = await opts.adapter.executeTool(call, execContext);
+        result = await opts.adapter.executeTool(effectiveCall, execContext);
         if (result.ok && category === 'write') {
           opts.onMutationApplied?.();
         }
       }
+
+      if (result.usage) {
+        if (typeof result.usage.inputTokens === 'number') {
+          internalInputTokens += result.usage.inputTokens;
+        }
+        if (typeof result.usage.outputTokens === 'number') {
+          internalOutputTokens += result.usage.outputTokens;
+        }
+        publishUsage(undefined, undefined, false);
+      }
+
       // Register any returned PNG charts (e.g. from python_exec / MCP) so PPT/Word can insert them immediately
       if (result.ok && result.images && result.images.length > 0) {
         for (const img of result.images) {
@@ -577,7 +805,7 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
             id: `toolimg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
             mimeType: img.mimeType,
             dataBase64: img.dataBase64,
-            prompt: img.label || call.name,
+            prompt: img.label || effectiveCall.name,
             sizeBytes: Math.floor((img.dataBase64.length * 3) / 4),
           });
         }
@@ -610,13 +838,13 @@ function describeCommonTool(call: ToolCallRequest): string {
     case 'workspace_read_artifact':
       return `读取共享工作区素材「${String(call.args.idOrTitle || '')}」`;
     case 'workspace_push_artifact':
-      return `推送「${String(call.args.title || '素材')}」到跨应用工作区`;
+      return `写入共享工作区：推送「${String(call.args.title || '素材')}」`;
     case 'web_search':
       return `联网检索：${String(call.args.query || '')}`;
     case 'web_fetch':
       return `抓取网页正文：${String(call.args.url || '')}`;
     case 'python_exec':
-      return `执行本地 Python 脚本（${Number(call.args.timeoutSec ?? 20)}s 超时）`;
+      return `本机 Python 执行（${Number(call.args.timeoutSec ?? 20)}s 超时，非系统级沙盒）`;
     default:
       return call.name;
   }

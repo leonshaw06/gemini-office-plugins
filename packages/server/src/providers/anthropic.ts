@@ -217,8 +217,12 @@ export const anthropicCompatibleProvider: LLMProviderAdapter = {
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
     let finishReason: string | undefined;
+    let seenMessageStop = false;
+    let hasToolParseError = false;
+    let streamErrorSeen = false;
 
     const activeTools = new Map<number, { id: string; name: string; inputJson: string }>();
+    const finalizedTools: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
 
     const handleEvent = (dataStr: string) => {
       let ev: Record<string, unknown>;
@@ -229,7 +233,12 @@ export const anthropicCompatibleProvider: LLMProviderAdapter = {
       }
 
       const type = ev.type as string;
-      if (type === 'content_block_start') {
+      if (type === 'message_start') {
+        const msg = ev.message as { usage?: { input_tokens?: number } } | undefined;
+        if (typeof msg?.usage?.input_tokens === 'number') {
+          emit({ type: 'usage', inputTokens: msg.usage.input_tokens });
+        }
+      } else if (type === 'content_block_start') {
         const index = Number(ev.index ?? 0);
         const block = ev.content_block as { type?: string; id?: string; name?: string } | undefined;
         if (block?.type === 'tool_use' && block.name) {
@@ -259,28 +268,43 @@ export const anthropicCompatibleProvider: LLMProviderAdapter = {
         const index = Number(ev.index ?? 0);
         const entry = activeTools.get(index);
         if (entry) {
+          activeTools.delete(index);
           let args: Record<string, unknown> = {};
           if (entry.inputJson.trim()) {
+            let parsedArgs: unknown;
             try {
-              args = JSON.parse(entry.inputJson) as Record<string, unknown>;
+              parsedArgs = JSON.parse(entry.inputJson);
             } catch {
-              args = { _raw: entry.inputJson };
+              hasToolParseError = true;
+              emit({
+                type: 'error',
+                message: `工具调用「${entry.name}」参数 JSON 截断或解析失败（invalid JSON），已中止执行。`,
+              });
+              return;
             }
+            if (typeof parsedArgs !== 'object' || parsedArgs === null || Array.isArray(parsedArgs)) {
+              hasToolParseError = true;
+              emit({
+                type: 'error',
+                message: `工具调用「${entry.name}」参数必须是 JSON 对象，已中止执行。`,
+              });
+              return;
+            }
+            args = parsedArgs as Record<string, unknown>;
           }
-          emit({
-            type: 'tool_call',
-            call: { id: entry.id, name: entry.name, args },
-          });
-          activeTools.delete(index);
+          finalizedTools.push({ id: entry.id, name: entry.name, args });
         }
       } else if (type === 'message_delta') {
         const delta = ev.delta as { stop_reason?: string } | undefined;
         if (delta?.stop_reason) finishReason = delta.stop_reason;
         const usage = ev.usage as { output_tokens?: number } | undefined;
-        if (usage?.output_tokens) {
+        if (typeof usage?.output_tokens === 'number') {
           emit({ type: 'usage', outputTokens: usage.output_tokens });
         }
+      } else if (type === 'message_stop') {
+        seenMessageStop = true;
       } else if (type === 'error') {
+        streamErrorSeen = true;
         const err = ev.error as { message?: string } | undefined;
         emit({ type: 'error', message: err?.message || 'Anthropic stream error' });
       }
@@ -297,6 +321,48 @@ export const anthropicCompatibleProvider: LLMProviderAdapter = {
         if (trimmed.startsWith('data:')) {
           handleEvent(trimmed.slice(5).trim());
         }
+      }
+    }
+
+    if (buffer.trim()) {
+      const trimmed = buffer.trim();
+      if (trimmed.startsWith('data:')) {
+        handleEvent(trimmed.slice(5).trim());
+      }
+    }
+
+    if (signal.aborted || streamErrorSeen) {
+      return;
+    }
+
+    if (activeTools.size > 0) {
+      emit({
+        type: 'error',
+        message: 'Anthropic 响应流在工具参数传输中途中断（incomplete tool_use），已中止执行。',
+      });
+      return;
+    }
+
+    if (!finishReason && !seenMessageStop) {
+      emit({
+        type: 'error',
+        message: 'Anthropic 响应流异常中断（缺少 stop_reason 与 message_stop），已中止执行。',
+      });
+      return;
+    }
+
+    if (!hasToolParseError && finalizedTools.length > 0) {
+      const normFinish = (finishReason || '').trim().toLowerCase();
+      if (normFinish === 'max_tokens' || normFinish === 'refusal') {
+        emit({
+          type: 'error',
+          message: `模型输出达到上限或被截断（stop_reason=${finishReason}），已中止工具执行。`,
+        });
+        emit({ type: 'done', finishReason });
+        return;
+      }
+      for (const call of finalizedTools) {
+        emit({ type: 'tool_call', call });
       }
     }
 

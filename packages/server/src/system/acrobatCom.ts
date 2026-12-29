@@ -702,17 +702,47 @@ try {
   $jsDirty = Get-AcroJsProp $js 'dirty'
   if ($null -ne $jsDirty) {
     try { $dirty = [bool]$jsDirty } catch {}
+  } elseif ($null -ne $pd) {
+    try {
+      # PDDocNeedsSave = 1 (bit 0 of PDDoc.GetFlags())
+      $flags = [int]$pd.GetFlags()
+      if (($flags -band 1) -ne 0) { $dirty = $true }
+    } catch {}
   }
   $savedDirty = $false
-  if ($dirty -and $null -ne $pd -and $resolvedPath) {
-    try {
-      # PDSaveFull = 1
-      $savedDirty = [bool]$pd.Save(1, $resolvedPath)
-    } catch {
-      $savedDirty = $false
+  if ($dirty) {
+    if ($null -ne $pd -and $resolvedPath) {
+      try {
+        # PDSaveFull = 1
+        $savedDirty = [bool]$pd.Save(1, $resolvedPath)
+      } catch {
+        $savedDirty = $false
+      }
+      if (-not $savedDirty) {
+        try {
+          # Fallback: PDSaveIncremental = 0
+          $savedDirty = [bool]$pd.Save(0, $resolvedPath)
+        } catch {
+          $savedDirty = $false
+        }
+      }
+    }
+    if (-not $savedDirty) {
+      # Never call Close(1) when unsaved edits failed to save — keep the document open and abort!
+      Write-Output (@{
+        ok = $false
+        wasOpen = $true
+        savedPage = $savedPage
+        savedZoomType = $savedZoomType
+        savedZoom = $savedZoom
+        filePath = $resolvedPath
+        savedDirty = $false
+        error = 'Adobe Acrobat 中存在未保存的手工修改且自动保存失败（文件可能只读或被占用），已保留打开状态并中止写入。'
+      } | ConvertTo-Json -Compress)
+      exit 0
     }
   }
-  # Close(1) = close without prompting save dialog
+  # Close(1) = close without prompting save dialog (only reached after clean state or confirmed save)
   $av.Close(1) | Out-Null
   Write-Output (@{
     ok = $true
@@ -1150,6 +1180,8 @@ interface PendingReopenEntry {
 
 const pendingReopens = new Map<string, PendingReopenEntry>();
 
+let customReloadHooksActive = false;
+
 let reloadHooks = {
   saveAndClose: saveAndCloseAcrobatDoc,
   reopen: reopenAcrobatDoc,
@@ -1159,16 +1191,102 @@ export function __setAcrobatReloadHooksForTests(
   partial: Partial<typeof reloadHooks> | null,
 ): void {
   if (!partial) {
+    customReloadHooksActive = false;
     reloadHooks = {
       saveAndClose: saveAndCloseAcrobatDoc,
       reopen: reopenAcrobatDoc,
     };
     return;
   }
+  customReloadHooksActive = true;
   reloadHooks = {
     ...reloadHooks,
     ...partial,
   };
+}
+
+/**
+ * Ensures any unsaved dirty edits in an open Acrobat document are flushed to disk
+ * WITHOUT closing the window (used before taking pre-live-annotation backup snapshots).
+ */
+export async function ensureAcrobatDocSaved(
+  filePath: string,
+): Promise<{ ok: boolean; wasOpen?: boolean; savedDirty?: boolean; error?: string }> {
+  if (process.platform !== 'win32' || customReloadHooksActive) {
+    return { ok: true, wasOpen: false };
+  }
+  const script = `${PS_COMMON_HELPERS}
+if (-not (Test-AcrobatHasVisibleWindow)) {
+  Write-Output (@{ ok = $true; wasOpen = $false } | ConvertTo-Json -Compress)
+  exit 0
+}
+$acroApp = $null
+$av = $null
+$pd = $null
+$js = $null
+try {
+  $acroApp = New-Object -ComObject AcroExch.App
+  $targetPath = [string]$req.filePath
+  $found = Find-AcroAvDocByPath $acroApp $targetPath
+  if ($null -eq $found) {
+    Write-Output (@{ ok = $true; wasOpen = $false } | ConvertTo-Json -Compress)
+    exit 0
+  }
+  $av = $found.av
+  $pd = $found.pd
+  $js = $found.js
+  $resolvedPath = if ($found.winPath) { $found.winPath } else { $targetPath }
+  $dirty = $false
+  $jsDirty = Get-AcroJsProp $js 'dirty'
+  if ($null -ne $jsDirty) {
+    try { $dirty = [bool]$jsDirty } catch {}
+  } elseif ($null -ne $pd) {
+    try {
+      $flags = [int]$pd.GetFlags()
+      if (($flags -band 1) -ne 0) { $dirty = $true }
+    } catch {}
+  }
+  if (-not $dirty) {
+    Write-Output (@{ ok = $true; wasOpen = $true; savedDirty = $false } | ConvertTo-Json -Compress)
+    exit 0
+  }
+  $savedDirty = $false
+  if ($null -ne $pd -and $resolvedPath) {
+    try { $savedDirty = [bool]$pd.Save(1, $resolvedPath) } catch { $savedDirty = $false }
+    if (-not $savedDirty) {
+      try { $savedDirty = [bool]$pd.Save(0, $resolvedPath) } catch { $savedDirty = $false }
+    }
+  }
+  if (-not $savedDirty) {
+    Write-Output (@{
+      ok = $false
+      wasOpen = $true
+      savedDirty = $false
+      error = 'Adobe Acrobat 中存在未保存的手工修改且自动保存失败（文件可能只读或被占用），已中止操作。'
+    } | ConvertTo-Json -Compress)
+    exit 0
+  }
+  Write-Output (@{ ok = $true; wasOpen = $true; savedDirty = $true } | ConvertTo-Json -Compress)
+} catch {
+  Write-Output (@{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress)
+} finally {
+  Release-ComObj $js
+  Release-ComObj $pd
+  Release-ComObj $av
+  Release-ComObj $acroApp
+  [GC]::Collect()
+  [GC]::WaitForPendingFinalizers()
+}`;
+  const res = await runPowerShellJson<{
+    ok: boolean;
+    wasOpen?: boolean;
+    savedDirty?: boolean;
+    error?: string;
+  }>(script, { filePath }, 12_000);
+  if (!res.ok) {
+    return { ok: false, error: res.error };
+  }
+  return res.data;
 }
 
 function getReopenLingerMs(): number {
@@ -1258,6 +1376,7 @@ export async function withAcrobatReloadUnlocked<T extends object>(
 ): Promise<T & { reloaded: boolean; reopenedPage?: number; reopenScheduled?: boolean }> {
   const key = normalizeWinKey(filePath);
   let closedState: AcrobatReloadCloseResult = { ok: true, wasOpen: false };
+  let docClosedByUs = false;
   const existingPending = pendingReopens.get(key);
 
   try {
@@ -1265,13 +1384,18 @@ export async function withAcrobatReloadUnlocked<T extends object>(
       clearTimeout(existingPending.timer);
       pendingReopens.delete(key);
       closedState = { ...existingPending.closedState, ok: true, wasOpen: true };
+      docClosedByUs = true;
     } else {
       closedState = await reloadHooks.saveAndClose(filePath);
       if (!closedState.ok) {
-        throw new Error(closedState.error || '无法安全关闭 Acrobat 中打开的文档');
+        throw new Error(closedState.error || '无法安全保存或关闭 Acrobat 中打开的文档');
       }
       if (closedState.wasOpen) {
-        await waitForFileWritable(filePath, 4500);
+        docClosedByUs = true;
+        const writable = await waitForFileWritable(filePath, 4500);
+        if (!writable) {
+          throw new Error('目标 PDF 文件处于只读或被其他程序占用状态，无法安全写入。');
+        }
       }
     }
 
@@ -1280,7 +1404,7 @@ export async function withAcrobatReloadUnlocked<T extends object>(
     let reopenedPage: number | undefined;
     let reopenScheduled: boolean | undefined;
 
-    if (closedState.wasOpen) {
+    if (docClosedByUs) {
       const lingerMs = opts?.immediateReopen ? 0 : getReopenLingerMs();
       if (lingerMs > 0) {
         const timer = setTimeout(() => {
@@ -1322,7 +1446,7 @@ export async function withAcrobatReloadUnlocked<T extends object>(
       ...(reopenScheduled ? { reopenScheduled: true } : {}),
     };
   } catch (err) {
-    if (closedState.wasOpen) {
+    if (docClosedByUs) {
       try {
         await reloadHooks.reopen(
           closedState.filePath || filePath,

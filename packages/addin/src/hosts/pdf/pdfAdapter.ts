@@ -44,6 +44,7 @@ interface PdfUndoEntry {
   label: string;
   filePath?: string;
   annotIds?: string[];
+  seq?: number;
 }
 
 const PDF_TOOLS: ToolDefinition[] = [
@@ -730,6 +731,7 @@ export class PdfHostAdapter implements HostAdapter {
 
   private undoStack: PdfUndoEntry[] = [];
   private lastKnownFilePath: string | undefined;
+  private nextMutationSeq = 0;
 
   constructor() {
     this.loadUndoStack();
@@ -747,6 +749,11 @@ export class PdfHostAdapter implements HostAdapter {
               Boolean(item && typeof item === 'object' && typeof (item as PdfUndoEntry).snapshotId === 'string'),
           )
           .slice(-40);
+        for (const item of this.undoStack) {
+          if (typeof item.seq === 'number' && item.seq > this.nextMutationSeq) {
+            this.nextMutationSeq = item.seq;
+          }
+        }
       }
     } catch {
       // ignore storage errors
@@ -915,7 +922,7 @@ export class PdfHostAdapter implements HostAdapter {
     return PDF_TOOLS;
   }
 
-  classifyToolCall(call: ToolCallRequest): 'read' | 'write' {
+  classifyToolCall(call: ToolCallRequest): 'read' | 'write' | undefined {
     const a = call.args || {};
     if (call.name === 'pdf_redact') {
       return a.dryRun !== false ? 'read' : 'write';
@@ -933,7 +940,150 @@ export class PdfHostAdapter implements HostAdapter {
       return a.writeTextLayer !== true ? 'read' : 'write';
     }
     const def = PDF_TOOLS.find((t) => t.name === call.name);
-    return def?.category ?? 'write';
+    return def?.category;
+  }
+
+  async prepareActionPreview(call: ToolCallRequest): Promise<string | null> {
+    const base = this.describeActionPreview(call);
+    const a = call.args || {};
+    let filePath = typeof a.filePath === 'string' && a.filePath.trim() ? a.filePath.trim() : '';
+    let docName = filePath ? filePath.split(/[/\\]/).pop() || filePath : '';
+    if (!docName) {
+      try {
+        const active = await getPdfActiveDocApi();
+        if (active.ok && active.hasActiveDoc) {
+          filePath = active.filePath || '';
+          docName = active.fileName || active.title || (filePath ? filePath.split(/[/\\]/).pop() || '' : '');
+          if (filePath) this.lastKnownFilePath = filePath;
+        }
+      } catch {
+        // ignore preview fetch error
+      }
+    }
+    if (!docName && this.lastKnownFilePath) {
+      docName = this.lastKnownFilePath.split(/[/\\]/).pop() || '';
+    }
+    const pagesHint = this.extractPagesSummaryForPreview(call);
+    const targetPrefix = docName
+      ? `[${docName}${pagesHint ? ` · ${pagesHint}` : ''}] `
+      : pagesHint
+        ? `[${pagesHint}] `
+        : '';
+    return `${targetPrefix}${base}`;
+  }
+
+  private extractPagesSummaryForPreview(call: ToolCallRequest): string {
+    const a = call.args || {};
+    if (typeof a.page === 'number') return `第 ${a.page} 页`;
+    if (Array.isArray(a.pages) && a.pages.length > 0) {
+      const list = a.pages.slice(0, 6).map(String).join(',');
+      return `第 ${list}${a.pages.length > 6 ? '…' : ''} 页`;
+    }
+    if (typeof a.startPage === 'number' || typeof a.endPage === 'number') {
+      return `第 ${Number(a.startPage ?? 1)}–${a.endPage !== undefined ? String(a.endPage) : '末'} 页`;
+    }
+    if (Array.isArray(a.edits) && a.edits.length > 0) {
+      const ps = Array.from(
+        new Set(
+          (a.edits as Array<{ page?: unknown }>)
+            .map((e) => Number(e?.page))
+            .filter((n) => Number.isFinite(n) && n >= 1),
+        ),
+      ).sort((x, y) => x - y);
+      if (ps.length > 0) return `第 ${ps.slice(0, 6).join(',')}${ps.length > 6 ? '…' : ''} 页`;
+    }
+    if (Array.isArray(a.annotations) && a.annotations.length > 0) {
+      const ps = Array.from(
+        new Set(
+          (a.annotations as Array<{ page?: unknown }>)
+            .map((e) => Number(e?.page))
+            .filter((n) => Number.isFinite(n) && n >= 1),
+        ),
+      ).sort((x, y) => x - y);
+      if (ps.length > 0) return `第 ${ps.slice(0, 6).join(',')}${ps.length > 6 ? '…' : ''} 页`;
+    }
+    return '';
+  }
+
+  async captureTargetLock(
+    call?: ToolCallRequest,
+  ): Promise<{ targetId: string; version?: string; label?: string } | null> {
+    const norm = (p: string) => p.trim().replace(/\//g, '\\').toLowerCase();
+    const explicit =
+      typeof call?.args?.filePath === 'string' && call.args.filePath.trim()
+        ? call.args.filePath.trim()
+        : undefined;
+    try {
+      const active = await getPdfActiveDocApi();
+      if (explicit) {
+        const sameAsActive = active.ok && active.filePath && norm(active.filePath) === norm(explicit);
+        return {
+          targetId: norm(explicit),
+          version: sameAsActive ? active.docVersion : undefined,
+          label: explicit.split(/[/\\]/).pop() || explicit,
+        };
+      }
+      if (active.ok && active.hasActiveDoc && active.filePath) {
+        this.lastKnownFilePath = active.filePath;
+        return {
+          targetId: norm(active.filePath),
+          version: active.docVersion,
+          label: active.fileName || active.filePath.split(/[/\\]/).pop() || active.filePath,
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
+  async verifyTargetLock(
+    lock: { targetId: string; version?: string; label?: string },
+    call?: ToolCallRequest,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const norm = (p: string) => p.trim().replace(/\//g, '\\').toLowerCase();
+    const explicit =
+      typeof call?.args?.filePath === 'string' && call.args.filePath.trim()
+        ? call.args.filePath.trim()
+        : undefined;
+    const active = await getPdfActiveDocApi();
+    if (!explicit) {
+      if (!active.ok || !active.hasActiveDoc || !active.filePath) {
+        return { ok: false, reason: `审批期间目标 PDF「${lock.label || lock.targetId}」已关闭或不可用` };
+      }
+      const curId = norm(active.filePath);
+      if (curId !== lock.targetId) {
+        const curName = active.fileName || active.filePath.split(/[/\\]/).pop() || active.filePath;
+        return {
+          ok: false,
+          reason: `目标 PDF 已从「${lock.label || lock.targetId}」切换为「${curName}」`,
+        };
+      }
+      if (lock.version && active.docVersion && active.docVersion !== lock.version) {
+        return {
+          ok: false,
+          reason: `目标 PDF「${lock.label || lock.targetId}」在审批期间已被外部修改（版本已变化）`,
+        };
+      }
+      return { ok: true };
+    }
+    if (norm(explicit) !== lock.targetId) {
+      return { ok: false, reason: '执行路径与审批目标不一致' };
+    }
+    if (
+      lock.version &&
+      active.ok &&
+      active.filePath &&
+      norm(active.filePath) === lock.targetId &&
+      active.docVersion &&
+      active.docVersion !== lock.version
+    ) {
+      return {
+        ok: false,
+        reason: `目标 PDF「${lock.label || lock.targetId}」在审批期间已被外部修改（版本已变化）`,
+      };
+    }
+    return { ok: true };
   }
 
   describeActionPreview(call: ToolCallRequest): string {
@@ -998,11 +1148,13 @@ export class PdfHostAdapter implements HostAdapter {
     annotIds?: string[],
   ): void {
     if (typeof snapshotId === 'string' && snapshotId.trim()) {
+      const seq = ++this.nextMutationSeq;
       this.undoStack.push({
         snapshotId: snapshotId.trim(),
         label,
         filePath: typeof filePath === 'string' ? filePath : undefined,
         annotIds: annotIds && annotIds.length > 0 ? annotIds : undefined,
+        seq,
       });
       if (this.undoStack.length > 40) {
         this.undoStack.shift();
@@ -1437,14 +1589,30 @@ export class PdfHostAdapter implements HostAdapter {
             heightPx: p.heightPx,
           }));
         const cleanOutput = { ...res, images: undefined, previews: undefined };
+        const toolUsage =
+          res.usage && typeof res.usage === 'object'
+            ? (res.usage as ToolCallResult['usage'])
+            : undefined;
+        let summaryText = res.ok ? `${advSpec.undoLabel(a)}完成` : undefined;
+        if (res.ok && call.name === 'pdf_translate') {
+          const trCnt = Number(res.translatedCount ?? 0);
+          const apCnt = Number(res.appliedCount ?? 0);
+          const totCnt = Number(res.totalBlocks ?? trCnt);
+          const failPages = Array.isArray(res.failedPages) ? res.failedPages : [];
+          summaryText =
+            failPages.length > 0
+              ? `部分翻译完成：译文 ${trCnt}/${totCnt} 块 · 排版写入 ${apCnt} 块（未完整页：${failPages.join(', ')}）`
+              : `翻译完成：译文 ${trCnt}/${totCnt} 块 · 排版写入 ${apCnt} 块`;
+        }
         return {
           callId: call.id,
           name: call.name,
           ok: Boolean(res.ok),
-          summary: res.ok ? `${advSpec.undoLabel(a)}完成` : undefined,
+          summary: summaryText,
           error: res.ok ? undefined : String(res.error || `PDF 工具 ${call.name} 执行失败`),
           output: cleanOutput,
           images: images.length > 0 ? images : undefined,
+          ...(toolUsage ? { usage: toolUsage } : {}),
         };
       }
 
@@ -1489,6 +1657,52 @@ export class PdfHostAdapter implements HostAdapter {
       }
     }
     return count;
+  }
+
+  getMutationSequence(): number {
+    return this.nextMutationSeq;
+  }
+
+  getTurnUndoSummary(sinceSequence: number): {
+    count: number;
+    restorableCount: number;
+    nonRestorableLabels: string[];
+  } {
+    let count = 0;
+    for (const entry of this.undoStack) {
+      if (
+        entry &&
+        this.matchesActiveFile(entry.filePath) &&
+        typeof entry.seq === 'number' &&
+        entry.seq > sinceSequence
+      ) {
+        count += 1;
+      }
+    }
+    return {
+      count,
+      restorableCount: count,
+      nonRestorableLabels: [],
+    };
+  }
+
+  async undoSinceSequence(sinceSequence: number): Promise<{
+    ok: boolean;
+    undoneCount: number;
+    message: string;
+    restoredItems?: string[];
+    unrestoredItems?: string[];
+  }> {
+    const matching = this.undoStack.filter((e) => e && this.matchesActiveFile(e.filePath));
+    let targetDepth = matching.length;
+    while (
+      targetDepth > 0 &&
+      typeof matching[targetDepth - 1]?.seq === 'number' &&
+      matching[targetDepth - 1]!.seq! > sinceSequence
+    ) {
+      targetDepth -= 1;
+    }
+    return this.undoToDepth(targetDepth);
   }
 
   async undoLastMutation(): Promise<{ ok: boolean; message: string }> {

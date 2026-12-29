@@ -130,7 +130,7 @@ interface PptFontPatchSnapshot {
   fontColor?: string | null;
 }
 
-type PptUndoSnapshot =
+type PptUndoSnapshot = (
   | {
       kind: 'text';
       slideId: string;
@@ -182,7 +182,14 @@ type PptUndoSnapshot =
       fileName?: string;
       previousZOrderPosition: number;
       label: string;
-    };
+    }
+  | {
+      kind: 'non-restorable';
+      opName: string;
+      reason: string;
+      label: string;
+    }
+) & { seq: number; docId?: string };
 
 function isNonTextShapeType(typeStr: string): boolean {
   const t = typeStr.toLowerCase();
@@ -1433,6 +1440,27 @@ export class PowerPointHostAdapter implements HostAdapter {
 
   private cachedTheme: PptThemeInfo | null = null;
   private undoStack: PptUndoSnapshot[] = [];
+  private nextMutationSeq = 0;
+
+  private pushUndo(
+    entry:
+      | Omit<Extract<PptUndoSnapshot, { kind: 'text' }>, 'seq' | 'docId'>
+      | Omit<Extract<PptUndoSnapshot, { kind: 'font-batch' }>, 'seq' | 'docId'>
+      | Omit<Extract<PptUndoSnapshot, { kind: 'crop-com' }>, 'seq' | 'docId'>
+      | Omit<Extract<PptUndoSnapshot, { kind: 'transform' }>, 'seq' | 'docId'>
+      | Omit<Extract<PptUndoSnapshot, { kind: 'notes-com' }>, 'seq' | 'docId'>
+      | Omit<Extract<PptUndoSnapshot, { kind: 'zorder-com' }>, 'seq' | 'docId'>
+      | Omit<Extract<PptUndoSnapshot, { kind: 'non-restorable' }>, 'seq' | 'docId'>,
+  ): number {
+    const seq = ++this.nextMutationSeq;
+    this.undoStack.push({
+      ...entry,
+      seq,
+      docId: getOfficeDocumentFileName(),
+    } as PptUndoSnapshot);
+    if (this.undoStack.length > 20) this.undoStack.shift();
+    return seq;
+  }
 
   async detectCapabilities(): Promise<string[]> {
     const caps: string[] = ['PowerPointApi 1.1'];
@@ -1443,40 +1471,120 @@ export class PowerPointHostAdapter implements HostAdapter {
   }
 
   getUndoState(): UndoCapability {
-    const top = this.undoStack[this.undoStack.length - 1];
-    return top ? { canUndo: true, label: `回退 ${top.label}` } : { canUndo: false };
+    for (let i = this.undoStack.length - 1; i >= 0; i -= 1) {
+      const entry = this.undoStack[i];
+      if (entry && entry.kind !== 'non-restorable') {
+        return { canUndo: true, label: `回退 ${entry.label}` };
+      }
+    }
+    return { canUndo: false };
   }
 
   getUndoDepth(): number {
     return this.undoStack.length;
   }
 
+  getMutationSequence(): number {
+    return this.nextMutationSeq;
+  }
+
+  getTurnUndoSummary(sinceSequence: number): {
+    count: number;
+    restorableCount: number;
+    nonRestorableLabels: string[];
+  } {
+    const matching = this.undoStack.filter((item) => item.seq > sinceSequence);
+    const nonRestorableLabels = matching
+      .filter((item) => item.kind === 'non-restorable')
+      .map((item) => item.label);
+    return {
+      count: matching.length,
+      restorableCount: matching.length - nonRestorableLabels.length,
+      nonRestorableLabels,
+    };
+  }
+
+  async undoSinceSequence(sinceSequence: number): Promise<{
+    ok: boolean;
+    undoneCount: number;
+    message: string;
+    restoredItems?: string[];
+    unrestoredItems?: string[];
+  }> {
+    let targetDepth = this.undoStack.length;
+    while (targetDepth > 0 && this.undoStack[targetDepth - 1]!.seq > sinceSequence) {
+      targetDepth -= 1;
+    }
+    return this.undoToDepth(targetDepth);
+  }
+
   async undoToDepth(
     targetDepth: number,
-  ): Promise<{ ok: boolean; undoneCount: number; message: string }> {
+  ): Promise<{
+    ok: boolean;
+    undoneCount: number;
+    message: string;
+    restoredItems?: string[];
+    unrestoredItems?: string[];
+  }> {
     const safeTarget = Math.max(0, Math.floor(targetDepth));
     let undoneCount = 0;
+    const restoredItems: string[] = [];
+    const unrestoredItems: string[] = [];
+
     while (this.undoStack.length > safeTarget) {
+      const top = this.undoStack[this.undoStack.length - 1]!;
+      if (top.kind === 'non-restorable') {
+        this.undoStack.pop();
+        unrestoredItems.push(`${top.label}（${top.reason}）`);
+        continue;
+      }
       const res = await this.undoLastMutation();
       if (!res.ok) {
+        unrestoredItems.push(`${top.label}（${res.message}）`);
         return {
           ok: false,
           undoneCount,
-          message: `已回退 ${undoneCount} 步，后续回退失败：${res.message}`,
+          restoredItems,
+          unrestoredItems,
+          message: `部分回滚未完整恢复：已恢复 ${undoneCount} 项，后续回退失败（原快照已保留）：${res.message}`,
         };
       }
+      restoredItems.push(top.label);
       undoneCount += 1;
     }
+
+    if (unrestoredItems.length > 0) {
+      const restoredPart =
+        restoredItems.length > 0 ? `已恢复 ${restoredItems.length} 项（${restoredItems.join('、')}）` : '已恢复 0 项';
+      return {
+        ok: false,
+        undoneCount,
+        restoredItems,
+        unrestoredItems,
+        message: `回滚未完整恢复：${restoredPart}；以下 ${unrestoredItems.length} 项不可自动恢复：${unrestoredItems.join('；')}`,
+      };
+    }
+
     return {
       ok: true,
       undoneCount,
+      restoredItems,
+      unrestoredItems: [],
       message: undoneCount > 0 ? `已回滚本轮 ${undoneCount} 步修改` : '无可回滚记录',
     };
   }
 
   async undoLastMutation(): Promise<{ ok: boolean; message: string }> {
-    const snap = this.undoStack.pop();
+    // Peek first; only pop after restore succeeds so host-busy errors keep snapshot intact
+    const snap = this.undoStack[this.undoStack.length - 1];
     if (!snap) return { ok: false, message: '暂无可回退的 PPT 修改' };
+    if (snap.kind === 'non-restorable') {
+      return {
+        ok: false,
+        message: `无法自动撤销「${snap.label}」：${snap.reason}`,
+      };
+    }
     if (snap.kind === 'crop-com') {
       const res = await cropPptImageComApi({
         slideIndex: snap.slideIndex,
@@ -1491,6 +1599,7 @@ export class PowerPointHostAdapter implements HostAdapter {
           message: `回退裁剪失败：${res.error || 'COM 恢复失败'}`,
         };
       }
+      this.undoStack.pop();
       return { ok: true, message: `已回退 ${snap.label}` };
     }
     if (snap.kind === 'notes-com') {
@@ -1506,6 +1615,7 @@ export class PowerPointHostAdapter implements HostAdapter {
           message: `回退演讲备注失败：${res.error || 'COM 恢复失败'}`,
         };
       }
+      this.undoStack.pop();
       return { ok: true, message: `已回退 ${snap.label}` };
     }
     if (snap.kind === 'zorder-com') {
@@ -1522,6 +1632,7 @@ export class PowerPointHostAdapter implements HostAdapter {
           message: `回退图层顺序失败：${res.error || 'COM 恢复失败'}`,
         };
       }
+      this.undoStack.pop();
       return { ok: true, message: `已回退 ${snap.label}` };
     }
     try {
@@ -1575,6 +1686,7 @@ export class PowerPointHostAdapter implements HostAdapter {
         }
         await context.sync();
       });
+      this.undoStack.pop();
       return { ok: true, message: `已回退 ${snap.label}` };
     } catch (err) {
       return {
@@ -2186,13 +2298,13 @@ export class PowerPointHostAdapter implements HostAdapter {
       case 'ppt_add_table':
         return `在第 ${String(a.slideIndex || '当前')} 页插入原生表格`;
       case 'ppt_delete_shape':
-        return `删除第 ${String(a.slideIndex)} 页形状 (${String(a.shapeId || '')})`;
+        return `删除第 ${String(a.slideIndex)} 页形状 (${String(a.shapeId || '')})（插件不可自动恢复）`;
       case 'ppt_generate_native_slides': {
         const count = Array.isArray(a.slides) ? a.slides.length : 0;
         return `按母版配色生成并插入 ${count} 页原生幻灯片`;
       }
       case 'ppt_delete_slide':
-        return `删除第 ${String(a.slideIndex)} 页幻灯片`;
+        return `删除第 ${String(a.slideIndex)} 页幻灯片（插件不可自动恢复，请谨慎确认）`;
       case 'ppt_insert_image': {
         const target = a.insertAsNewSlide
           ? '新建图片页'
@@ -2432,20 +2544,12 @@ export class PowerPointHostAdapter implements HostAdapter {
       }
       await context.sync();
 
-      // Save undo snapshot
-      this.undoStack.push({
-        kind: 'text',
-        slideId,
-        shapeId,
-        previousText: shape.textFrame.textRange.text,
-        previousFontName: canFormatFont ? shape.textFrame.textRange.font.name : undefined,
-        previousFontSize: canFormatFont ? shape.textFrame.textRange.font.size : undefined,
-        previousBold: canFormatFont ? shape.textFrame.textRange.font.bold : undefined,
-        previousItalic: canFormatFont ? shape.textFrame.textRange.font.italic : undefined,
-        previousFontColor: canFormatFont ? shape.textFrame.textRange.font.color : undefined,
-        label: `第 ${resolvedIdx} 页「${shape.name}」`,
-      });
-      if (this.undoStack.length > 20) this.undoStack.shift();
+      const prevText = shape.textFrame.textRange.text;
+      const prevFontName = canFormatFont ? shape.textFrame.textRange.font.name : undefined;
+      const prevFontSize = canFormatFont ? shape.textFrame.textRange.font.size : undefined;
+      const prevBold = canFormatFont ? shape.textFrame.textRange.font.bold : undefined;
+      const prevItalic = canFormatFont ? shape.textFrame.textRange.font.italic : undefined;
+      const prevFontColor = canFormatFont ? shape.textFrame.textRange.font.color : undefined;
 
       shape.textFrame.textRange.text = text;
       if (canFormatFont) {
@@ -2458,6 +2562,20 @@ export class PowerPointHostAdapter implements HostAdapter {
         });
       }
       await context.sync();
+
+      // Save undo snapshot after sync succeeds
+      this.pushUndo({
+        kind: 'text',
+        slideId,
+        shapeId,
+        previousText: prevText,
+        previousFontName: prevFontName,
+        previousFontSize: prevFontSize,
+        previousBold: prevBold,
+        previousItalic: prevItalic,
+        previousFontColor: prevFontColor,
+        label: `第 ${resolvedIdx} 页「${shape.name}」`,
+      });
       return { slideIndex: resolvedIdx, shapeId, shapeName: shape.name };
     });
 
@@ -2710,12 +2828,11 @@ export class PowerPointHostAdapter implements HostAdapter {
           requestedIndices.length > 0
             ? `第 ${targetIndices.join('、')} 页字体`
             : '整套 PPT 字体';
-        this.undoStack.push({
+        this.pushUndo({
           kind: 'font-batch',
           items: undoItems,
           label: `${scopeLabel}（改为 ${fontName}）`,
         });
-        if (this.undoStack.length > 20) this.undoStack.shift();
       }
 
       return {
@@ -2882,12 +2999,19 @@ export class PowerPointHostAdapter implements HostAdapter {
       await context.sync();
     });
 
+    this.pushUndo({
+      kind: 'non-restorable',
+      opName: 'ppt_delete_shape',
+      label: `删除第 ${Number.isFinite(slideIndex) ? slideIndex : '当前'} 页形状 ${shapeId}`,
+      reason: '已删除的形状无法通过插件自动恢复，请使用 PowerPoint 原生 Ctrl+Z',
+    });
+
     return {
       callId: call.id,
       name: call.name,
       ok: true,
-      summary: `已删除形状 ${shapeId}`,
-      output: { slideIndex, shapeId },
+      summary: `已删除形状 ${shapeId}（注意：删除操作不可由插件自动回滚）`,
+      output: { slideIndex, shapeId, restorable: false },
     };
   }
 
@@ -2965,12 +3089,19 @@ export class PowerPointHostAdapter implements HostAdapter {
       await context.sync();
     });
 
+    this.pushUndo({
+      kind: 'non-restorable',
+      opName: 'ppt_delete_slide',
+      label: `删除第 ${slideIndex} 页幻灯片`,
+      reason: '已删除的整页幻灯片无法通过插件自动恢复，请使用 PowerPoint 原生 Ctrl+Z',
+    });
+
     return {
       callId: call.id,
       name: call.name,
       ok: true,
-      summary: `已删除第 ${slideIndex} 页`,
-      output: { deletedSlideIndex: slideIndex },
+      summary: `已删除第 ${slideIndex} 页（注意：删页不可由插件自动回滚）`,
+      output: { deletedSlideIndex: slideIndex, restorable: false },
     };
   }
 
@@ -3353,14 +3484,13 @@ export class PowerPointHostAdapter implements HostAdapter {
     }
     const idx = res.slideIndex || slideIndex || 1;
     if (typeof res.previousNotes === 'string') {
-      this.undoStack.push({
+      this.pushUndo({
         kind: 'notes-com',
         slideIndex: idx,
         fileName,
         previousNotes: res.previousNotes,
         label: `第 ${idx} 页演讲备注`,
       });
-      if (this.undoStack.length > 20) this.undoStack.shift();
     }
     const finalNotes = res.notes ?? call.args.notes;
     return {
@@ -3464,19 +3594,6 @@ export class PowerPointHostAdapter implements HostAdapter {
 
       const geometryChanged =
         left !== undefined || top !== undefined || width !== undefined || height !== undefined;
-      if (geometryChanged) {
-        this.undoStack.push({
-          kind: 'transform',
-          slideId: targetSlideId,
-          shapeId: shape.id,
-          previousLeft: prev.left,
-          previousTop: prev.top,
-          previousWidth: prev.width,
-          previousHeight: prev.height,
-          label: `第 ${resolvedSlideIndex ?? 1} 页形状位置/尺寸 (${shape.name || shape.id})`,
-        });
-        if (this.undoStack.length > 20) this.undoStack.shift();
-      }
 
       if (left !== undefined) shape.left = left;
       if (top !== undefined) shape.top = top;
@@ -3493,6 +3610,18 @@ export class PowerPointHostAdapter implements HostAdapter {
       }
 
       await context.sync();
+      if (geometryChanged) {
+        this.pushUndo({
+          kind: 'transform',
+          slideId: targetSlideId,
+          shapeId: shape.id,
+          previousLeft: prev.left,
+          previousTop: prev.top,
+          previousWidth: prev.width,
+          previousHeight: prev.height,
+          label: `第 ${resolvedSlideIndex ?? 1} 页形状位置/尺寸 (${shape.name || shape.id})`,
+        });
+      }
       shape.load('left,top,width,height');
       await context.sync();
 
@@ -3536,7 +3665,7 @@ export class PowerPointHostAdapter implements HostAdapter {
           comRes.previousZOrderPosition >= 1 &&
           comRes.previousZOrderPosition !== comRes.currentZOrderPosition
         ) {
-          this.undoStack.push({
+          this.pushUndo({
             kind: 'zorder-com',
             slideIndex: out.slideIndex,
             shapeId: out.shapeId,
@@ -3545,7 +3674,6 @@ export class PowerPointHostAdapter implements HostAdapter {
             previousZOrderPosition: comRes.previousZOrderPosition,
             label: `第 ${out.slideIndex} 页形状层级 (${out.shapeName || out.shapeId})`,
           });
-          if (this.undoStack.length > 20) this.undoStack.shift();
         }
       } else {
         out.zOrderNote = `Office.js (<1.8) 不支持且 COM 调整失败：${comRes.error || '未知错误'}`;
@@ -3863,7 +3991,7 @@ export class PowerPointHostAdapter implements HostAdapter {
     });
 
     if (comRes.ok && comRes.previousCrop) {
-      this.undoStack.push({
+      this.pushUndo({
         kind: 'crop-com',
         slideIndex: targetInfo.slideIndex,
         shapeId: comRes.shapeId || targetInfo.shapeId,

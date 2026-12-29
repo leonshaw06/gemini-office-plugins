@@ -90,14 +90,14 @@ export function getModelThinkingCapability(
       };
     }
 
-    // Gemini 3.x Flash / Flash-Lite
+    // Gemini 3.x / 3.5 Flash & Flash-Lite
     if (/gemini-3(\.\d+)?-flash/.test(id) || id.includes('flash-lite')) {
       return {
         supported: true,
         mode: 'gemini-level',
         levels: ['minimal', 'low', 'medium', 'high'],
         defaultLevel: 'medium',
-        hint: 'Gemini 3 Flash 系列原生支持 Minimal ~ High 思考深度',
+        hint: 'Gemini 3 / 3.5 Flash 与 Flash-Lite 系列原生支持 Minimal ~ High 思考深度',
       };
     }
 

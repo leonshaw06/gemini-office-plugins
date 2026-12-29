@@ -22,6 +22,14 @@ test('gemini-2.5-flash and gemini-2.5-pro map to gemini-budget with correct leve
   assert.equal(normalizeThinkingLevelForModel('gemini', 'gemini-2.5-pro', 'off'), 'medium');
 });
 
+test('gemini-3.5-flash-lite maps to gemini-level with minimal through high', () => {
+  const cap = getModelThinkingCapability('gemini', 'gemini-3.5-flash-lite');
+  assert.equal(cap.supported, true);
+  assert.equal(cap.mode, 'gemini-level');
+  assert.deepEqual(cap.levels, ['minimal', 'low', 'medium', 'high']);
+  assert.equal(normalizeThinkingLevelForModel('gemini', 'gemini-3.5-flash-lite', 'off'), 'minimal');
+});
+
 test('openai and anthropic models report accurate thinking support', () => {
   assert.equal(getModelThinkingCapability('openai-compatible', 'gpt-4.1').supported, false);
   assert.equal(getModelThinkingCapability('openai-compatible', 'o3-mini').mode, 'openai-effort');

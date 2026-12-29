@@ -142,6 +142,18 @@ export interface ToolExecutionContext {
   registerGeneratedImage: (image: GeneratedImageItem) => void;
 }
 
+export interface HostTargetLock {
+  targetId: string;
+  version?: string;
+  label?: string;
+}
+
+export interface HostTurnUndoSummary {
+  count: number;
+  restorableCount: number;
+  nonRestorableLabels: string[];
+}
+
 export interface HostAdapter {
   readonly host: OfficeHostType;
   readonly displayName: string;
@@ -152,14 +164,40 @@ export interface HostAdapter {
   subscribeSelectionChanged?(onChange: () => void): () => void;
   getSystemPromptAddon(): string;
   getTools(): ToolDefinition[];
-  classifyToolCall?(call: ToolCallRequest): 'read' | 'write';
+  classifyToolCall?(call: ToolCallRequest): 'read' | 'write' | undefined;
+  validateToolCall?(
+    call: ToolCallRequest,
+  ):
+    | { ok: true; normalizedCall?: ToolCallRequest; preview?: string }
+    | { ok: false; error: string };
+  prepareActionPreview?(call: ToolCallRequest): Promise<string | null>;
+  captureTargetLock?(call?: ToolCallRequest): Promise<HostTargetLock | null>;
+  verifyTargetLock?(
+    lock: HostTargetLock,
+    call?: ToolCallRequest,
+  ): Promise<{ ok: true } | { ok: false; reason: string }>;
   describeActionPreview(call: ToolCallRequest): string;
   executeTool(call: ToolCallRequest, execContext?: ToolExecutionContext): Promise<ToolCallResult>;
   navigateToCitation(target: CitationTarget): Promise<void>;
   getUndoState?(): UndoCapability;
   getUndoDepth?(): number;
+  getMutationSequence?(): number;
+  getTurnUndoSummary?(sinceSequence: number): HostTurnUndoSummary;
   undoLastMutation?(): Promise<{ ok: boolean; message: string }>;
-  undoToDepth?(targetDepth: number): Promise<{ ok: boolean; undoneCount: number; message: string }>;
+  undoToDepth?(targetDepth: number): Promise<{
+    ok: boolean;
+    undoneCount: number;
+    message: string;
+    restoredItems?: string[];
+    unrestoredItems?: string[];
+  }>;
+  undoSinceSequence?(sinceSequence: number): Promise<{
+    ok: boolean;
+    undoneCount: number;
+    message: string;
+    restoredItems?: string[];
+    unrestoredItems?: string[];
+  }>;
   recordExternalSnapshot?(snapshotId: string, label: string, filePath?: string): void;
   insertGeneratedImage?(image: GeneratedImageItem): Promise<{ ok: boolean; message: string }>;
 }

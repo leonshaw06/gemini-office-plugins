@@ -188,7 +188,7 @@ export async function runGeminiWebSearch(
   model?: string,
 ): Promise<{ answer: string; sources: GroundingSource[] }> {
   const ai = createClient(profile);
-  const targetModel = model || profile.defaultModel || 'gemini-2.5-flash';
+  const targetModel = model || profile.defaultModel || 'gemini-3.5-flash-lite';
   const response = await ai.models.generateContent({
     model: targetModel,
     contents: query,
@@ -354,7 +354,7 @@ export const geminiProvider: LLMProviderAdapter = {
     signal: AbortSignal,
   ): Promise<void> {
     const ai = createClient(profile);
-    const model = req.model || profile.defaultModel || 'gemini-2.5-flash';
+    const model = req.model || profile.defaultModel || 'gemini-3.5-flash-lite';
     const contents = toGeminiContents(req.messages);
 
     const buildConfig = (includeThinking: boolean): GenerateContentConfig => {
@@ -429,12 +429,23 @@ export const geminiProvider: LLMProviderAdapter = {
           }
 
           if (part.functionCall?.name) {
+            const rawArgs = part.functionCall.args;
+            if (
+              rawArgs !== undefined &&
+              (typeof rawArgs !== 'object' || rawArgs === null || Array.isArray(rawArgs))
+            ) {
+              emit({
+                type: 'error',
+                message: `工具调用「${part.functionCall.name}」参数格式无效（非 JSON 对象），已中止执行。`,
+              });
+              continue;
+            }
             emit({
               type: 'tool_call',
               call: {
                 id: part.functionCall.id || `call_${crypto.randomUUID().slice(0, 12)}`,
                 name: part.functionCall.name,
-                args: (part.functionCall.args as Record<string, unknown>) || {},
+                args: (rawArgs as Record<string, unknown>) || {},
                 thoughtSignature: part.thoughtSignature,
               },
             });

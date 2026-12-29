@@ -313,7 +313,7 @@ const WORD_TOOLS: ToolDefinition[] = [
   {
     name: 'word_resolve_tracked_changes',
     description:
-      '按用户明确要求批量接受（accept）或拒绝（reject）文档中的修订记录（需要 WordApi 1.6+），可选按 paragraphIndex 或 containsText 精确筛选。',
+      '按用户明确要求批量接受（accept）或拒绝（reject）文档中的修订记录（需要 WordApi 1.6+），可选按 paragraphIndex 或 containsText 精确筛选；若未传筛选条件而要处理全文全部修订，必须显式设置 scope: "all"。',
     category: 'write',
     host: 'word',
     parameters: {
@@ -322,7 +322,12 @@ const WORD_TOOLS: ToolDefinition[] = [
         action: {
           type: 'string',
           enum: ['accept', 'reject'],
-          description: '执行接受还是拒绝',
+          description: '执行接受（accept）还是拒绝（reject），必填且不可省略',
+        },
+        scope: {
+          type: 'string',
+          enum: ['all', 'filtered'],
+          description: '可选：未指定 paragraphIndex 与 containsText 时，必须显式设为 "all" 才会处理正文全部修订',
         },
         paragraphIndex: {
           type: 'integer',
@@ -330,7 +335,7 @@ const WORD_TOOLS: ToolDefinition[] = [
         },
         containsText: {
           type: 'string',
-          description: '可选：仅处理包含该关键词的修订；留空则处理范围内全部修订',
+          description: '可选：仅处理包含该关键词的修订',
         },
       },
       required: ['action'],
@@ -1532,7 +1537,7 @@ interface WordTableJsUndoState {
   isUniform: boolean;
 }
 
-type WordUndoSnapshot =
+type WordUndoSnapshot = (
   | {
       kind: 'crop-com';
       inlineIndex?: number;
@@ -1553,13 +1558,135 @@ type WordUndoSnapshot =
       kind: 'table-layout-js';
       previousState: WordTableJsUndoState;
       label: string;
+    }
+) & { seq: number; docId?: string };
+
+export type ParsedResolveTrackedChanges =
+  | {
+      ok: true;
+      action: 'accept' | 'reject';
+      containsText: string;
+      paragraphIndex?: number;
+      scope: 'filtered' | 'all';
+    }
+  | {
+      ok: false;
+      error: string;
     };
+
+export function parseResolveTrackedChangesArgs(
+  rawArgs: Record<string, unknown> | undefined,
+): ParsedResolveTrackedChanges {
+  if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs) || '_raw' in rawArgs) {
+    return { ok: false, error: 'word_resolve_tracked_changes 参数对象无效或已截断' };
+  }
+  const rawAction = rawArgs.action;
+  if (rawAction !== 'accept' && rawAction !== 'reject') {
+    return {
+      ok: false,
+      error: `word_resolve_tracked_changes 缺少有效的 action 参数（必须为 "accept" 或 "reject"，收到 ${JSON.stringify(rawAction)}）`,
+    };
+  }
+  let paragraphIndex: number | undefined;
+  if (rawArgs.paragraphIndex !== undefined && rawArgs.paragraphIndex !== null) {
+    if (
+      typeof rawArgs.paragraphIndex !== 'number' ||
+      !Number.isInteger(rawArgs.paragraphIndex) ||
+      rawArgs.paragraphIndex < 0
+    ) {
+      return { ok: false, error: 'paragraphIndex 必须是 >= 0 的整数' };
+    }
+    paragraphIndex = rawArgs.paragraphIndex;
+  }
+  let containsText = '';
+  if (rawArgs.containsText !== undefined && rawArgs.containsText !== null) {
+    if (typeof rawArgs.containsText !== 'string') {
+      return { ok: false, error: 'containsText 必须为字符串' };
+    }
+    containsText = rawArgs.containsText;
+  }
+  const hasFilter = paragraphIndex !== undefined || containsText.trim().length > 0;
+  if (!hasFilter) {
+    const explicitAll = rawArgs.scope === 'all' || rawArgs.applyToAll === true;
+    if (!explicitAll) {
+      return {
+        ok: false,
+        error:
+          '未指定 paragraphIndex 或 containsText 筛选范围；如需批量处理正文全部修订，必须显式传入 scope: "all"',
+      };
+    }
+    return {
+      ok: true,
+      action: rawAction,
+      containsText: '',
+      scope: 'all',
+    };
+  }
+  return {
+    ok: true,
+    action: rawAction,
+    containsText,
+    ...(paragraphIndex !== undefined ? { paragraphIndex } : {}),
+    scope: 'filtered',
+  };
+}
+
+function formatResolveTrackedChangesPreview(
+  parsed: Extract<ParsedResolveTrackedChanges, { ok: true }>,
+): string {
+  const verb = parsed.action === 'accept' ? '接受' : '拒绝';
+  if (parsed.scope === 'all') {
+    return `批量${verb}正文全部修订记录（全篇范围）`;
+  }
+  const parts: string[] = [];
+  if (parsed.paragraphIndex !== undefined) {
+    parts.push(`第 ${parsed.paragraphIndex + 1} 段`);
+  }
+  if (parsed.containsText) {
+    parts.push(`包含「${parsed.containsText.slice(0, 24)}」`);
+  }
+  return `${verb}${parts.join('且')}的修订记录`;
+}
 
 export class WordHostAdapter implements HostAdapter {
   readonly host = 'word' as const;
   readonly displayName = 'Word';
 
   private undoStack: WordUndoSnapshot[] = [];
+  private nextMutationSeq = 0;
+  private structureCache: {
+    docKey: string;
+    totalParas: number;
+    totalTables: number;
+    totalTrackedChanges: number | null;
+    headings: Array<{
+      idx: number;
+      text: string;
+      style: string;
+      revisionStatus?: WordRevisionStatus;
+    }>;
+    capturedAt: number;
+  } | null = null;
+
+  invalidateStructureCache(): void {
+    this.structureCache = null;
+  }
+
+  private pushUndo(
+    entry:
+      | Omit<Extract<WordUndoSnapshot, { kind: 'crop-com' }>, 'seq' | 'docId'>
+      | Omit<Extract<WordUndoSnapshot, { kind: 'table-layout-com' }>, 'seq' | 'docId'>
+      | Omit<Extract<WordUndoSnapshot, { kind: 'table-layout-js' }>, 'seq' | 'docId'>,
+  ): number {
+    const seq = ++this.nextMutationSeq;
+    this.undoStack.push({
+      ...entry,
+      seq,
+      docId: getOfficeDocumentFileName(),
+    } as WordUndoSnapshot);
+    if (this.undoStack.length > 20) this.undoStack.shift();
+    return seq;
+  }
 
   getUndoState(): UndoCapability {
     const top = this.undoStack[this.undoStack.length - 1];
@@ -1570,31 +1697,76 @@ export class WordHostAdapter implements HostAdapter {
     return this.undoStack.length;
   }
 
+  getMutationSequence(): number {
+    return this.nextMutationSeq;
+  }
+
+  getTurnUndoSummary(sinceSequence: number): {
+    count: number;
+    restorableCount: number;
+    nonRestorableLabels: string[];
+  } {
+    const matching = this.undoStack.filter((item) => item.seq > sinceSequence);
+    return {
+      count: matching.length,
+      restorableCount: matching.length,
+      nonRestorableLabels: [],
+    };
+  }
+
+  async undoSinceSequence(sinceSequence: number): Promise<{
+    ok: boolean;
+    undoneCount: number;
+    message: string;
+    restoredItems?: string[];
+    unrestoredItems?: string[];
+  }> {
+    let targetDepth = this.undoStack.length;
+    while (targetDepth > 0 && this.undoStack[targetDepth - 1]!.seq > sinceSequence) {
+      targetDepth -= 1;
+    }
+    return this.undoToDepth(targetDepth);
+  }
+
   async undoToDepth(
     targetDepth: number,
-  ): Promise<{ ok: boolean; undoneCount: number; message: string }> {
+  ): Promise<{
+    ok: boolean;
+    undoneCount: number;
+    message: string;
+    restoredItems?: string[];
+    unrestoredItems?: string[];
+  }> {
     const safeTarget = Math.max(0, Math.floor(targetDepth));
     let undoneCount = 0;
+    const restoredItems: string[] = [];
     while (this.undoStack.length > safeTarget) {
+      const topLabel = this.undoStack[this.undoStack.length - 1]?.label || '修改';
       const res = await this.undoLastMutation();
       if (!res.ok) {
         return {
           ok: false,
           undoneCount,
-          message: `已回退 ${undoneCount} 步，后续回退失败：${res.message}`,
+          restoredItems,
+          unrestoredItems: [topLabel],
+          message: `已回退 ${undoneCount} 步，后续回退失败（原快照已保留，可重试）：${res.message}`,
         };
       }
+      restoredItems.push(topLabel);
       undoneCount += 1;
     }
     return {
       ok: true,
       undoneCount,
+      restoredItems,
+      unrestoredItems: [],
       message: undoneCount > 0 ? `已回滚本轮 ${undoneCount} 步修改` : '无可回滚记录',
     };
   }
 
   async undoLastMutation(): Promise<{ ok: boolean; message: string }> {
-    const snap = this.undoStack.pop();
+    // Peek first; pop ONLY after restore & sync succeed so failures retain the snapshot for retry
+    const snap = this.undoStack[this.undoStack.length - 1];
     if (!snap) return { ok: false, message: '暂无可回退的 Word 操作记录' };
 
     if (snap.kind === 'crop-com') {
@@ -1609,6 +1781,7 @@ export class WordHostAdapter implements HostAdapter {
       if (!res.ok) {
         return { ok: false, message: `回退裁剪失败：${res.error || 'COM 恢复失败'}` };
       }
+      this.undoStack.pop();
       return { ok: true, message: `已回退 ${snap.label}` };
     }
 
@@ -1621,6 +1794,7 @@ export class WordHostAdapter implements HostAdapter {
       if (!res.ok) {
         return { ok: false, message: `回退表格排版失败：${res.error || 'COM 恢复失败'}` };
       }
+      this.undoStack.pop();
       return { ok: true, message: `已回退 ${snap.label}` };
     }
 
@@ -1652,6 +1826,7 @@ export class WordHostAdapter implements HostAdapter {
         }
         await context.sync();
       });
+      this.undoStack.pop();
       return { ok: true, message: `已回退 ${snap.label}` };
     } catch (err) {
       return {
@@ -1994,8 +2169,9 @@ export class WordHostAdapter implements HostAdapter {
       const paragraphs = body.paragraphs;
       const tables = body.tables;
 
+      // Load ONLY lightweight style names across paragraphs (never full-document items/text)
       selection.load('text');
-      paragraphs.load('items/text,items/style');
+      paragraphs.load('items/style');
       tables.load('items');
 
       const hasTrackApi = supportsWordApi('1.4');
@@ -2023,34 +2199,80 @@ export class WordHostAdapter implements HostAdapter {
       }
       const selText = selView ? selView.currentText.trim() : rawSelText;
 
-      const rawHeadingCandidates = paragraphs.items
-        .map((p, idx) => ({ idx, para: p, text: p.text.trim(), style: p.style }))
-        .filter((p) => p.text.length > 0 && /heading|标题|title/i.test(p.style))
-        .slice(0, 25);
+      const docKey = getOfficeDocumentFileName() || '';
+      const now = Date.now();
+      const cache = this.structureCache;
+      const canReuseCache = Boolean(
+        cache &&
+          cache.docKey === docKey &&
+          cache.totalParas === totalParas &&
+          cache.totalTables === totalTables &&
+          cache.totalTrackedChanges === totalTrackedChanges &&
+          now - cache.capturedAt < 15_000,
+      );
 
-      let headings: Array<{ idx: number; text: string; style: string; revisionStatus?: WordRevisionStatus }>;
-      if (rawHeadingCandidates.length > 0 && bodyHasTrackedChanges !== false) {
-        const headingViews = await inspectParagraphsRevisions(
-          context,
-          rawHeadingCandidates.map((h) => h.para),
-          rawHeadingCandidates.map((h) => h.text),
-          { bodyHasTrackedChanges },
-        );
-        headings = rawHeadingCandidates
-          .map((h, i) => ({
-            idx: h.idx,
-            text: headingViews[i]!.currentText.trim(),
-            style: h.style,
-            revisionStatus: headingViews[i]!.revisionStatus,
-          }))
-          .filter((h) => h.revisionStatus !== 'deleted' && h.text.length > 0)
-          .slice(0, 15);
+      let headings: Array<{
+        idx: number;
+        text: string;
+        style: string;
+        revisionStatus?: WordRevisionStatus;
+      }>;
+
+      if (canReuseCache && cache) {
+        headings = cache.headings;
       } else {
-        headings = rawHeadingCandidates.slice(0, 15).map((h) => ({
-          idx: h.idx,
-          text: h.text,
-          style: h.style,
-        }));
+        // Filter heading paragraphs by style FIRST, then load text ONLY for those <= 25 headings
+        const headingProxies: Array<{ idx: number; para: Word.Paragraph; style: string }> = [];
+        for (let idx = 0; idx < paragraphs.items.length && headingProxies.length < 25; idx++) {
+          const p = paragraphs.items[idx]!;
+          if (/heading|标题|title/i.test(p.style || '')) {
+            headingProxies.push({ idx, para: p, style: p.style });
+          }
+        }
+
+        if (headingProxies.length > 0) {
+          for (const h of headingProxies) {
+            h.para.load('text');
+          }
+          await context.sync();
+        }
+
+        const rawHeadingCandidates = headingProxies
+          .map((h) => ({ idx: h.idx, para: h.para, text: (h.para.text || '').trim(), style: h.style }))
+          .filter((h) => h.text.length > 0);
+
+        if (rawHeadingCandidates.length > 0 && bodyHasTrackedChanges !== false) {
+          const headingViews = await inspectParagraphsRevisions(
+            context,
+            rawHeadingCandidates.map((h) => h.para),
+            rawHeadingCandidates.map((h) => h.text),
+            { bodyHasTrackedChanges },
+          );
+          headings = rawHeadingCandidates
+            .map((h, i) => ({
+              idx: h.idx,
+              text: headingViews[i]!.currentText.trim(),
+              style: h.style,
+              revisionStatus: headingViews[i]!.revisionStatus,
+            }))
+            .filter((h) => h.revisionStatus !== 'deleted' && h.text.length > 0)
+            .slice(0, 15);
+        } else {
+          headings = rawHeadingCandidates.slice(0, 15).map((h) => ({
+            idx: h.idx,
+            text: h.text,
+            style: h.style,
+          }));
+        }
+
+        this.structureCache = {
+          docKey,
+          totalParas,
+          totalTables,
+          totalTrackedChanges,
+          headings,
+          capturedAt: now,
+        };
       }
 
       const badgeParts: string[] = [];
@@ -2131,6 +2353,79 @@ export class WordHostAdapter implements HostAdapter {
     return WORD_TOOLS;
   }
 
+  validateToolCall(
+    call: ToolCallRequest,
+  ):
+    | { ok: true; normalizedCall?: ToolCallRequest; preview?: string }
+    | { ok: false; error: string } {
+    if (call.name === 'word_resolve_tracked_changes') {
+      const parsed = parseResolveTrackedChangesArgs(call.args);
+      if (!parsed.ok) {
+        return { ok: false, error: parsed.error };
+      }
+      const normalizedArgs: Record<string, unknown> = {
+        action: parsed.action,
+        scope: parsed.scope,
+      };
+      if (parsed.paragraphIndex !== undefined) {
+        normalizedArgs.paragraphIndex = parsed.paragraphIndex;
+      }
+      if (parsed.containsText) {
+        normalizedArgs.containsText = parsed.containsText;
+      }
+      const normalizedCall: ToolCallRequest = { ...call, args: normalizedArgs };
+      return {
+        ok: true,
+        normalizedCall,
+        preview: formatResolveTrackedChangesPreview(parsed),
+      };
+    }
+    return { ok: true };
+  }
+
+  async prepareActionPreview(call: ToolCallRequest): Promise<string | null> {
+    if (call.name !== 'word_resolve_tracked_changes') return null;
+    const parsed = parseResolveTrackedChangesArgs(call.args);
+    if (!parsed.ok) return `参数无效（已阻止）：${parsed.error}`;
+    const base = formatResolveTrackedChangesPreview(parsed);
+    if (!supportsWordApi('1.6') || typeof Word === 'undefined' || !Word?.run) {
+      return base;
+    }
+    try {
+      const matchCount = await Word.run(async (context) => {
+        const body = context.document.body;
+        let scope: Word.Body | Word.Paragraph = body;
+        if (parsed.paragraphIndex !== undefined) {
+          const paras = body.paragraphs;
+          paras.load('items');
+          await context.sync();
+          const targetPara = paras.items[parsed.paragraphIndex];
+          if (!targetPara) return null;
+          scope = targetPara;
+        }
+        const changes = scope.getTrackedChanges();
+        changes.load('items/text,items/type');
+        await context.sync();
+        if (!parsed.containsText) {
+          return changes.items.length;
+        }
+        let matched = 0;
+        for (const tc of changes.items) {
+          if (tc.text && tc.text.includes(parsed.containsText)) {
+            matched += 1;
+          }
+        }
+        return matched;
+      });
+      if (typeof matchCount === 'number') {
+        return `${base}（预计影响 ${matchCount} 条修订）`;
+      }
+    } catch {
+      // Fall back to base preview if Word is transiently busy or mocked minimally
+    }
+    return base;
+  }
+
   describeActionPreview(call: ToolCallRequest): string {
     const a = call.args;
     switch (call.name) {
@@ -2171,10 +2466,11 @@ export class WordHostAdapter implements HostAdapter {
       case 'word_insert_formatted_html':
         return '插入格式化章节内容 (HTML)';
       case 'word_resolve_tracked_changes': {
-        const verb = a.action === 'accept' ? '接受' : '拒绝';
-        return a.paragraphIndex !== undefined
-          ? `${verb}第 ${Number(a.paragraphIndex) + 1} 段的修订记录`
-          : `批量${verb}修订记录`;
+        const parsed = parseResolveTrackedChangesArgs(a);
+        if (!parsed.ok) {
+          return `参数无效（已阻止）：${parsed.error}`;
+        }
+        return formatResolveTrackedChangesPreview(parsed);
       }
       case 'word_crop_image':
         return a.mode === 'manual' ? '按比例无损裁剪 Word 图片' : '自动裁掉 Word 图片空白边框';
@@ -2233,6 +2529,10 @@ export class WordHostAdapter implements HostAdapter {
     call: ToolCallRequest,
     execContext?: ToolExecutionContext,
   ): Promise<ToolCallResult> {
+    const finishWrite = (res: ToolCallResult): ToolCallResult => {
+      if (res.ok) this.invalidateStructureCache();
+      return res;
+    };
     try {
       switch (call.name) {
         case 'word_get_outline':
@@ -2248,25 +2548,25 @@ export class WordHostAdapter implements HostAdapter {
         case 'word_read_comments_and_revisions':
           return await this.execReadCommentsAndRevisions(call);
         case 'word_propose_edit':
-          return await this.execProposeEdit(call);
+          return finishWrite(await this.execProposeEdit(call));
         case 'word_add_comment':
-          return await this.execAddComment(call);
+          return finishWrite(await this.execAddComment(call));
         case 'word_insert_table':
-          return await this.execInsertTable(call);
+          return finishWrite(await this.execInsertTable(call));
         case 'word_insert_formatted_html':
-          return await this.execInsertFormattedHtml(call);
+          return finishWrite(await this.execInsertFormattedHtml(call));
         case 'word_resolve_tracked_changes':
-          return await this.execResolveTrackedChanges(call);
+          return finishWrite(await this.execResolveTrackedChanges(call));
         case 'word_crop_image':
-          return await this.execCropImage(call);
+          return finishWrite(await this.execCropImage(call));
         case 'word_edit_table':
-          return await this.execEditTable(call);
+          return finishWrite(await this.execEditTable(call));
         case 'word_format_table':
-          return await this.execFormatTable(call);
+          return finishWrite(await this.execFormatTable(call));
         case 'word_insert_image':
-          return await this.execInsertImage(call, execContext);
+          return finishWrite(await this.execInsertImage(call, execContext));
         case 'word_insert_diagram':
-          return await this.execInsertDiagram(call, execContext);
+          return finishWrite(await this.execInsertDiagram(call, execContext));
         default:
           return {
             callId: call.id,
@@ -3868,12 +4168,16 @@ export class WordHostAdapter implements HostAdapter {
       };
     }
 
-    const action = call.args.action === 'reject' ? 'reject' : 'accept';
-    const containsText = call.args.containsText ? String(call.args.containsText) : '';
-    const paragraphIndex =
-      call.args.paragraphIndex !== undefined && call.args.paragraphIndex !== null
-        ? Math.floor(Number(call.args.paragraphIndex))
-        : undefined;
+    const parsed = parseResolveTrackedChangesArgs(call.args);
+    if (!parsed.ok) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: parsed.error,
+      };
+    }
+    const { action, containsText, paragraphIndex } = parsed;
 
     const count = await Word.run(async (context) => {
       const body = context.document.body;
@@ -4304,7 +4608,7 @@ export class WordHostAdapter implements HostAdapter {
     if (comRes.ok && comRes.after) {
       const resolvedIdx = comRes.tableIndex ?? tableIndex ?? 0;
       if (comRes.previousLayout) {
-        this.undoStack.push({
+        this.pushUndo({
           kind: 'table-layout-com',
           fileName,
           tableIndex: resolvedIdx,
@@ -4618,7 +4922,7 @@ export class WordHostAdapter implements HostAdapter {
       };
     });
 
-    this.undoStack.push({
+    this.pushUndo({
       kind: 'table-layout-js',
       previousState: jsResult.prevState,
       label: `调整表 ${jsResult.resolvedIdx + 1} 排版`,
@@ -5076,7 +5380,7 @@ export class WordHostAdapter implements HostAdapter {
     }
 
     const label = `裁剪 Word 图片 (${res.shapeName || shapeName || shapeId || `inline_${inlineIndex}`})`;
-    this.undoStack.push({
+    this.pushUndo({
       kind: 'crop-com',
       inlineIndex: res.isInline ? inlineIndex : undefined,
       shapeId: res.isInline ? undefined : res.shapeId || shapeId,

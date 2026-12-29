@@ -1,10 +1,6 @@
 import type { OfficeHostType } from '@gemini-office/shared';
 import type { HostAdapter } from '../core/hostAdapter';
 import { BrowserPreviewAdapter } from './browserAdapter';
-import { WordHostAdapter } from './word/wordAdapter';
-import { ExcelHostAdapter } from './excel/excelAdapter';
-import { PowerPointHostAdapter } from './powerpoint/pptAdapter';
-import { PdfHostAdapter } from './pdf/pdfAdapter';
 
 export function resolveHostType(officeHost?: Office.HostType | null): OfficeHostType {
   if (typeof window !== 'undefined') {
@@ -19,21 +15,33 @@ export function resolveHostType(officeHost?: Office.HostType | null): OfficeHost
   return 'browser';
 }
 
-export type HostFactory = () => HostAdapter;
+export type HostFactory = () => HostAdapter | Promise<HostAdapter>;
 
 const hostFactories: Partial<Record<OfficeHostType, HostFactory>> = {
   browser: () => new BrowserPreviewAdapter(),
-  word: () => new WordHostAdapter(),
-  excel: () => new ExcelHostAdapter(),
-  powerpoint: () => new PowerPointHostAdapter(),
-  pdf: () => new PdfHostAdapter(),
+  word: async () => {
+    const { WordHostAdapter } = await import('./word/wordAdapter');
+    return new WordHostAdapter();
+  },
+  excel: async () => {
+    const { ExcelHostAdapter } = await import('./excel/excelAdapter');
+    return new ExcelHostAdapter();
+  },
+  powerpoint: async () => {
+    const { PowerPointHostAdapter } = await import('./powerpoint/pptAdapter');
+    return new PowerPointHostAdapter();
+  },
+  pdf: async () => {
+    const { PdfHostAdapter } = await import('./pdf/pdfAdapter');
+    return new PdfHostAdapter();
+  },
 };
 
 export function registerHostAdapter(host: OfficeHostType, factory: HostFactory): void {
   hostFactories[host] = factory;
 }
 
-export function createHostAdapter(host: OfficeHostType): HostAdapter {
+export async function createHostAdapter(host: OfficeHostType): Promise<HostAdapter> {
   const factory = hostFactories[host] || hostFactories.browser;
-  return factory ? factory() : new BrowserPreviewAdapter();
+  return factory ? await factory() : new BrowserPreviewAdapter();
 }

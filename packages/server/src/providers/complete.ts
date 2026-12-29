@@ -10,11 +10,21 @@ export interface CompleteTextOptions {
   signal?: AbortSignal;
 }
 
+export interface CompleteTextResult {
+  text: string;
+  usage?: {
+    inputTokens?: number;
+    outputTokens?: number;
+  };
+}
+
 /**
  * Runs a single non-tool text completion through the configured provider adapter
- * by collecting `text_delta` events from `streamChat`.
+ * by collecting `text_delta` and final `usage` events from `streamChat`.
  */
-export async function completeText(opts: CompleteTextOptions): Promise<string> {
+export async function completeTextWithUsage(
+  opts: CompleteTextOptions,
+): Promise<CompleteTextResult> {
   const config = loadConfig();
   const profile = resolveProvider(opts.providerId);
   const adapter = getProviderAdapter(profile.kind);
@@ -24,9 +34,21 @@ export async function completeText(opts: CompleteTextOptions): Promise<string> {
 
   let text = '';
   let streamErr: string | null = null;
+  let inputTokens: number | undefined;
+  let outputTokens: number | undefined;
+  let sawUsage = false;
   const emit = (ev: StreamEvent) => {
     if (ev.type === 'text_delta') {
       text += ev.text;
+    } else if (ev.type === 'usage') {
+      if (typeof ev.inputTokens === 'number' && Number.isFinite(ev.inputTokens)) {
+        inputTokens = ev.inputTokens;
+        sawUsage = true;
+      }
+      if (typeof ev.outputTokens === 'number' && Number.isFinite(ev.outputTokens)) {
+        outputTokens = ev.outputTokens;
+        sawUsage = true;
+      }
     } else if (ev.type === 'error') {
       streamErr = ev.message;
     }
@@ -52,7 +74,19 @@ export async function completeText(opts: CompleteTextOptions): Promise<string> {
   if (streamErr) {
     throw new Error(streamErr);
   }
-  return text.trim();
+  return {
+    text: text.trim(),
+    ...(sawUsage ? { usage: { inputTokens, outputTokens } } : {}),
+  };
+}
+
+/**
+ * Runs a single non-tool text completion through the configured provider adapter
+ * by collecting `text_delta` events from `streamChat`.
+ */
+export async function completeText(opts: CompleteTextOptions): Promise<string> {
+  const res = await completeTextWithUsage(opts);
+  return res.text;
 }
 
 export async function mapWithConcurrency<T, R>(

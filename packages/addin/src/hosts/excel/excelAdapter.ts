@@ -121,12 +121,14 @@ function getWorksheet(context: Excel.RequestContext, sheetName?: string): Excel.
     : context.workbook.worksheets.getActiveWorksheet();
 }
 
-type ExcelUndoSnapshot =
+type ExcelUndoSnapshot = (
   | {
       kind?: 'range';
       sheetName: string;
       address: string;
       previousFormulas: unknown[][];
+      previousNumberFormat?: string[][];
+      previousColumnWidths?: Array<{ colIndex: number; width: number }>;
       label: string;
     }
   | {
@@ -145,7 +147,8 @@ type ExcelUndoSnapshot =
       fileName?: string;
       previousCrop: PptComCropState;
       label: string;
-    };
+    }
+) & { seq: number; docId?: string };
 
 const EXCEL_TOOLS: ToolDefinition[] = [
   {
@@ -582,17 +585,41 @@ const EXCEL_TOOLS: ToolDefinition[] = [
   },
 ];
 
-function coerceCellInput(raw: unknown): string | number | boolean {
-  if (typeof raw === 'number' || typeof raw === 'boolean') return raw;
+function isLeadingZeroIdentifier(trimmed: string): boolean {
+  // Multi-digit integer strings starting with 0 (e.g. "00123", "000045", "01") are IDs/codes, not numbers
+  return /^[+-]?0\d+$/.test(trimmed);
+}
+
+function coerceCellInput(
+  raw: unknown,
+  opts?: { forceText?: boolean },
+): { value: string | number | boolean; preserveText: boolean } {
+  if (opts?.forceText) {
+    if (raw === null || raw === undefined) return { value: '', preserveText: true };
+    return { value: String(raw), preserveText: true };
+  }
+  if (typeof raw === 'number' || typeof raw === 'boolean') {
+    return { value: raw, preserveText: false };
+  }
   const s = String(raw ?? '');
-  if (s.startsWith('=')) return s; // Excel formula
-  if (s.trim() !== '' && /^-?\d+(\.\d+)?$/.test(s.trim())) {
-    const num = Number(s.trim());
-    if (Number.isSafeInteger(num) || (!Number.isNaN(num) && s.trim().length <= 15)) {
-      return num;
+  if (s.startsWith('=')) return { value: s, preserveText: false }; // Excel formula
+  if (s.startsWith("'")) return { value: s, preserveText: true };
+  const trimmed = s.trim();
+  if (trimmed !== '' && isLeadingZeroIdentifier(trimmed)) {
+    return { value: s, preserveText: true };
+  }
+  if (trimmed !== '' && /^-?\d+(\.\d+)?$/.test(trimmed)) {
+    // Preserve long digit strings (>15 digits like ID numbers / bank cards) as exact text
+    const digitsOnly = trimmed.replace(/[^0-9]/g, '');
+    if (digitsOnly.length > 15) {
+      return { value: s, preserveText: true };
+    }
+    const num = Number(trimmed);
+    if (Number.isSafeInteger(num) || (!Number.isNaN(num) && trimmed.length <= 15)) {
+      return { value: num, preserveText: false };
     }
   }
-  return s;
+  return { value: s, preserveText: false };
 }
 
 export class ExcelHostAdapter implements HostAdapter {
@@ -600,6 +627,23 @@ export class ExcelHostAdapter implements HostAdapter {
   readonly displayName = 'Excel';
 
   private undoStack: ExcelUndoSnapshot[] = [];
+  private nextMutationSeq = 0;
+
+  private pushUndo(
+    entry:
+      | Omit<Extract<ExcelUndoSnapshot, { kind?: 'range' }>, 'seq' | 'docId'>
+      | Omit<Extract<ExcelUndoSnapshot, { kind: 'visibility' }>, 'seq' | 'docId'>
+      | Omit<Extract<ExcelUndoSnapshot, { kind: 'crop-com' }>, 'seq' | 'docId'>,
+  ): number {
+    const seq = ++this.nextMutationSeq;
+    this.undoStack.push({
+      ...entry,
+      seq,
+      docId: getOfficeDocumentFileName(),
+    } as ExcelUndoSnapshot);
+    if (this.undoStack.length > 20) this.undoStack.shift();
+    return seq;
+  }
 
   async detectCapabilities(): Promise<string[]> {
     const caps: string[] = ['ExcelApi 1.7'];
@@ -624,31 +668,76 @@ export class ExcelHostAdapter implements HostAdapter {
     return this.undoStack.length;
   }
 
+  getMutationSequence(): number {
+    return this.nextMutationSeq;
+  }
+
+  getTurnUndoSummary(sinceSequence: number): {
+    count: number;
+    restorableCount: number;
+    nonRestorableLabels: string[];
+  } {
+    const matching = this.undoStack.filter((item) => item.seq > sinceSequence);
+    return {
+      count: matching.length,
+      restorableCount: matching.length,
+      nonRestorableLabels: [],
+    };
+  }
+
+  async undoSinceSequence(sinceSequence: number): Promise<{
+    ok: boolean;
+    undoneCount: number;
+    message: string;
+    restoredItems?: string[];
+    unrestoredItems?: string[];
+  }> {
+    let targetDepth = this.undoStack.length;
+    while (targetDepth > 0 && this.undoStack[targetDepth - 1]!.seq > sinceSequence) {
+      targetDepth -= 1;
+    }
+    return this.undoToDepth(targetDepth);
+  }
+
   async undoToDepth(
     targetDepth: number,
-  ): Promise<{ ok: boolean; undoneCount: number; message: string }> {
+  ): Promise<{
+    ok: boolean;
+    undoneCount: number;
+    message: string;
+    restoredItems?: string[];
+    unrestoredItems?: string[];
+  }> {
     const safeTarget = Math.max(0, Math.floor(targetDepth));
     let undoneCount = 0;
+    const restoredItems: string[] = [];
     while (this.undoStack.length > safeTarget) {
+      const topLabel = this.undoStack[this.undoStack.length - 1]?.label || '修改';
       const res = await this.undoLastMutation();
       if (!res.ok) {
         return {
           ok: false,
           undoneCount,
-          message: `已回退 ${undoneCount} 步，后续回退失败：${res.message}`,
+          restoredItems,
+          unrestoredItems: [topLabel],
+          message: `已回退 ${undoneCount} 步，后续回退失败（原快照已保留，可重试）：${res.message}`,
         };
       }
+      restoredItems.push(topLabel);
       undoneCount += 1;
     }
     return {
       ok: true,
       undoneCount,
+      restoredItems,
+      unrestoredItems: [],
       message: undoneCount > 0 ? `已回滚本轮 ${undoneCount} 步修改` : '无可回滚记录',
     };
   }
 
   async undoLastMutation(): Promise<{ ok: boolean; message: string }> {
-    const snap = this.undoStack.pop();
+    // Peek first; only pop after restore and sync succeed so transient host-busy errors can be retried!
+    const snap = this.undoStack[this.undoStack.length - 1];
     if (!snap) {
       return { ok: false, message: '暂无可回退的 AI 写入记录' };
     }
@@ -664,6 +753,7 @@ export class ExcelHostAdapter implements HostAdapter {
       if (!res.ok) {
         return { ok: false, message: `回退裁剪失败：${res.error || 'COM 恢复失败'}` };
       }
+      this.undoStack.pop();
       return { ok: true, message: `已回退 ${snap.label}` };
     }
     if (snap.kind === 'visibility') {
@@ -678,6 +768,7 @@ export class ExcelHostAdapter implements HostAdapter {
           }
           await context.sync();
         });
+        this.undoStack.pop();
         return { ok: true, message: `已回退 ${snap.label}` };
       } catch (err) {
         return {
@@ -690,9 +781,27 @@ export class ExcelHostAdapter implements HostAdapter {
       await Excel.run(async (context) => {
         const ws = context.workbook.worksheets.getItem(snap.sheetName);
         const range = ws.getRange(snap.address);
+        // Restore numberFormat BEFORE formulas so text-formatted cells keep exact string values
+        if (Array.isArray(snap.previousNumberFormat) && snap.previousNumberFormat.length > 0) {
+          range.numberFormat = snap.previousNumberFormat;
+        }
         range.formulas = snap.previousFormulas;
+        if (Array.isArray(snap.previousColumnWidths) && snap.previousColumnWidths.length > 0) {
+          for (const cw of snap.previousColumnWidths) {
+            try {
+              const colLetter = colIndexToLetter(cw.colIndex);
+              const colRange = ws.getRange(`${colLetter}:${colLetter}`);
+              if (colRange?.format) {
+                colRange.format.columnWidth = cw.width;
+              }
+            } catch {
+              // ignore if host mock/version does not support columnWidth restore
+            }
+          }
+        }
         await context.sync();
       });
+      this.undoStack.pop();
       return { ok: true, message: `已回退 ${snap.sheetName}!${snap.address} 到修改前状态` };
     } catch (err) {
       return {
@@ -1462,10 +1571,22 @@ export class ExcelHostAdapter implements HostAdapter {
       return { callId: call.id, name: call.name, ok: false, error: 'data 行内容为空' };
     }
 
+    const isTextFormat = numberFormat?.trim() === '@';
+    const textMask: boolean[][] = [];
     const normalizedMatrix = rows.map((r) => {
-      const padded = r.map(coerceCellInput);
-      while (padded.length < maxCols) padded.push('');
-      return padded;
+      const rowValues: Array<string | number | boolean> = [];
+      const rowMask: boolean[] = [];
+      for (const cell of r) {
+        const coerced = coerceCellInput(cell, { forceText: isTextFormat });
+        rowValues.push(coerced.value);
+        rowMask.push(coerced.preserveText);
+      }
+      while (rowValues.length < maxCols) {
+        rowValues.push('');
+        rowMask.push(isTextFormat);
+      }
+      textMask.push(rowMask);
+      return rowValues;
     });
 
     const parsedStart = parseSheetAndRange(startCell);
@@ -1478,31 +1599,89 @@ export class ExcelHostAdapter implements HostAdapter {
       const target = ws
         .getRange(topLeftCell)
         .getResizedRange(normalizedMatrix.length - 1, maxCols - 1);
-      target.load('address,rowIndex,columnIndex,formulas');
+      target.load('address,rowIndex,columnIndex,formulas,numberFormat');
       await context.sync();
 
-      // Save undo snapshot before mutating
+      // Snapshot previous formulas, number formats, and affected column widths before mutating
+      const previousFormulas = Array.isArray(target.formulas)
+        ? target.formulas.map((row) => [...row])
+        : [];
+      const previousNumberFormat = Array.isArray(target.numberFormat)
+        ? target.numberFormat.map((row) => row.map((cell) => String(cell ?? 'General')))
+        : undefined;
+
+      let previousColumnWidths: Array<{ colIndex: number; width: number }> | undefined;
+      if (autoFitColumns && typeof target.columnIndex === 'number') {
+        try {
+          const colRanges: Array<{ colIndex: number; range: Excel.Range }> = [];
+          for (let c = 0; c < maxCols; c++) {
+            const colIdx = target.columnIndex + c;
+            const letter = colIndexToLetter(colIdx);
+            const cr = ws.getRange(`${letter}:${letter}`);
+            if (cr?.format && typeof cr.load === 'function') {
+              cr.load('format/columnWidth');
+              colRanges.push({ colIndex: colIdx, range: cr });
+            }
+          }
+          if (colRanges.length > 0) {
+            await context.sync();
+            const captured: Array<{ colIndex: number; width: number }> = [];
+            for (const item of colRanges) {
+              const w = item.range.format?.columnWidth;
+              if (typeof w === 'number' && Number.isFinite(w) && w > 0) {
+                captured.push({ colIndex: item.colIndex, width: w });
+              }
+            }
+            if (captured.length > 0) {
+              previousColumnWidths = captured;
+            }
+          }
+        } catch {
+          // Best-effort column width capture; ignore on hosts/mocks lacking columnWidth
+        }
+      }
+
       const pureAddr = target.address.includes('!')
         ? target.address.split('!').slice(1).join('!')
         : target.address;
-      this.undoStack.push({
-        kind: 'range',
-        sheetName: ws.name,
-        address: pureAddr,
-        previousFormulas: target.formulas,
-        label: `${ws.name}!${pureAddr}`,
-      });
-      if (this.undoStack.length > 20) this.undoStack.shift();
+
+      // Apply numberFormat BEFORE writing values/formulas so Excel keeps leading-zero text verbatim!
+      const hasPerCellText = !isTextFormat && textMask.some((r) => r.some(Boolean));
+      if (numberFormat) {
+        const formatMatrix = Array.from({ length: normalizedMatrix.length }, (_, rIdx) =>
+          Array.from({ length: maxCols }, (_, cIdx) =>
+            textMask[rIdx]?.[cIdx] ? '@' : numberFormat,
+          ),
+        );
+        target.numberFormat = formatMatrix;
+      } else if (hasPerCellText) {
+        const formatMatrix = Array.from({ length: normalizedMatrix.length }, (_, rIdx) =>
+          Array.from({ length: maxCols }, (_, cIdx) =>
+            textMask[rIdx]?.[cIdx]
+              ? '@'
+              : (previousNumberFormat?.[rIdx]?.[cIdx] ?? 'General'),
+          ),
+        );
+        target.numberFormat = formatMatrix;
+      }
 
       target.formulas = normalizedMatrix;
-      if (numberFormat) {
-        target.numberFormat = [[numberFormat]];
-      }
       if (autoFitColumns) {
         target.format.autofitColumns();
       }
       context.application.calculate(Excel.CalculationType.recalculate);
       await context.sync();
+
+      // Push undo snapshot only after write sync succeeded
+      this.pushUndo({
+        kind: 'range',
+        sheetName: ws.name,
+        address: pureAddr,
+        previousFormulas,
+        previousNumberFormat,
+        previousColumnWidths,
+        label: `${ws.name}!${pureAddr}`,
+      });
 
       // Post-write formula error audit
       target.load('values,formulas');
@@ -2009,30 +2188,32 @@ export class ExcelHostAdapter implements HostAdapter {
         if (target === 'row') {
           range.load('rowHidden');
           await context.sync();
-          this.undoStack.push({
+          const prevHidden = Boolean(range.rowHidden);
+          range.rowHidden = shouldHide;
+          await context.sync();
+          this.pushUndo({
             kind: 'visibility',
             sheetName: ws.name,
             address: rangeAddress,
             target: 'row',
-            previousHidden: Boolean(range.rowHidden),
+            previousHidden: prevHidden,
             label: `${ws.name} 第 ${rangeAddress} 行显示状态`,
           });
-          range.rowHidden = shouldHide;
         } else {
           range.load('columnHidden');
           await context.sync();
-          this.undoStack.push({
+          const prevHidden = Boolean(range.columnHidden);
+          range.columnHidden = shouldHide;
+          await context.sync();
+          this.pushUndo({
             kind: 'visibility',
             sheetName: ws.name,
             address: rangeAddress,
             target: 'column',
-            previousHidden: Boolean(range.columnHidden),
+            previousHidden: prevHidden,
             label: `${ws.name} 第 ${rangeAddress} 列显示状态`,
           });
-          range.columnHidden = shouldHide;
         }
-        if (this.undoStack.length > 20) this.undoStack.shift();
-        await context.sync();
       }
 
       return { sheetName: ws.name, rangeAddress, formulaErrors: formulaErrors.slice(0, 30) };
@@ -2398,7 +2579,7 @@ export class ExcelHostAdapter implements HostAdapter {
     }
 
     const label = `裁剪 Excel 图片 (${res.shapeName || shapeName || shapeId})`;
-    this.undoStack.push({
+    this.pushUndo({
       kind: 'crop-com',
       sheetName,
       shapeId: res.shapeId || shapeId,
@@ -2407,7 +2588,6 @@ export class ExcelHostAdapter implements HostAdapter {
       previousCrop: res.previousCrop,
       label,
     });
-    if (this.undoStack.length > 20) this.undoStack.shift();
 
     const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
     return {

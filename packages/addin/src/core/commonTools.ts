@@ -48,8 +48,8 @@ export function getCommonTools(
     {
       name: 'workspace_push_artifact',
       description:
-        '将当前提炼好的数据表、执行摘要、大纲或 JSON 结构推送到跨应用共享工作区，以便用户在 Word / Excel / PowerPoint 之间无缝复用。此操作不会改动原文档。',
-      category: 'read',
+        '【写入共享工作区】将当前提炼好的数据表、执行摘要、大纲或 JSON 结构保存/推送到跨应用共享工作区，以便用户在 Word / Excel / PowerPoint / PDF 之间无缝复用。此操作写入本地共享工作区（只读模式下禁用，确认模式下需用户批准）。',
+      category: 'write',
       host: 'common',
       parameters: {
         type: 'object',
@@ -116,7 +116,7 @@ export function getCommonTools(
     tools.push({
       name: 'python_exec',
       description:
-        '【本地 Python 计算/绘图沙盒】在独立临时目录中执行 Python 3 代码（支持 numpy / pandas / openpyxl / matplotlib 等已安装库），适合复杂统计分析、预测回归、大表清洗与高质量出图。生成的 .png/.jpg 图片会自动回传展示并可用于插图。',
+        '【本机 Python 执行（无操作系统级文件/网络隔离）】在临时目录中调用本机 Python 3 解释器执行计算与绘图脚本（支持 numpy / pandas / openpyxl / matplotlib 等已安装库）。会最小化传入环境变量并限制运行时间与输出量，但仍具有当前系统用户权限，请仅在确认脚本可信后批准。生成的 .png/.jpg 图片会自动回传展示并可用于插图。',
       category: 'write',
       host: 'common',
       parameters: {

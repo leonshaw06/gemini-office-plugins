@@ -2024,17 +2024,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
             </div>
           </section>
 
-          {/* Group 7: Extensions (Python Sandbox & MCP Servers) */}
+          {/* Group 7: Extensions (Local Python Execution & MCP Servers) */}
           <section className="space-y-1.5">
             <div className="flex items-center gap-1 px-0.5">
               <span className="text-[11.5px] font-semibold text-slate-500">
-                扩展能力（Python 沙盒 & MCP 服务）
+                扩展能力（本机 Python 执行 & MCP 服务）
               </span>
-              <FieldHint text="python_exec 与 mcp__* 工具在「确认」模式下均需您批准后才会执行，默认关闭 Python 沙盒" />
+              <FieldHint text="python_exec 与 mcp__* 工具在「确认」模式下均需您批准后才会执行，默认关闭本机 Python 执行" />
             </div>
 
             <div className="p-2.5 rounded-lg bg-slate-50/80 border border-slate-200 space-y-2.5">
-              {/* Python Sandbox */}
+              {/* Local Python Execution */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <label className="flex items-center gap-1.5 cursor-pointer">
@@ -2045,10 +2045,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
                       className="rounded border-slate-300 text-blue-600 shrink-0"
                     />
                     <span
-                      title="启用本地 Python 沙盒（python_exec）"
+                      title="启用本机 Python 执行（python_exec）：在临时目录中以当前系统用户权限运行，无操作系统级文件/网络隔离"
                       className="text-[12.5px] font-medium text-black whitespace-nowrap"
                     >
-                      启用 Python 沙盒
+                      启用本机 Python 执行
                     </span>
                   </label>
                   <button
@@ -2064,6 +2064,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ config, onClose, o
                     )}
                     探测环境
                   </button>
+                </div>
+                <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1 leading-snug">
+                  权限提示：在临时目录调用本机 Python（已过滤 API Key 等敏感环境变量并限制超时/输出），但<strong>无操作系统级文件与网络隔离</strong>，处理不可信内容前请谨慎批准。
                 </div>
 
                 <input

@@ -858,17 +858,41 @@ def cmd_translate_apply(req: Dict[str, Any]) -> Dict[str, Any]:
     mode = str(req.get("mode") or "overlay").strip().lower()
     output_path = str(req.get("outputPath") or "").strip()
     blocks = req.get("blocks") or []
-    raw_trans = req.get("translations") or {}
+    raw_trans = req.get("translations")
+
+    if not isinstance(blocks, list) or len(blocks) == 0:
+        return {
+            "ok": False,
+            "error": "未提供待翻译的文本块（blocks 为空）",
+            "totalBlocks": 0,
+            "translatedCount": 0,
+            "appliedCount": 0,
+            "missingBlockIds": [],
+            "untranslatedPages": [],
+        }
 
     trans_map: Dict[str, str] = {}
     if isinstance(raw_trans, dict):
         for k, v in raw_trans.items():
-            if isinstance(k, str) and isinstance(v, str):
+            if isinstance(k, str) and isinstance(v, str) and v.strip():
                 trans_map[k] = v
     elif isinstance(raw_trans, list):
         for item in raw_trans:
-            if isinstance(item, dict) and item.get("id") and isinstance(item.get("text"), str):
+            if isinstance(item, dict) and item.get("id") and isinstance(item.get("text"), str) and item["text"].strip():
                 trans_map[str(item["id"])] = item["text"]
+
+    if not trans_map:
+        all_missing_ids = [str(b.get("id") or "") for b in blocks if isinstance(b, dict) and b.get("id")]
+        all_pages = sorted(set(int(b.get("page") or 0) for b in blocks if isinstance(b, dict) and int(b.get("page") or 0) >= 1))
+        return {
+            "ok": False,
+            "error": "未收到任何有效译文内容（translations 为空），已中止生成译文 PDF。",
+            "totalBlocks": len(blocks),
+            "translatedCount": 0,
+            "appliedCount": 0,
+            "missingBlockIds": all_missing_ids,
+            "untranslatedPages": all_pages,
+        }
 
     if not output_path:
         stem, ext = os.path.splitext(file_path)
@@ -883,20 +907,41 @@ def cmd_translate_apply(req: Dict[str, Any]) -> Dict[str, Any]:
     try:
         total = len(src_doc)
         blocks_by_page: Dict[int, List[Dict[str, Any]]] = {}
+        matched_ids: List[str] = []
+        missing_block_ids: List[str] = []
+        untranslated_pages_set = set()
+
         for blk in blocks:
             if not isinstance(blk, dict):
                 continue
             bid = str(blk.get("id") or "")
+            pno1 = int(blk.get("page") or 0)
             tr_text = trans_map.get(bid)
             if tr_text is None or not tr_text.strip():
+                if bid:
+                    missing_block_ids.append(bid)
+                if 1 <= pno1 <= total:
+                    untranslated_pages_set.add(pno1)
                 continue
-            pno1 = int(blk.get("page") or 0)
             if 1 <= pno1 <= total:
+                matched_ids.append(bid)
                 blocks_by_page.setdefault(pno1, []).append({**blk, "_translated": tr_text})
+
+        untranslated_pages = sorted(untranslated_pages_set)
+        if not blocks_by_page:
+            return {
+                "ok": False,
+                "error": "所有译文块 ID 均未匹配到有效页面文本块，未生成译文 PDF。",
+                "totalBlocks": len(blocks),
+                "translatedCount": 0,
+                "appliedCount": 0,
+                "missingBlockIds": missing_block_ids,
+                "untranslatedPages": untranslated_pages,
+            }
 
         page_map: Dict[int, int] = {}
         if mode == "bilingual":
-            target_pages = sorted(blocks_by_page.keys()) if blocks_by_page else list(range(1, total + 1))
+            target_pages = sorted(blocks_by_page.keys())
             for pno1 in target_pages:
                 out_doc.insert_pdf(src_doc, from_page=pno1 - 1, to_page=pno1 - 1)
                 out_doc.insert_pdf(src_doc, from_page=pno1 - 1, to_page=pno1 - 1)
@@ -983,13 +1028,28 @@ def cmd_translate_apply(req: Dict[str, Any]) -> Dict[str, Any]:
                 )
                 applied_count += 1
 
+        if applied_count == 0:
+            return {
+                "ok": False,
+                "error": "译文排版写入数为 0（文本块坐标无效或无法排版），未生成译文 PDF。",
+                "totalBlocks": len(blocks),
+                "translatedCount": len(matched_ids),
+                "appliedCount": 0,
+                "missingBlockIds": missing_block_ids,
+                "untranslatedPages": untranslated_pages,
+            }
+
         out_doc.save(final_out, garbage=3, deflate=True)
         out_pages = len(out_doc)
         return {
             "ok": True,
             "mode": mode,
             "outputPath": final_out,
+            "totalBlocks": len(blocks),
+            "translatedCount": len(matched_ids),
             "appliedCount": applied_count,
+            "missingBlockIds": missing_block_ids,
+            "untranslatedPages": untranslated_pages,
             "pageCount": out_pages,
         }
     finally:

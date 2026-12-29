@@ -62,6 +62,57 @@ function sanitizeInputFileName(raw: string): string {
   return base;
 }
 
+const ALLOWED_PYTHON_ENV_KEYS = [
+  'PATH',
+  'PATHEXT',
+  'SYSTEMROOT',
+  'WINDIR',
+  'COMSPEC',
+  'OS',
+  'NUMBER_OF_PROCESSORS',
+  'PROCESSOR_ARCHITECTURE',
+  'PROGRAMFILES',
+  'PROGRAMFILES(X86)',
+  'COMMONPROGRAMFILES',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'VIRTUAL_ENV',
+  'CONDA_PREFIX',
+  'PYTHONHOME',
+] as const;
+
+/**
+ * Builds a minimal child-process environment for local Python execution so parent
+ * secrets (API keys, proxy credentials, cloud tokens, etc.) are never exposed to scripts.
+ */
+export function buildMinimalPythonEnv(tmpDir?: string): NodeJS.ProcessEnv {
+  const minimal: NodeJS.ProcessEnv = {};
+  for (const key of ALLOWED_PYTHON_ENV_KEYS) {
+    const val = process.env[key];
+    if (typeof val === 'string' && val.length > 0) {
+      minimal[key] = val;
+    }
+  }
+  if (tmpDir) {
+    minimal.TEMP = tmpDir;
+    minimal.TMP = tmpDir;
+    minimal.TMPDIR = tmpDir;
+    minimal.HOME = tmpDir;
+    minimal.USERPROFILE = tmpDir;
+    minimal.MPLCONFIGDIR = tmpDir;
+    minimal.GEMINI_OFFICE_OUTPUT_DIR = tmpDir;
+  } else {
+    if (process.env.TEMP) minimal.TEMP = process.env.TEMP;
+    if (process.env.TMP) minimal.TMP = process.env.TMP;
+  }
+  minimal.PYTHONIOENCODING = 'utf-8';
+  minimal.PYTHONUTF8 = '1';
+  minimal.PYTHONDONTWRITEBYTECODE = '1';
+  minimal.MPLBACKEND = 'Agg';
+  return minimal;
+}
+
 export function probePythonRuntime(customPath?: string): Promise<PythonStatusResult> {
   const exe = defaultPythonExecutable(customPath);
   const probeScript = [
@@ -84,7 +135,7 @@ export function probePythonRuntime(customPath?: string): Promise<PythonStatusRes
         encoding: 'utf8',
         windowsHide: true,
         timeout: 8_000,
-        env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+        env: buildMinimalPythonEnv(),
       },
       (err, stdout, stderr) => {
         if (err) {
@@ -201,13 +252,7 @@ export async function runPythonInSandbox(req: PythonExecRequest): Promise<Python
           windowsHide: true,
           timeout: timeoutMs,
           maxBuffer: 4 * 1024 * 1024,
-          env: {
-            ...process.env,
-            PYTHONIOENCODING: 'utf-8',
-            PYTHONUTF8: '1',
-            MPLBACKEND: 'Agg',
-            GEMINI_OFFICE_OUTPUT_DIR: tmpDir,
-          },
+          env: buildMinimalPythonEnv(tmpDir),
         },
         (err, stdout, stderr) => {
           if (err) {
