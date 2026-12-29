@@ -67,6 +67,11 @@ import {
 import type { HostAdapter, HostContextSnapshot, SelectionQuote } from '../core/hostAdapter';
 import { getOfficeDocumentFileName } from '../core/hostAdapter';
 import { TurnLifecycleManager } from '../core/turnManager';
+import {
+  PdfDocumentSessionManager,
+  type PdfReconcileResult,
+  type PdfSessionSnapshot,
+} from '../core/pdfSessionManager';
 import { extractClipboardPaste, inferMimeType } from '../core/clipboardFiles';
 import { MarkdownWithCitations } from './components/MarkdownWithCitations';
 import { ExecutionTracePanel } from './components/ExecutionTracePanel';
@@ -267,8 +272,21 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   } | null>(null);
 
   const turnManagerRef = useRef<TurnLifecycleManager>(new TurnLifecycleManager());
+  const pdfSessionManagerRef = useRef<PdfDocumentSessionManager>(new PdfDocumentSessionManager());
   const seenBubbleEventIdsRef = useRef<Set<string>>(new Set());
   const contextSnapRef = useRef<HostContextSnapshot>(contextSnap);
+  const messagesRef = useRef<UIMessage[]>(messages);
+  const pdfSessionStateRef = useRef<PdfSessionSnapshot>({
+    activeConversationId: null,
+    messages: [],
+    turnCheckpoints: {},
+    pendingQuotes: [],
+    quotesTrayExpanded: false,
+    pendingComments: [],
+    commentsTrayExpanded: false,
+    attachments: [],
+    inputText: '',
+  });
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const messageFeedRef = useRef<HTMLElement | null>(null);
   const isDraggingInFeedRef = useRef(false);
@@ -290,6 +308,13 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   const selectionDebounceRef = useRef<number | null>(null);
   const selectionSyncEpochRef = useRef(0);
   const lastPdfFocusRefreshRef = useRef(0);
+  const lastPdfContextRefreshAtRef = useRef(0);
+  const contextRefreshInFlightRef = useRef<Promise<HostContextSnapshot> | null>(null);
+  const contextRefreshQueuedRef = useRef(false);
+  const contextRefreshPreserveDraftRef = useRef(false);
+  const lastComposerEditAtRef = useRef(0);
+  const suppressComposerEditTrackRef = useRef(false);
+  const sendPendingRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
   const clientIdRef = useRef<string>(
     `tp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
@@ -304,6 +329,19 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       extraAttachments?: AttachmentItem[],
     ) => Promise<void>
   >(async () => {});
+
+  messagesRef.current = messages;
+  pdfSessionStateRef.current = {
+    activeConversationId: activeConversationIdRef.current,
+    messages,
+    turnCheckpoints,
+    pendingQuotes,
+    quotesTrayExpanded,
+    pendingComments,
+    commentsTrayExpanded,
+    attachments,
+    inputText,
+  };
 
   const showToast = useCallback((tone: 'info' | 'error', message: string) => {
     setStatusToast({ tone, message });
@@ -324,27 +362,148 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     };
   }, []);
 
-  const refreshContext = useCallback(async () => {
-    try {
-      const snap = await adapter.getContextSnapshot();
-      contextSnapRef.current = snap;
-      setContextSnap(snap);
-      if (adapter.host === 'pdf' && snap.pdfState?.filePath) {
-        setNeedsPasswordPath((prev) => {
-          if (!prev) return null;
-          const norm = (p: string) => p.trim().replace(/\//g, '\\').toLowerCase();
-          return norm(prev) === norm(snap.pdfState!.filePath!) ? prev : null;
-        });
+  const applyPdfSessionSwitch = useCallback(
+    (res: Extract<PdfReconcileResult, { switched: true }>) => {
+      const next = res.nextSession;
+      activeConversationIdRef.current = next.activeConversationId;
+      messagesRef.current = next.messages;
+      pdfSessionStateRef.current = next;
+
+      setActiveConversationId(next.activeConversationId);
+      setMessages(next.messages);
+      setTurnCheckpoints(next.turnCheckpoints);
+      setPendingComments(next.pendingComments);
+      setCommentsTrayExpanded(next.commentsTrayExpanded);
+      setAttachments(next.attachments);
+      setInputText(next.inputText);
+      setPendingResendConfirm(null);
+      setChatSelectionBubble(null);
+      setImageInsertStatus({});
+      setShowPdfSnapshots(false);
+      setPdfPasswordTarget({ open: false });
+
+      suppressComposerEditTrackRef.current = true;
+      try {
+        if (next.inputText) {
+          composerRef.current?.setText(next.inputText);
+        } else {
+          composerRef.current?.clear();
+        }
+      } finally {
+        suppressComposerEditTrackRef.current = false;
       }
-    } catch (err) {
-      const errSnap = {
-        badge: '未能读取选区',
-        promptContext: err instanceof Error ? err.message : String(err),
-      };
-      contextSnapRef.current = errSnap;
-      setContextSnap(errSnap);
-    }
-  }, [adapter]);
+
+      setPendingQuotes(next.pendingQuotes);
+      setQuotesTrayExpanded(next.quotesTrayExpanded);
+
+      if (
+        typeof document !== 'undefined' &&
+        !document.hidden &&
+        (res.hadPreviousContent || res.restoredHasContent)
+      ) {
+        showToast(
+          'info',
+          res.mode === 'restored'
+            ? `已切换回「${res.displayName}」的当前对话`
+            : `已切换至「${res.displayName}」，已开启新对话`,
+        );
+      }
+    },
+    [showToast],
+  );
+
+  const runContextRefreshOnce = useCallback(
+    async (forcePreserveDraft = false): Promise<HostContextSnapshot> => {
+      const refreshStartedAt = Date.now();
+      try {
+        const snap = await adapter.getContextSnapshot();
+        contextSnapRef.current = snap;
+        setContextSnap(snap);
+        if (adapter.host === 'pdf') {
+          lastPdfContextRefreshAtRef.current = Date.now();
+          if (snap.pdfState?.filePath) {
+            setNeedsPasswordPath((prev) => {
+              if (!prev) return null;
+              const norm = (p: string) => p.trim().replace(/\//g, '\\').toLowerCase();
+              return norm(prev) === norm(snap.pdfState!.filePath!) ? prev : null;
+            });
+          }
+          const preserveComposerDraft =
+            (forcePreserveDraft || lastComposerEditAtRef.current >= refreshStartedAt) &&
+            pdfSessionStateRef.current.inputText.trim().length > 0;
+          const switchRes = pdfSessionManagerRef.current.reconcile(
+            snap.pdfState,
+            pdfSessionStateRef.current,
+            {
+              busy: isStreamingRef.current || undoBusyRef.current,
+              preserveComposerDraft,
+            },
+          );
+          if (switchRes.switched) {
+            applyPdfSessionSwitch(switchRes);
+          }
+        }
+        return snap;
+      } catch (err) {
+        const errSnap: HostContextSnapshot = {
+          badge: '未能读取选区',
+          promptContext: err instanceof Error ? err.message : String(err),
+        };
+        contextSnapRef.current = errSnap;
+        setContextSnap(errSnap);
+        return errSnap;
+      }
+    },
+    [adapter, applyPdfSessionSwitch],
+  );
+
+  const refreshContext = useCallback(
+    async (options?: {
+      force?: boolean;
+      preserveComposerDraft?: boolean;
+    }): Promise<HostContextSnapshot> => {
+      if (adapter.host !== 'pdf') {
+        return runContextRefreshOnce();
+      }
+      if (options?.preserveComposerDraft) {
+        contextRefreshPreserveDraftRef.current = true;
+      }
+      if (contextRefreshInFlightRef.current) {
+        if (options?.force) {
+          contextRefreshQueuedRef.current = true;
+        }
+        const inFlightSnap = await contextRefreshInFlightRef.current;
+        if (contextRefreshInFlightRef.current) {
+          return contextRefreshInFlightRef.current;
+        }
+        return inFlightSnap;
+      }
+
+      const loop = (async () => {
+        const takePreserveDraft = () => {
+          const v = contextRefreshPreserveDraftRef.current;
+          contextRefreshPreserveDraftRef.current = false;
+          return v;
+        };
+        let latest = await runContextRefreshOnce(takePreserveDraft());
+        while (contextRefreshQueuedRef.current) {
+          contextRefreshQueuedRef.current = false;
+          latest = await runContextRefreshOnce(takePreserveDraft());
+        }
+        return latest;
+      })();
+
+      contextRefreshInFlightRef.current = loop;
+      try {
+        return await loop;
+      } finally {
+        if (contextRefreshInFlightRef.current === loop) {
+          contextRefreshInFlightRef.current = null;
+        }
+      }
+    },
+    [adapter.host, runContextRefreshOnce],
+  );
 
   const getCurrentDocId = useCallback((): string | undefined => {
     if (adapter.host === 'pdf') {
@@ -618,6 +777,13 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
   }, [adapter.host, chatSelectionBubble]);
 
   const handleComposerChange = useCallback((payload: RichComposerChangePayload) => {
+    if (!suppressComposerEditTrackRef.current) {
+      lastComposerEditAtRef.current = Date.now();
+    }
+    pdfSessionStateRef.current = {
+      ...pdfSessionStateRef.current,
+      inputText: payload.plainText,
+    };
     setInputText(payload.plainText);
     const keepIds = new Set(payload.quoteIds);
     setPendingQuotes((prev) => {
@@ -700,15 +866,23 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       void refreshWorkspace();
       if (adapter.host === 'pdf') {
         const now = Date.now();
-        if (now - lastPdfFocusRefreshRef.current >= 800) {
+        if (now - lastPdfFocusRefreshRef.current >= 200) {
           lastPdfFocusRefreshRef.current = now;
-          void refreshContext();
+          void refreshContext({ force: true });
         }
       }
     };
+    const handleVisibilitySync = () => {
+      if (adapter.host === 'pdf' && document.visibilityState === 'visible') {
+        lastPdfFocusRefreshRef.current = Date.now();
+        void refreshContext({ force: true });
+      }
+    };
     window.addEventListener('focus', handleFocusSync);
+    document.addEventListener('visibilitychange', handleVisibilitySync);
     return () => {
       window.removeEventListener('focus', handleFocusSync);
+      document.removeEventListener('visibilitychange', handleVisibilitySync);
       unsubscribeSelection?.();
       if (selectionDebounceRef.current !== null) {
         window.clearTimeout(selectionDebounceRef.current);
@@ -849,12 +1023,15 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
           if (oldest) seenBubbleEventIdsRef.current.delete(oldest);
         }
       }
-      const curDocId = getCurrentDocId();
-      const normDoc = (d: string) => d.trim().replace(/\//g, '\\').toLowerCase();
-      const docMismatch = Boolean(
-        ev.targetDocId && curDocId && normDoc(ev.targetDocId) !== normDoc(curDocId),
-      );
       void (async () => {
+        if (adapter.host === 'pdf') {
+          await refreshContext({ force: true });
+        }
+        const curDocId = getCurrentDocId();
+        const normDoc = (d: string) => d.trim().replace(/\//g, '\\').toLowerCase();
+        const docMismatch = Boolean(
+          ev.targetDocId && curDocId && normDoc(ev.targetDocId) !== normDoc(curDocId),
+        );
         let resolvedQuote: SelectionQuote | null = ev.selection?.text
           ? {
               source: ev.selection.source || `${adapter.host}:selection`,
@@ -979,11 +1156,17 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
         }
         syncLiveSelection('probe', probe.gestureId);
       },
+      onPdfContextChanged:
+        adapter.host === 'pdf'
+          ? () => {
+              void refreshContext({ force: true });
+            }
+          : undefined,
     },
     );
 
     return () => unsubscribe();
-  }, [adapter, appendPendingQuote, getCurrentDocId, showToast, syncLiveSelection]);
+  }, [adapter, appendPendingQuote, getCurrentDocId, refreshContext, showToast, syncLiveSelection]);
 
   const activeProvider = useMemo(() => {
     if (!config) return undefined;
@@ -1413,6 +1596,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
 
     const initialTurnMessages = [...nextHistory, assistantMsg];
     turnManagerRef.current.registerConversationMessages(convId, initialTurnMessages);
+    messagesRef.current = initialTurnMessages;
     setMessages(initialTurnMessages);
     setShowSkillsMenu(false);
     isStreamingRef.current = true;
@@ -1430,9 +1614,11 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       );
       const snapshot = finalAssistantMsg;
       turnManagerRef.current.patchConversationMessage(convId, snapshot, initialTurnMessages);
-      setMessages((prev) =>
-        prev.map((m) => (m.id === assistantId ? snapshot : m)),
-      );
+      setMessages((prev) => {
+        const next = prev.map((m) => (m.id === assistantId ? snapshot : m));
+        messagesRef.current = next;
+        return next;
+      });
     };
 
     const onAbortNotify = () => {
@@ -1518,15 +1704,23 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       if (stoppedWithInFlightWrite) {
         setStoppingInFlightCount((c) => Math.max(0, c - 1));
       }
-      // Refresh host snapshot on demand (only when a mutation happened or for PDF live state)
-      if (turnAppliedMutation || adapter.host === 'pdf') {
-        void refreshContext();
-      }
       const patched = turnManagerRef.current.patchConversationMessage(
         convId,
         finalAssistantMsg,
         initialTurnMessages,
       );
+      if (wasStillActive) {
+        messagesRef.current = patched.messages;
+        pdfSessionStateRef.current = {
+          ...pdfSessionStateRef.current,
+          activeConversationId: activeConversationIdRef.current,
+          messages: patched.messages,
+        };
+      }
+      // Refresh host snapshot on demand (only when a mutation happened or for PDF live state)
+      if (turnAppliedMutation || adapter.host === 'pdf') {
+        void refreshContext();
+      }
       void saveConversation(convId, {
         host: adapter.host,
         model: modelUsed,
@@ -1547,15 +1741,40 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     overrideQuote?: SelectionQuote,
     extraAttachments?: AttachmentItem[],
   ) => {
+    if (isStreamingRef.current || sendPendingRef.current) {
+      return;
+    }
+
     const isManualComposerSend = overrideText === undefined;
+    const text = (overrideText ?? inputText).trim();
+    if (adapter.host === 'pdf') {
+      sendPendingRef.current = true;
+      try {
+        if (contextRefreshInFlightRef.current) {
+          await contextRefreshInFlightRef.current;
+        } else if (Date.now() - lastPdfContextRefreshAtRef.current > 1500) {
+          await refreshContext({ force: true, preserveComposerDraft: isManualComposerSend });
+        }
+      } finally {
+        sendPendingRef.current = false;
+      }
+      if (isStreamingRef.current) {
+        return;
+      }
+    }
+
+    const latestPendingComments = pdfSessionStateRef.current.pendingComments;
+    const latestPendingQuotes = pdfSessionStateRef.current.pendingQuotes;
+    const latestAttachments = pdfSessionStateRef.current.attachments;
+    const latestMessages = messagesRef.current;
+
     const committedComments = isManualComposerSend
-      ? (flushCommentEditRef.current ? flushCommentEditRef.current() : pendingComments)
+      ? (flushCommentEditRef.current ? flushCommentEditRef.current() : latestPendingComments)
       : [];
     const liveSegments = isManualComposerSend ? composerRef.current?.getSegments() || [] : [];
     const hasInlineQuotes = isManualComposerSend && liveSegments.some((s) => s.type === 'quote');
-    const text = (overrideText ?? inputText).trim();
     const attachmentsToSend: AttachmentItem[] = isManualComposerSend
-      ? [...attachments, ...(extraAttachments || [])]
+      ? [...latestAttachments, ...(extraAttachments || [])]
       : [...(extraAttachments || [])];
     if (
       (!text && !hasInlineQuotes && attachmentsToSend.length === 0 && committedComments.length === 0) ||
@@ -1593,8 +1812,8 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             createdAt: Date.now(),
           },
         ]
-      : pendingQuotes.length > 0
-        ? pendingQuotes.map((q) => ({ ...q }))
+      : latestPendingQuotes.length > 0
+        ? latestPendingQuotes.map((q) => ({ ...q }))
         : undefined;
     const commentsToSend =
       committedComments.length > 0 ? committedComments.map((c) => ({ ...c })) : undefined;
@@ -1610,10 +1829,15 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       createdAt: Date.now(),
     };
 
-    const nextHistory = [...messages, userMsg];
+    const nextHistory = [...latestMessages, userMsg];
     if (isManualComposerSend) {
       setInputText('');
-      composerRef.current?.clear();
+      suppressComposerEditTrackRef.current = true;
+      try {
+        composerRef.current?.clear();
+      } finally {
+        suppressComposerEditTrackRef.current = false;
+      }
       setAttachments([]);
     }
     if (quotesToSend && !overrideQuote) {
@@ -1890,8 +2114,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       if (picked.ok && !picked.canceled && picked.path) {
         const pinned = await pinPdfApi(picked.path);
         if (pinned.ok) {
-          const snap = await adapter.getContextSnapshot();
-          setContextSnap(snap);
+          const snap = await refreshContext({ force: true });
           if (snap.pdfState?.needsPassword) {
             setPdfPasswordTarget({
               open: true,
@@ -1910,7 +2133,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     setPdfPinBusy(true);
     try {
       await pinPdfApi(null);
-      await refreshContext();
+      await refreshContext({ force: true });
     } finally {
       setPdfPinBusy(false);
     }
@@ -1956,13 +2179,20 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             type="button"
             onClick={() => {
               if (isStreaming) handleStop();
+              pdfSessionManagerRef.current.resetCurrentSession();
               activeConversationIdRef.current = null;
+              messagesRef.current = [];
               setActiveConversationId(null);
               setMessages([]);
               setTurnCheckpoints({});
               setPendingQuotes([]);
               setQuotesTrayExpanded(false);
-              composerRef.current?.clear();
+              suppressComposerEditTrackRef.current = true;
+              try {
+                composerRef.current?.clear();
+              } finally {
+                suppressComposerEditTrackRef.current = false;
+              }
               void refreshContext();
             }}
             title="开启新对话"
@@ -3159,7 +3389,9 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
               try {
                 const rec = await getConversation(id);
                 if (isStreaming) handleStop();
+                pdfSessionManagerRef.current.resetCurrentSession();
                 activeConversationIdRef.current = rec.id;
+                messagesRef.current = rec.messages;
                 setActiveConversationId(rec.id);
                 setMessages(rec.messages);
                 setTurnCheckpoints({});
@@ -3171,8 +3403,10 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
             onDelete={async (id) => {
               try {
                 await deleteConversation(id);
+                pdfSessionManagerRef.current.pruneDeletedConversations([id]);
                 if (activeConversationIdRef.current === id) {
                   activeConversationIdRef.current = null;
+                  messagesRef.current = [];
                   setActiveConversationId(null);
                   setMessages([]);
                 }
@@ -3185,11 +3419,13 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
               if (ids.length === 0) return;
               try {
                 const result = await deleteConversations(ids);
+                pdfSessionManagerRef.current.pruneDeletedConversations(result.deletedIds);
                 if (
                   activeConversationIdRef.current &&
                   result.deletedIds.includes(activeConversationIdRef.current)
                 ) {
                   activeConversationIdRef.current = null;
+                  messagesRef.current = [];
                   setActiveConversationId(null);
                   setMessages([]);
                 }

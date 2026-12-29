@@ -8,6 +8,7 @@ import type {
   GroundingSource,
   ModelInfo,
   OfficeHostType,
+  PdfContextChangedEvent,
   PptBuildRequest,
   PptThemeInfo,
   ProviderKind,
@@ -1024,6 +1025,7 @@ export function subscribeBubbleActions(
     clientId?: string;
     docId?: string;
     onSelectionProbe?: (event: SelectionProbeEvent) => void;
+    onPdfContextChanged?: (event: PdfContextChangedEvent) => void;
   },
 ): () => void {
   if (typeof EventSource === 'undefined') {
@@ -1067,6 +1069,18 @@ export function subscribeBubbleActions(
         }
       });
     }
+    if (options?.onPdfContextChanged) {
+      const onPdfChanged = options.onPdfContextChanged;
+      es.addEventListener('pdf_context_changed', (raw) => {
+        try {
+          const msg = raw as MessageEvent<string>;
+          const parsed = JSON.parse(msg.data) as PdfContextChangedEvent;
+          onPdfChanged(parsed);
+        } catch {
+          // ignore malformed context hint payloads
+        }
+      });
+    }
   } catch {
     return () => {};
   }
@@ -1100,6 +1114,7 @@ export interface PdfActiveDocResponse {
   currentPage?: number;
   dirty?: boolean;
   openDocCount?: number;
+  openFileNames?: string[];
   error?: string;
 }
 
@@ -1221,6 +1236,8 @@ export const readPdfAnnotationsApi = (payload: {
   startPage?: number;
   endPage?: number;
   author?: string;
+  offset?: number;
+  limit?: number;
 }) => postPdfJson('/api/pdf/annotations/read', payload);
 
 export const addPdfAnnotationsApi = (payload: {
@@ -1247,6 +1264,8 @@ export const deletePdfAnnotationsApi = (payload: {
   annotIds?: string[];
   page?: number;
   author?: string;
+  scope?: 'ids' | 'author' | 'page';
+  deleteAllOnPage?: boolean;
   expectedDocVersion?: string;
 }) => postPdfJson('/api/pdf/annotations/delete', payload);
 

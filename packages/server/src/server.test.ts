@@ -794,16 +794,54 @@ test('POST /api/ppt/extract-shape-image extracts embedded image by shapeId and n
   assert.equal(res1.image!.crop?.left, 0.1);
   assert.equal(res1.image!.crop?.right, 0.2);
 
-  // Nested picture inside group matched by name fallback
-  const res2 = (await (
+  // Issue 22: stale shapeId must NOT silently fall back to shapeName
+  const resStale = (await (
     await app.request('/api/ppt/extract-shape-image', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ base64Pptx, slideIndex: 1, shapeId: '999', shapeName: 'Nested Pic' }),
     })
   ).json()) as { ok: boolean; image: { dataBase64: string } | null };
+  assert.equal(resStale.ok, true);
+  assert.equal(resStale.image, null);
+
+  // Nested picture inside group matched cleanly when only unique shapeName is supplied
+  const res2 = (await (
+    await app.request('/api/ppt/extract-shape-image', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ base64Pptx, slideIndex: 1, shapeName: 'Nested Pic' }),
+    })
+  ).json()) as {
+    ok: boolean;
+    image: { dataBase64: string; shapeId?: string; shapeName?: string; matchedBy?: string } | null;
+  };
   assert.equal(res2.ok, true);
   assert.equal(res2.image?.dataBase64, png1x1);
+  assert.equal(res2.image?.shapeId, '21');
+  assert.equal(res2.image?.shapeName, 'Nested Pic');
+  assert.equal(res2.image?.matchedBy, 'name');
+
+  // Issue 22: duplicate shapeName without shapeId must be rejected as ambiguous
+  zip.file(
+    'ppt/slides/slide7.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:cSld>
+    <p:spTree>
+      <p:pic><p:nvPicPr><p:cNvPr id="9" name="DupPic"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rIdImg1"/></p:blipFill></p:pic>
+      <p:pic><p:nvPicPr><p:cNvPr id="10" name="DupPic"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rIdImg1"/></p:blipFill></p:pic>
+    </p:spTree>
+  </p:cSld>
+</p:sld>`,
+  );
+  const dupPptx = await zip.generateAsync({ type: 'base64' });
+  const resDup = await app.request('/api/ppt/extract-shape-image', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ base64Pptx: dupPptx, slideIndex: 1, shapeName: 'DupPic' }),
+  });
+  assert.equal(resDup.status, 400);
 });
 
 test('computeNextCropState locks picture center and scale across symmetric, asymmetric, and chained crops', () => {
@@ -1021,6 +1059,39 @@ test('POST /api/office/extract-visual-image extracts images from DOCX and XLSX p
   ).json()) as { ok: boolean; image: { dataBase64: string } | null };
   assert.equal(xlDefaultNsPic.ok, true);
   assert.equal(xlDefaultNsPic.image?.dataBase64, png1x1);
+
+  // Issue 12: specifying a nonexistent Excel sheetName must fail instead of falling back to another sheet
+  const xlMissingSheet = await app.request('/api/office/extract-visual-image', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      host: 'excel',
+      base64File: base64OpenpyxlXlsx,
+      sheetName: 'missing_QA',
+      shapeId: '1',
+    }),
+  });
+  assert.equal(xlMissingSheet.status, 400);
+  const xlMissingJson = (await xlMissingSheet.json()) as { ok: boolean; error?: string };
+  assert.equal(xlMissingJson.ok, false);
+  assert.match(xlMissingJson.error || '', /missing_QA/);
+
+  // Stale shapeId on an existing Excel sheet must NOT fall back to shapeName
+  const xlStaleId = (await (
+    await app.request('/api/office/extract-visual-image', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        host: 'excel',
+        base64File: base64OpenpyxlXlsx,
+        sheetName: 'Sheet1',
+        shapeId: '999',
+        shapeName: 'Image 1',
+      }),
+    })
+  ).json()) as { ok: boolean; image: unknown };
+  assert.equal(xlStaleId.ok, true);
+  assert.equal(xlStaleId.image, null);
 });
 
 test('POST /api/office COM routes enforce same-origin and validate host/crop parameters', async () => {

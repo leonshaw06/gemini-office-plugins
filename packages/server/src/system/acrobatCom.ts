@@ -17,6 +17,7 @@ export interface AcrobatActiveDocResult {
   currentPage?: number;
   dirty?: boolean;
   openDocCount?: number;
+  openFileNames?: string[];
   error?: string;
 }
 
@@ -433,7 +434,7 @@ export async function getActiveAcrobatDoc(): Promise<AcrobatActiveDocResult> {
 
   const script = `${PS_COMMON_HELPERS}
 if (-not (Test-AcrobatHasVisibleWindow)) {
-  Write-Output (@{ ok = $true; acrobatRunning = $false; hasActiveDoc = $false } | ConvertTo-Json -Compress)
+  Write-Output (@{ ok = $true; acrobatRunning = $false; hasActiveDoc = $false; openDocCount = 0; openFileNames = @() } | ConvertTo-Json -Compress)
   exit 0
 }
 $acroApp = $null
@@ -445,9 +446,31 @@ try {
   $acroApp = New-Object -ComObject AcroExch.App
   $openCount = 0
   try { $openCount = [int]$acroApp.GetNumAVDocs() } catch { $openCount = 0 }
+  $openFileNames = New-Object System.Collections.Generic.List[string]
+  for ($oi = 0; $oi -lt $openCount; $oi++) {
+    $oav = $null
+    $opd = $null
+    try {
+      $oav = $acroApp.GetAVDoc($oi)
+      if ($null -ne $oav) {
+        $ofn = ''
+        try {
+          $opd = $oav.GetPDDoc()
+          if ($null -ne $opd) { $ofn = ([string]$opd.GetFileName()).Trim() }
+        } catch {}
+        if (-not $ofn) {
+          try { $ofn = ([string]$oav.GetTitle()).Trim() } catch {}
+        }
+        if ($ofn) { $openFileNames.Add($ofn) }
+      }
+    } catch {} finally {
+      Release-ComObj $opd
+      Release-ComObj $oav
+    }
+  }
   $av = Resolve-ActiveOrVisibleAvDoc $acroApp
   if ($null -eq $av) {
-    Write-Output (@{ ok = $true; acrobatRunning = $true; hasActiveDoc = $false; openDocCount = $openCount } | ConvertTo-Json -Compress)
+    Write-Output (@{ ok = $true; acrobatRunning = $true; hasActiveDoc = $false; openDocCount = $openCount; openFileNames = @($openFileNames.ToArray()) } | ConvertTo-Json -Compress)
     exit 0
   }
   $pd = $av.GetPDDoc()
@@ -499,6 +522,7 @@ try {
     currentPage = ($currentPage0 + 1)
     dirty = $dirty
     openDocCount = $openCount
+    openFileNames = @($openFileNames.ToArray())
   } | ConvertTo-Json -Compress)
 } catch {
   Write-Output (@{
@@ -529,6 +553,18 @@ try {
   const data = res.data;
   if (data.filePath) {
     data.filePath = acrobatDiPathToWindowsPath(data.filePath);
+  }
+  const rawNames = (data as unknown as { openFileNames?: unknown }).openFileNames;
+  if (Array.isArray(rawNames)) {
+    data.openFileNames = rawNames
+      .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      .map((item) => item.trim());
+  } else if (typeof rawNames === 'string' && rawNames.trim().length > 0) {
+    data.openFileNames = [rawNames.trim()];
+  } else if (data.openDocCount === 0) {
+    data.openFileNames = [];
+  } else {
+    delete data.openFileNames;
   }
   return data;
 }
@@ -1178,7 +1214,14 @@ interface PendingReopenEntry {
   registeredAt: number;
 }
 
+interface InFlightReloadEntry {
+  filePath: string;
+  closedState: AcrobatReloadCloseResult;
+  registeredAt: number;
+}
+
 const pendingReopens = new Map<string, PendingReopenEntry>();
+const inFlightReloads = new Map<string, InFlightReloadEntry>();
 
 let customReloadHooksActive = false;
 
@@ -1318,12 +1361,21 @@ async function flushOnePendingReopen(key: string): Promise<AcrobatReloadOpenResu
   pendingReopens.delete(key);
   clearTimeout(entry.timer);
   const targetPath = entry.closedState.filePath || entry.filePath;
-  return reloadHooks.reopen(
-    targetPath,
-    entry.closedState.savedPage || 0,
-    entry.closedState.savedZoomType,
-    entry.closedState.savedZoom,
-  );
+  inFlightReloads.set(key, {
+    filePath: targetPath,
+    closedState: entry.closedState,
+    registeredAt: Date.now(),
+  });
+  try {
+    return await reloadHooks.reopen(
+      targetPath,
+      entry.closedState.savedPage || 0,
+      entry.closedState.savedZoomType,
+      entry.closedState.savedZoom,
+    );
+  } finally {
+    inFlightReloads.delete(key);
+  }
 }
 
 export async function flushPendingReopens(filePath?: string): Promise<void> {
@@ -1350,8 +1402,14 @@ export function getMostRecentPendingReopen(): {
   filePath: string;
   closedState: AcrobatReloadCloseResult;
 } | null {
-  let latest: PendingReopenEntry | null = null;
+  let latest: { filePath: string; closedState: AcrobatReloadCloseResult; registeredAt: number } | null =
+    null;
   for (const entry of pendingReopens.values()) {
+    if (!latest || entry.registeredAt > latest.registeredAt) {
+      latest = entry;
+    }
+  }
+  for (const entry of inFlightReloads.values()) {
     if (!latest || entry.registeredAt > latest.registeredAt) {
       latest = entry;
     }
@@ -1379,6 +1437,12 @@ export async function withAcrobatReloadUnlocked<T extends object>(
   let docClosedByUs = false;
   const existingPending = pendingReopens.get(key);
 
+  inFlightReloads.set(key, {
+    filePath,
+    closedState: existingPending?.closedState ?? { ok: true, wasOpen: true, filePath },
+    registeredAt: Date.now(),
+  });
+
   try {
     if (existingPending) {
       clearTimeout(existingPending.timer);
@@ -1388,14 +1452,22 @@ export async function withAcrobatReloadUnlocked<T extends object>(
     } else {
       closedState = await reloadHooks.saveAndClose(filePath);
       if (!closedState.ok) {
+        inFlightReloads.delete(key);
         throw new Error(closedState.error || '无法安全保存或关闭 Acrobat 中打开的文档');
       }
       if (closedState.wasOpen) {
         docClosedByUs = true;
+        inFlightReloads.set(key, {
+          filePath: closedState.filePath || filePath,
+          closedState,
+          registeredAt: Date.now(),
+        });
         const writable = await waitForFileWritable(filePath, 4500);
         if (!writable) {
           throw new Error('目标 PDF 文件处于只读或被其他程序占用状态，无法安全写入。');
         }
+      } else {
+        inFlightReloads.delete(key);
       }
     }
 
@@ -1423,6 +1495,7 @@ export async function withAcrobatReloadUnlocked<T extends object>(
           timer,
           registeredAt: Date.now(),
         });
+        inFlightReloads.delete(key);
         reloaded = true;
         reopenScheduled = true;
       } else {
@@ -1459,6 +1532,8 @@ export async function withAcrobatReloadUnlocked<T extends object>(
       }
     }
     throw err;
+  } finally {
+    inFlightReloads.delete(key);
   }
 }
 

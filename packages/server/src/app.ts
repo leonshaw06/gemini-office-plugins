@@ -9,6 +9,7 @@ import type {
   BubbleActionType,
   ChatStreamRequest,
   OfficeHostType,
+  PdfContextChangedEvent,
   PptBuildRequest,
   SelectionBoundsPt,
   SelectionKind,
@@ -125,6 +126,8 @@ const MIME_TYPES: Record<string, string> = {
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
   '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
   '.map': 'application/json',
 };
 
@@ -151,6 +154,7 @@ let lastPdfExtract: {
     docId?: string;
     sendAction: (ev: BubbleActionEvent) => void;
     sendProbe: (ev: SelectionProbeEvent) => void;
+    sendPdfContextChanged: (ev: PdfContextChangedEvent) => void;
   }
 
   const bubbleClients = new Set<BubbleClient>();
@@ -201,6 +205,20 @@ let lastPdfExtract: {
         // ignore broken subscriber
       }
     }
+  };
+
+  const broadcastPdfContextChanged = (payload: PdfContextChangedEvent): number => {
+    const pdfClients = getHostClients('pdf');
+    let delivered = 0;
+    for (const client of pdfClients) {
+      try {
+        client.sendPdfContextChanged(payload);
+        delivered += 1;
+      } catch {
+        // ignore broken subscriber
+      }
+    }
+    return delivered;
   };
 
   const deliverBubbleAction = (
@@ -305,6 +323,7 @@ let lastPdfExtract: {
     '/api/word/format-table-com',
     '/api/pdf/status',
     '/api/pdf/active',
+    '/api/pdf/context-hint',
     '/api/pdf/navigate',
     '/api/pdf/outline',
     '/api/pdf/read-pages',
@@ -1303,6 +1322,18 @@ let lastPdfExtract: {
               cancelSleep?.();
             });
         },
+        sendPdfContextChanged: (ev: PdfContextChangedEvent) => {
+          if (closed) return;
+          void stream
+            .writeSSE({
+              event: 'pdf_context_changed',
+              data: JSON.stringify(ev),
+            })
+            .catch(() => {
+              closed = true;
+              cancelSleep?.();
+            });
+        },
       };
       bubbleClients.add(client);
       if (clientHost && clientId && !lastActiveClientByHost.has(clientHost)) {
@@ -2284,6 +2315,27 @@ let lastPdfExtract: {
     return c.json(active, active.ok ? 200 : 500);
   });
 
+  app.post('/api/pdf/context-hint', async (c) => {
+    const denied = checkPdfLocalOrigin(c);
+    if (denied) return c.json({ ok: false, error: denied }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      reason?: unknown;
+      windowTitle?: unknown;
+    };
+    const reason =
+      typeof body.reason === 'string' && body.reason.trim()
+        ? body.reason.trim().slice(0, 64)
+        : 'unknown';
+    const windowTitle =
+      typeof body.windowTitle === 'string' ? body.windowTitle.trim().slice(0, 260) : undefined;
+    const deliveredCount = broadcastPdfContextChanged({
+      reason,
+      windowTitle,
+      ts: Date.now(),
+    });
+    return c.json({ ok: true, deliveredCount });
+  });
+
   app.post('/api/system/pick-pdf-file', async (c) => {
     const denied = checkPdfLocalOrigin(c);
     if (denied) return c.json({ ok: false, error: denied }, 403);
@@ -2450,15 +2502,24 @@ let lastPdfExtract: {
     if (denied) return c.json({ ok: false, error: denied }, 403);
     const body = (await c.req.json().catch(() => ({}))) as {
       filePath?: string;
-      startPage?: number;
-      endPage?: number;
-      includeBlocks?: boolean;
+      startPage?: unknown;
+      endPage?: unknown;
+      includeBlocks?: unknown;
     };
+    if (body.startPage !== undefined && (typeof body.startPage !== 'number' || !Number.isSafeInteger(body.startPage) || body.startPage < 1)) {
+      return c.json({ ok: false, error: `无效的起始页码 startPage=${String(body.startPage)}` }, 400);
+    }
+    if (body.endPage !== undefined && (typeof body.endPage !== 'number' || !Number.isSafeInteger(body.endPage) || body.endPage < 1)) {
+      return c.json({ ok: false, error: `无效的结束页码 endPage=${String(body.endPage)}` }, 400);
+    }
+    if (body.includeBlocks !== undefined && typeof body.includeBlocks !== 'boolean') {
+      return c.json({ ok: false, error: 'includeBlocks 必须为布尔值' }, 400);
+    }
     const res = await readPdfPages({
       filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
       startPage: typeof body.startPage === 'number' ? body.startPage : undefined,
       endPage: typeof body.endPage === 'number' ? body.endPage : undefined,
-      includeBlocks: Boolean(body.includeBlocks),
+      includeBlocks: body.includeBlocks === true,
     });
     return c.json(res, res.ok ? 200 : 400);
   });
@@ -2534,15 +2595,31 @@ let lastPdfExtract: {
     if (denied) return c.json({ ok: false, error: denied }, 403);
     const body = (await c.req.json().catch(() => ({}))) as {
       filePath?: string;
-      startPage?: number;
-      endPage?: number;
+      startPage?: unknown;
+      endPage?: unknown;
       author?: string;
+      offset?: unknown;
+      limit?: unknown;
     };
+    if (body.startPage !== undefined && (typeof body.startPage !== 'number' || !Number.isSafeInteger(body.startPage) || body.startPage < 1)) {
+      return c.json({ ok: false, error: `无效的起始页码 startPage=${String(body.startPage)}` }, 400);
+    }
+    if (body.endPage !== undefined && (typeof body.endPage !== 'number' || !Number.isSafeInteger(body.endPage) || body.endPage < 1)) {
+      return c.json({ ok: false, error: `无效的结束页码 endPage=${String(body.endPage)}` }, 400);
+    }
+    if (body.offset !== undefined && (typeof body.offset !== 'number' || !Number.isSafeInteger(body.offset) || body.offset < 0)) {
+      return c.json({ ok: false, error: `无效的分页偏移 offset=${String(body.offset)}` }, 400);
+    }
+    if (body.limit !== undefined && (typeof body.limit !== 'number' || !Number.isSafeInteger(body.limit) || body.limit < 1 || body.limit > 500)) {
+      return c.json({ ok: false, error: `无效的分页大小 limit=${String(body.limit)}（须为 1–500 的整数）` }, 400);
+    }
     const res = await readPdfAnnotations({
       filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
       startPage: typeof body.startPage === 'number' ? body.startPage : undefined,
       endPage: typeof body.endPage === 'number' ? body.endPage : undefined,
       author: typeof body.author === 'string' ? body.author : undefined,
+      offset: typeof body.offset === 'number' ? body.offset : undefined,
+      limit: typeof body.limit === 'number' ? body.limit : undefined,
     });
     return c.json(res, res.ok ? 200 : 400);
   });
@@ -2558,6 +2635,18 @@ let lastPdfExtract: {
     };
     if (!Array.isArray(body.annotations) || body.annotations.length === 0) {
       return c.json({ ok: false, error: 'annotations 必须是非空数组' }, 400);
+    }
+    for (let i = 0; i < body.annotations.length; i += 1) {
+      const item = body.annotations[i] as unknown as Record<string, unknown> | null;
+      if (!item || typeof item !== 'object') {
+        return c.json({ ok: false, error: `annotations[${i}] 必须是对象` }, 400);
+      }
+      if (typeof item.page !== 'number' || !Number.isSafeInteger(item.page) || item.page < 1) {
+        return c.json({ ok: false, error: `annotations[${i}].page=${String(item.page)} 必须为 >= 1 的整数` }, 400);
+      }
+      if (item.occurrence !== undefined && (typeof item.occurrence !== 'number' || !Number.isSafeInteger(item.occurrence) || item.occurrence < 0)) {
+        return c.json({ ok: false, error: `annotations[${i}].occurrence=${String(item.occurrence)} 必须为 >= 0 的整数` }, 400);
+      }
     }
     try {
       const res = await addPdfAnnotations({
@@ -2579,17 +2668,49 @@ let lastPdfExtract: {
     if (denied) return c.json({ ok: false, error: denied }, 403);
     const body = (await c.req.json().catch(() => ({}))) as {
       filePath?: string;
-      annotIds?: string[];
-      page?: number;
+      annotIds?: unknown;
+      page?: unknown;
       author?: string;
+      scope?: unknown;
+      deleteAllOnPage?: unknown;
       expectedDocVersion?: string;
     };
+    if (body.annotIds !== undefined) {
+      if (!Array.isArray(body.annotIds) || body.annotIds.length === 0) {
+        return c.json(
+          { ok: false, deletedCount: 0, deletedIds: [], error: 'annotIds 必须为非空字符串数组（不可为空数组）' },
+          400,
+        );
+      }
+      if (body.annotIds.some((id) => typeof id !== 'string' || !id.trim())) {
+        return c.json(
+          { ok: false, deletedCount: 0, deletedIds: [], error: 'annotIds 包含空白或非法批注 ID，已整批拒绝' },
+          400,
+        );
+      }
+    }
+    if (body.page !== undefined) {
+      if (typeof body.page !== 'number' || !Number.isSafeInteger(body.page) || body.page < 1) {
+        return c.json(
+          { ok: false, deletedCount: 0, deletedIds: [], error: `无效的页码 page=${String(body.page)}（必须为 >= 1 的整数）` },
+          400,
+        );
+      }
+    }
+    if (body.deleteAllOnPage !== undefined && typeof body.deleteAllOnPage !== 'boolean') {
+      return c.json({ ok: false, deletedCount: 0, deletedIds: [], error: 'deleteAllOnPage 必须为布尔值' }, 400);
+    }
+    if (body.scope !== undefined && (typeof body.scope !== 'string' || !['ids', 'author', 'page'].includes(body.scope))) {
+      return c.json({ ok: false, deletedCount: 0, deletedIds: [], error: 'scope 仅支持 ids / author / page' }, 400);
+    }
     try {
       const res = await deletePdfAnnotations({
         filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
-        annotIds: Array.isArray(body.annotIds) ? body.annotIds.map(String) : undefined,
-        page: typeof body.page === 'number' ? body.page : undefined,
+        annotIds: body.annotIds,
+        page: body.page,
         author: typeof body.author === 'string' ? body.author : undefined,
+        scope: typeof body.scope === 'string' ? (body.scope as 'ids' | 'author' | 'page') : undefined,
+        deleteAllOnPage: typeof body.deleteAllOnPage === 'boolean' ? body.deleteAllOnPage : undefined,
         expectedDocVersion:
           typeof body.expectedDocVersion === 'string' ? body.expectedDocVersion : undefined,
       });
@@ -2740,14 +2861,14 @@ let lastPdfExtract: {
       const res = await managePdfPages({
         filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
         action: body.action,
-        pages: Array.isArray(body.pages) ? body.pages.map(Number) : undefined,
-        angle: typeof body.angle === 'number' ? body.angle : undefined,
+        pages: body.pages as number[] | undefined,
+        angle: body.angle,
         outputPath: typeof body.outputPath === 'string' ? body.outputPath : undefined,
-        afterPage: typeof body.afterPage === 'number' ? body.afterPage : undefined,
-        count: typeof body.count === 'number' ? body.count : undefined,
-        newOrder: Array.isArray(body.newOrder) ? body.newOrder.map(Number) : undefined,
+        afterPage: body.afterPage,
+        count: body.count,
+        newOrder: body.newOrder as number[] | undefined,
         sourcePath: typeof body.sourcePath === 'string' ? body.sourcePath : undefined,
-        sourcePages: Array.isArray(body.sourcePages) ? body.sourcePages.map(Number) : undefined,
+        sourcePages: body.sourcePages as number[] | undefined,
         ranges: Array.isArray(body.ranges) ? body.ranges : undefined,
         outputDir: typeof body.outputDir === 'string' ? body.outputDir : undefined,
         margins: body.margins && typeof body.margins === 'object' ? body.margins : undefined,

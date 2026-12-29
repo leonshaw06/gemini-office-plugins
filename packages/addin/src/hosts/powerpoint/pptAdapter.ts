@@ -131,17 +131,74 @@ interface PptFontPatchSnapshot {
   fontColor?: string | null;
 }
 
+type PptFontFieldName = 'name' | 'size' | 'bold' | 'italic' | 'color';
+
+function getCurrentPptDocIdentity(): string | undefined {
+  try {
+    const rawUrl = Office?.context?.document?.url;
+    if (typeof rawUrl === 'string' && rawUrl.trim()) {
+      return rawUrl.trim().replace(/\//g, '\\').toLowerCase();
+    }
+  } catch {
+    // ignore outside Office
+  }
+  const name = getOfficeDocumentFileName();
+  return name ? name.trim().toLowerCase() : undefined;
+}
+
+function normalizePptTextForCompare(val: unknown): string {
+  return String(val ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
+function normalizePptColorForCompare(val: unknown): string {
+  return typeof val === 'string' ? val.trim().replace(/^#/, '').toUpperCase() : '';
+}
+
+function valuesDifferForPptFontField(
+  field: PptFontFieldName,
+  expected: unknown,
+  actual: unknown,
+): boolean {
+  if (field === 'color') {
+    return normalizePptColorForCompare(expected) !== normalizePptColorForCompare(actual);
+  }
+  if (field === 'name') {
+    const a = typeof expected === 'string' ? expected.trim() : '';
+    const b = typeof actual === 'string' ? actual.trim() : '';
+    return a !== b;
+  }
+  if (field === 'size') {
+    const a = typeof expected === 'number' && Number.isFinite(expected) ? expected : null;
+    const b = typeof actual === 'number' && Number.isFinite(actual) ? actual : null;
+    if (a === null && b === null) return false;
+    if (a === null || b === null) return true;
+    return Math.abs(a - b) > 0.05;
+  }
+  // bold / italic
+  const a = typeof expected === 'boolean' ? expected : null;
+  const b = typeof actual === 'boolean' ? actual : null;
+  return a !== b;
+}
+
 type PptUndoSnapshot = (
   | {
       kind: 'text';
       slideId: string;
       shapeId: string;
+      shapeName?: string;
       previousText: string;
+      writtenText?: string;
+      changedFontFields?: PptFontFieldName[];
       previousFontName?: string | null;
       previousFontSize?: number | null;
       previousBold?: boolean | null;
       previousItalic?: boolean | null;
       previousFontColor?: string | null;
+      writtenFontName?: string | null;
+      writtenFontSize?: number | null;
+      writtenBold?: boolean | null;
+      writtenItalic?: boolean | null;
+      writtenFontColor?: string | null;
       label: string;
     }
   | {
@@ -1506,7 +1563,7 @@ export class PowerPointHostAdapter implements HostAdapter {
     this.undoStack.push({
       ...entry,
       seq,
-      docId: getOfficeDocumentFileName(),
+      docId: getCurrentPptDocIdentity(),
       ...(turnId ? { turnId } : {}),
       ...(turnOrder !== undefined ? { turnOrder } : {}),
     } as PptUndoSnapshot);
@@ -1857,16 +1914,102 @@ export class PowerPointHostAdapter implements HostAdapter {
           return { ok: true as const };
         }
         if (snap.kind === 'text') {
-          const slide = context.presentation.slides.getItem(snap.slideId);
-          const shape = slide.shapes.getItem(snap.shapeId);
-          shape.textFrame.textRange.text = snap.previousText;
-          if (supportsPptApi('1.4')) {
+          const curDocId = getCurrentPptDocIdentity();
+          if (snap.docId && curDocId && snap.docId !== curDocId) {
+            return {
+              ok: false as const,
+              message: `检测到撤销冲突：当前演示文稿已切换（期望 ${snap.docId}，当前 ${curDocId}），已保留撤销栈未覆盖。`,
+            };
+          }
+
+          const slides = context.presentation.slides;
+          slides.load('items/id');
+          await context.sync();
+          const slide = slides.items.find((s) => s.id === snap.slideId);
+          if (!slide) {
+            return {
+              ok: false as const,
+              message: `检测到撤销冲突：目标幻灯片（ID: ${snap.slideId}）已不存在或已被替换，已保留撤销栈未覆盖。`,
+            };
+          }
+
+          slide.shapes.load('items/id,items/name');
+          await context.sync();
+          const shape = slide.shapes.items.find((sh) => sh.id === snap.shapeId);
+          if (!shape) {
+            return {
+              ok: false as const,
+              message: `检测到撤销冲突：目标形状「${snap.shapeName || snap.shapeId}」（ID: ${snap.shapeId}）已不存在或已被替换（同名不同 ID 不会跨对象覆盖），已保留撤销栈未覆盖。`,
+            };
+          }
+
+          const canFormatFont = supportsPptApi('1.4');
+          shape.textFrame.textRange.load('text');
+          if (canFormatFont) {
+            shape.textFrame.textRange.font.load('name,size,bold,italic,color');
+          }
+          await context.sync();
+
+          const diffs: string[] = [];
+          if (snap.writtenText !== undefined) {
+            const expectedTxt = normalizePptTextForCompare(snap.writtenText);
+            const currentTxt = normalizePptTextForCompare(shape.textFrame.textRange.text);
+            if (currentTxt !== expectedTxt) {
+              diffs.push(
+                `文本已变更（AI 写后期望「${expectedTxt.slice(0, 40)}」，当前为「${currentTxt.slice(0, 40)}」）`,
+              );
+            }
+          }
+
+          if (canFormatFont) {
             const font = shape.textFrame.textRange.font;
-            if (snap.previousFontName) font.name = snap.previousFontName;
-            if (typeof snap.previousFontSize === 'number') font.size = snap.previousFontSize;
-            if (typeof snap.previousBold === 'boolean') font.bold = snap.previousBold;
-            if (typeof snap.previousItalic === 'boolean') font.italic = snap.previousItalic;
-            if (snap.previousFontColor) font.color = snap.previousFontColor;
+            const fontChecks: Array<{
+              field: PptFontFieldName;
+              label: string;
+              written: unknown;
+              actual: unknown;
+            }> = [
+              { field: 'name', label: '字体', written: snap.writtenFontName, actual: font.name },
+              { field: 'size', label: '字号', written: snap.writtenFontSize, actual: font.size },
+              { field: 'bold', label: '加粗', written: snap.writtenBold, actual: font.bold },
+              { field: 'italic', label: '斜体', written: snap.writtenItalic, actual: font.italic },
+              { field: 'color', label: '颜色', written: snap.writtenFontColor, actual: font.color },
+            ];
+            for (const chk of fontChecks) {
+              if (valuesDifferForPptFontField(chk.field, chk.written, chk.actual)) {
+                diffs.push(
+                  `${chk.label}已变更（期望 ${String(chk.written ?? '默认')}，当前 ${String(chk.actual ?? '默认')}）`,
+                );
+              }
+            }
+          }
+
+          if (diffs.length > 0) {
+            return {
+              ok: false as const,
+              message: `检测到撤销冲突：${snap.label} 在 AI 修改后发生手工改动或新增格式（${diffs.join('；')}），已保留当前内容及撤销栈顶未覆盖。`,
+            };
+          }
+
+          shape.textFrame.textRange.text = snap.previousText;
+          if (canFormatFont) {
+            const font = shape.textFrame.textRange.font;
+            const restoreFields = snap.changedFontFields;
+            const shouldRestore = (field: PptFontFieldName) =>
+              !restoreFields || restoreFields.includes(field);
+            if (shouldRestore('name') && snap.previousFontName) font.name = snap.previousFontName;
+            if (shouldRestore('size') && typeof snap.previousFontSize === 'number') {
+              font.size = snap.previousFontSize;
+            }
+            if (shouldRestore('bold') && typeof snap.previousBold === 'boolean') {
+              font.bold = snap.previousBold;
+            }
+            if (shouldRestore('italic') && typeof snap.previousItalic === 'boolean') {
+              font.italic = snap.previousItalic;
+            }
+            if (shouldRestore('color') && snap.previousFontColor) {
+              font.color = snap.previousFontColor;
+            }
           }
           await context.sync();
           return { ok: true as const };
@@ -2521,6 +2664,14 @@ export class PowerPointHostAdapter implements HostAdapter {
         return { ok: false, error: 'slideIndex 必须是 >= 1 的正整数' };
       }
     }
+    if (call.name === 'ppt_update_shape_text') {
+      if (typeof a.shapeId !== 'string' || !a.shapeId.trim()) {
+        return { ok: false, error: 'shapeId 不能为空' };
+      }
+      if (typeof a.text !== 'string') {
+        return { ok: false, error: '缺少必填参数 text（必须为字符串，禁止缺省清空形状文本）' };
+      }
+    }
     if (
       [
         'ppt_update_shape_text',
@@ -2944,12 +3095,13 @@ export class PowerPointHostAdapter implements HostAdapter {
   }
 
   private async execUpdateShapeText(call: ToolCallRequest, turnId?: string): Promise<ToolCallResult> {
+    const validation = this.validateToolCall(call);
+    if (!validation.ok) {
+      return { callId: call.id, name: call.name, ok: false, error: validation.error };
+    }
     const slideIndex = Number(call.args.slideIndex);
     const shapeId = String(call.args.shapeId || '').trim();
-    const text = String(call.args.text ?? '');
-    if (!shapeId) {
-      return { callId: call.id, name: call.name, ok: false, error: 'shapeId 不能为空' };
-    }
+    const text = call.args.text as string;
 
     const fontName =
       typeof call.args.fontName === 'string' && call.args.fontName.trim()
@@ -2965,6 +3117,13 @@ export class PowerPointHostAdapter implements HostAdapter {
       typeof call.args.fontColor === 'string' && call.args.fontColor.trim()
         ? call.args.fontColor.trim()
         : undefined;
+
+    const changedFontFields: PptFontFieldName[] = [];
+    if (fontName !== undefined) changedFontFields.push('name');
+    if (fontSize !== undefined) changedFontFields.push('size');
+    if (bold !== undefined) changedFontFields.push('bold');
+    if (italic !== undefined) changedFontFields.push('italic');
+    if (fontColor !== undefined) changedFontFields.push('color');
 
     const out = await PowerPoint.run(async (context) => {
       const { slide, slideIndex: resolvedIdx, slideId } = await this.resolveTargetSlide(
@@ -2999,18 +3158,53 @@ export class PowerPointHostAdapter implements HostAdapter {
       }
       await context.sync();
 
+      // Read back actual post-write text & font state for conflict-safe undo
+      let writtenText = text;
+      let writtenFontName = fontName ?? prevFontName;
+      let writtenFontSize = fontSize ?? prevFontSize;
+      let writtenBold = bold ?? prevBold;
+      let writtenItalic = italic ?? prevItalic;
+      let writtenFontColor = fontColor ?? prevFontColor;
+      try {
+        shape.textFrame.textRange.load('text');
+        if (canFormatFont) {
+          shape.textFrame.textRange.font.load('name,size,bold,italic,color');
+        }
+        await context.sync();
+        if (typeof shape.textFrame.textRange.text === 'string') {
+          writtenText = shape.textFrame.textRange.text;
+        }
+        if (canFormatFont) {
+          writtenFontName = shape.textFrame.textRange.font.name;
+          writtenFontSize = shape.textFrame.textRange.font.size;
+          writtenBold = shape.textFrame.textRange.font.bold;
+          writtenItalic = shape.textFrame.textRange.font.italic;
+          writtenFontColor = shape.textFrame.textRange.font.color;
+        }
+      } catch {
+        // Fallback to intended post-write values if readback fails
+      }
+
       // Save undo snapshot after sync succeeds
       this.pushUndo(
         {
           kind: 'text',
           slideId,
           shapeId,
+          shapeName: shape.name,
           previousText: prevText,
+          writtenText,
+          changedFontFields,
           previousFontName: prevFontName,
           previousFontSize: prevFontSize,
           previousBold: prevBold,
           previousItalic: prevItalic,
           previousFontColor: prevFontColor,
+          writtenFontName,
+          writtenFontSize,
+          writtenBold,
+          writtenItalic,
+          writtenFontColor,
           label: `第 ${resolvedIdx} 页「${shape.name}」`,
         },
         turnId,

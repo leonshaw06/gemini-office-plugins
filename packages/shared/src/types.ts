@@ -342,6 +342,12 @@ export interface SelectionProbeEvent {
   ts: number;
 }
 
+export interface PdfContextChangedEvent {
+  reason?: string;
+  windowTitle?: string;
+  ts: number;
+}
+
 export type BubbleActionType = 'quote' | 'ask' | 'comment';
 
 export interface PendingCommentItem {

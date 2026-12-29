@@ -1,40 +1,30 @@
 import React from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { parseCitations, type CitationTarget } from '@gemini-office/shared';
+import remarkCjkFriendly from 'remark-cjk-friendly';
+import remarkMath from 'remark-math';
+import rehypeKatex from 'rehype-katex';
+import type { CitationTarget } from '@gemini-office/shared';
 import { FileText, Presentation, Table2, ExternalLink } from 'lucide-react';
+import {
+  CITATION_HREF_PREFIX,
+  prepareMarkdownForRender,
+  remarkSafeHtmlBreaks,
+} from './markdownMath';
 
 interface MarkdownWithCitationsProps {
   text: string;
   onCitationClick: (target: CitationTarget) => void;
 }
 
-const CITATION_HREF_PREFIX = '#gemini-cite:';
+const REMARK_PLUGINS = [
+  remarkGfm,
+  remarkCjkFriendly,
+  remarkMath,
+  remarkSafeHtmlBreaks,
+];
 
-function unwrapBacktickedCitations(markdown: string): string {
-  const parts = markdown.split(/(```[\s\S]*?```)/g);
-  return parts
-    .map((part, idx) => {
-      if (idx % 2 === 1) return part;
-      return part.replace(
-        /`(\[\[(?:word|excel|ppt|pdf):[^\]|`]+(?:\|[^\]`]+)?\]\])`/g,
-        '$1',
-      );
-    })
-    .join('');
-}
-
-function injectCitationLinks(markdown: string): string {
-  const segments = parseCitations(unwrapBacktickedCitations(markdown));
-  return segments
-    .map((seg) => {
-      if (seg.type === 'text') return seg.text;
-      const encoded = encodeURIComponent(JSON.stringify(seg.target));
-      const safeLabel = seg.target.label.replace(/[\[\]]/g, '');
-      return `[${safeLabel}](${CITATION_HREF_PREFIX}${encoded})`;
-    })
-    .join('');
-}
+const REHYPE_PLUGINS = [[rehypeKatex, { strict: 'ignore' }] as const];
 
 function CitationIcon({ host }: { host: CitationTarget['host'] }) {
   if (host === 'word') return <FileText className="w-3 h-3 shrink-0" />;
@@ -47,13 +37,19 @@ export const MarkdownWithCitations: React.FC<MarkdownWithCitationsProps> = ({
   text,
   onCitationClick,
 }) => {
-  const processed = React.useMemo(() => injectCitationLinks(text), [text]);
+  const processed = React.useMemo(() => prepareMarkdownForRender(text), [text]);
 
   return (
     <div className="md-content text-[14.5px] text-black">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={REHYPE_PLUGINS as never}
         components={{
+          table: ({ children }) => (
+            <div className="md-table-wrap">
+              <table>{children}</table>
+            </div>
+          ),
           a: ({ href, children }) => {
             if (href && href.startsWith(CITATION_HREF_PREFIX)) {
               const raw = href.slice(CITATION_HREF_PREFIX.length);
@@ -73,7 +69,7 @@ export const MarkdownWithCitations: React.FC<MarkdownWithCitationsProps> = ({
                     type="button"
                     onClick={() => onCitationClick(target)}
                     title={`点击定位到 ${target.label}`}
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 mx-0.5 rounded-md border text-[13px] font-medium align-baseline cursor-pointer transition-colors ${colorCls}`}
+                    className={`md-cite-chip inline-flex items-center gap-1 px-2 py-0.5 mx-0.5 rounded-md border text-[13px] font-medium align-baseline cursor-pointer transition-colors ${colorCls}`}
                   >
                     <CitationIcon host={target.host} />
                     <span>{children}</span>

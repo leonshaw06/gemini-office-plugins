@@ -1,4 +1,5 @@
 import html as html_lib
+import math
 import os
 import re
 import shutil
@@ -601,7 +602,7 @@ def ensure_unique_output_path(output_path: str, source_path: str = "") -> str:
     return candidate
 
 
-def save_doc_atomic(doc: fitz.Document, target_path: str) -> str:
+def save_doc_atomic(doc: fitz.Document, target_path: str, garbage: int = 3) -> str:
     """Save PDF to a temp file in the same directory and return the temp file path."""
     target_dir = os.path.dirname(os.path.abspath(target_path))
     os.makedirs(target_dir, exist_ok=True)
@@ -609,7 +610,7 @@ def save_doc_atomic(doc: fitz.Document, target_path: str) -> str:
         target_dir,
         f".gemini_pdf_tmp_{os.getpid()}_{int(time.time() * 1000)}.pdf",
     )
-    save_kwargs: Dict[str, Any] = {"garbage": 3, "deflate": True}
+    save_kwargs: Dict[str, Any] = {"garbage": garbage, "deflate": True}
     if getattr(doc, "_gemini_was_encrypted", False):
         save_kwargs["encryption"] = fitz.PDF_ENCRYPT_KEEP
     doc.save(tmp_path, **save_kwargs)
@@ -672,3 +673,324 @@ def open_pdf_or_raise(file_path: str) -> fitz.Document:
         except Exception:
             pass
     return doc
+
+
+# =========================================================================
+# Strict Parameter Validation & Shared Annotation Identity Helpers
+# =========================================================================
+
+GENERIC_ANNOT_ICON_NAMES = {
+    "note",
+    "comment",
+    "key",
+    "help",
+    "newparagraph",
+    "paragraph",
+    "insert",
+    "check",
+    "circle",
+    "cross",
+    "star",
+    "approved",
+    "experimental",
+    "notapproved",
+    "asis",
+    "expired",
+    "notforpublicrelease",
+    "confidential",
+    "final",
+    "sold",
+    "departmental",
+    "forcomment",
+    "topsecret",
+    "draft",
+    "forpublicrelease",
+}
+
+
+def is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def is_strict_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def parse_strict_bool(
+    obj: Dict[str, Any],
+    key: str,
+    default: bool,
+) -> Tuple[Optional[bool], Optional[str]]:
+    if key not in obj or obj.get(key) is None:
+        return default, None
+    val = obj.get(key)
+    if not isinstance(val, bool):
+        return None, f"参数 {key} 必须为布尔值 true/false（收到 {val!r}）"
+    return val, None
+
+
+def parse_strict_int(
+    obj: Dict[str, Any],
+    key: str,
+    *,
+    required: bool = False,
+    default: Optional[int] = None,
+    min_val: Optional[int] = None,
+    max_val: Optional[int] = None,
+) -> Tuple[Optional[int], Optional[str]]:
+    if key not in obj or obj.get(key) is None:
+        if required:
+            return None, f"缺少必填整数参数 {key}"
+        return default, None
+    val = obj.get(key)
+    if not is_strict_int(val):
+        return None, f"参数 {key}={val!r} 必须为整数"
+    ival = int(val)
+    if min_val is not None and ival < min_val:
+        if max_val is not None:
+            return None, f"参数 {key}={ival} 超出有效范围（{min_val}–{max_val}）"
+        return None, f"参数 {key}={ival} 不能小于 {min_val}"
+    if max_val is not None and ival > max_val:
+        if min_val is not None:
+            return None, f"参数 {key}={ival} 超出有效范围（{min_val}–{max_val}）"
+        return None, f"参数 {key}={ival} 不能大于 {max_val}"
+    return ival, None
+
+
+def validate_page_list(
+    raw_pages: Any,
+    total: int,
+    field_name: str = "pages",
+) -> Tuple[Optional[List[int]], Optional[str]]:
+    if not isinstance(raw_pages, list) or len(raw_pages) == 0:
+        return None, f"参数 {field_name} 必须为非空页码数组（有效范围 1–{total}）"
+    bad: List[Any] = []
+    valid: List[int] = []
+    for item in raw_pages:
+        if not is_strict_int(item) or item < 1 or item > total:
+            bad.append(item)
+        else:
+            valid.append(int(item))
+    if bad:
+        return (
+            None,
+            f"参数 {field_name} 包含无效或越界页码：{bad}（文档共 {total} 页，有效范围 1–{total}），已中止操作。",
+        )
+    return sorted(set(valid)), None
+
+
+def validate_page_rect(
+    raw_rect: Any,
+    page_rect: fitz.Rect,
+    field_name: str = "rect",
+) -> Tuple[Optional[fitz.Rect], Optional[str], bool]:
+    """
+    Validate a [x0, y0, x1, y1] rectangle against `page_rect`.
+    Returns (clipped_or_valid_rect, error_message, is_partially_out_of_bounds).
+    Rejects non-4-element lists, non-finite/bool coords, inverted/zero-area rects,
+    and rects that lie completely outside `page_rect`.
+    """
+    if not isinstance(raw_rect, list) or len(raw_rect) != 4:
+        return None, f"参数 {field_name} 必须是 4 元数字数组 [x0, y0, x1, y1]", False
+    if any(not is_strict_number(v) for v in raw_rect):
+        return None, f"参数 {field_name} 包含非有限数字或非法类型：{raw_rect!r}", False
+    x0, y0, x1, y1 = [float(v) for v in raw_rect]
+    if x1 <= x0 or y1 <= y0:
+        return None, f"参数 {field_name}={raw_rect!r} 坐标方向无效或面积为 0（须满足 x1 > x0 且 y1 > y0）", False
+    r = fitz.Rect(x0, y0, x1, y1)
+    if rect_area(r) < 0.25:
+        return None, f"参数 {field_name}={raw_rect!r} 面积过小", False
+    inter = r & page_rect
+    if inter.is_empty or float(inter.width) < 0.25 or float(inter.height) < 0.25:
+        return (
+            None,
+            f"参数 {field_name}={rect_to_list(r)} 完全位于页面边界 {rect_to_list(page_rect)} 之外，已中止操作",
+            False,
+        )
+    partial_oob = (
+        r.x0 < page_rect.x0 - 0.5
+        or r.y0 < page_rect.y0 - 0.5
+        or r.x1 > page_rect.x1 + 0.5
+        or r.y1 > page_rect.y1 + 0.5
+    )
+    return r, None, partial_oob
+
+
+def rects_meaningfully_overlap(a: fitz.Rect, b: fitz.Rect) -> bool:
+    """Return True if two rectangles overlap significantly (ignoring sub-pt touching edges)."""
+    inter = a & b
+    if inter.is_empty:
+        return False
+    if float(inter.width) < 0.5 or float(inter.height) < 0.5:
+        return False
+    min_area = min(rect_area(a), rect_area(b))
+    if min_area <= 0.0:
+        return False
+    return (rect_area(inter) / min_area) >= 0.05
+
+
+def remap_toc_for_pages(
+    src_toc: List[Any],
+    extracted_pages: List[int],
+) -> Tuple[List[List[Any]], int]:
+    """
+    Remap document TOC entries for a subset/reordering of 1-based `extracted_pages`.
+    Maintains valid PDF bookmark hierarchy (first level == 1, step <= +1) while preserving
+    parent-child nesting as closely as possible.
+    Returns (remapped_toc, dropped_count).
+    """
+    if not src_toc:
+        return [], 0
+    old_to_new: Dict[int, int] = {}
+    for new_idx1, old_pno1 in enumerate(extracted_pages, start=1):
+        if old_pno1 not in old_to_new:
+            old_to_new[old_pno1] = new_idx1
+
+    remapped: List[List[Any]] = []
+    dropped = 0
+    # Track stack of (original_level, emitted_level) to preserve relative nesting
+    level_stack: List[Tuple[int, int]] = []
+
+    for entry in src_toc:
+        if not isinstance(entry, (list, tuple)) or len(entry) < 3:
+            dropped += 1
+            continue
+        try:
+            orig_lv = max(1, int(entry[0]))
+            title = str(entry[1] or "")
+            old_pg = int(entry[2])
+        except Exception:
+            dropped += 1
+            continue
+        new_pg = old_to_new.get(old_pg)
+        if new_pg is None:
+            dropped += 1
+            continue
+
+        while level_stack and level_stack[-1][0] >= orig_lv:
+            level_stack.pop()
+
+        if not level_stack:
+            emitted_lv = 1
+        else:
+            emitted_lv = level_stack[-1][1] + 1
+
+        if remapped:
+            prev_emitted = int(remapped[-1][0])
+            if emitted_lv > prev_emitted + 1:
+                emitted_lv = prev_emitted + 1
+        else:
+            emitted_lv = 1
+
+        level_stack.append((orig_lv, emitted_lv))
+        remapped.append([emitted_lv, title, new_pg])
+
+    return remapped, dropped
+
+
+def build_doc_annot_id_counts(doc: fitz.Document) -> Tuple[Dict[str, int], Dict[str, int]]:
+    name_counts: Dict[str, int] = {}
+    nm_counts: Dict[str, int] = {}
+    for pno1 in range(1, len(doc) + 1):
+        for annot in doc[pno1 - 1].annots() or []:
+            info = annot.info or {}
+            raw_name = str(info.get("name") or "").strip()
+            raw_nm = str(info.get("id") or "").strip()
+            if raw_name:
+                name_counts[raw_name] = name_counts.get(raw_name, 0) + 1
+            if raw_nm:
+                nm_counts[raw_nm] = nm_counts.get(raw_nm, 0) + 1
+    return name_counts, nm_counts
+
+
+def resolve_verifiable_annot_id(
+    pno1: int,
+    annot: fitz.Annot,
+    atype: str,
+    name_counts: Dict[str, int],
+    nm_counts: Dict[str, int],
+) -> str:
+    info = annot.info or {}
+    raw_name = str(info.get("name") or "").strip()
+    raw_nm = str(info.get("id") or "").strip()
+    is_generic_icon = atype in ("Text", "Stamp") and raw_name.lower() in GENERIC_ANNOT_ICON_NAMES
+    if raw_name and not is_generic_icon and name_counts.get(raw_name, 0) == 1:
+        return raw_name
+    if raw_nm and nm_counts.get(raw_nm, 0) == 1:
+        return raw_nm
+    return f"xref:{pno1}:{annot.xref}"
+
+
+def collect_doc_annotation_records(
+    doc: fitz.Document,
+    pages_range: Optional[List[int]] = None,
+) -> List[Dict[str, Any]]:
+    name_counts, nm_counts = build_doc_annot_id_counts(doc)
+    total = len(doc)
+    pnos = pages_range if pages_range is not None else list(range(1, total + 1))
+    records: List[Dict[str, Any]] = []
+    for pno1 in pnos:
+        if pno1 < 1 or pno1 > total:
+            continue
+        page = doc[pno1 - 1]
+        for annot in page.annots() or []:
+            info = annot.info or {}
+            atype = annot.type[1] if annot.type and len(annot.type) > 1 else "Unknown"
+            verifiable_id = resolve_verifiable_annot_id(pno1, annot, atype, name_counts, nm_counts)
+            records.append(
+                {
+                    "id": verifiable_id,
+                    "page": pno1,
+                    "pageObj": page,
+                    "annot": annot,
+                    "xref": annot.xref,
+                    "xrefId": f"xref:{pno1}:{annot.xref}",
+                    "name": str(info.get("name") or "").strip(),
+                    "nm": str(info.get("id") or "").strip(),
+                    "type": atype,
+                    "author": str(info.get("title") or ""),
+                    "subject": str(info.get("subject") or ""),
+                    "content": str(info.get("content") or ""),
+                    "rect": rect_to_list(annot.rect),
+                }
+            )
+    return records
+
+
+def resolve_annot_record_by_id(
+    records: List[Dict[str, Any]],
+    req_id: str,
+) -> Tuple[str, Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Resolve a single annotation record by `xref:<page>:<xref>`, verifiable `id`, `name`, or `nm`.
+    Returns:
+      - ("ok", record, [record])
+      - ("not_found", None, [])
+      - ("ambiguous", None, matching_records)
+    """
+    cleaned = str(req_id or "").strip()
+    if not cleaned:
+        return "not_found", None, []
+
+    xref_match = re.match(r"^xref:(\d+):(\d+)$", cleaned)
+    if xref_match:
+        want_pno = int(xref_match.group(1))
+        want_xref = int(xref_match.group(2))
+        direct = [c for c in records if c["page"] == want_pno and c["xref"] == want_xref]
+        if len(direct) == 1:
+            return "ok", direct[0], direct
+        if len(direct) > 1:
+            return "ambiguous", None, direct
+        return "not_found", None, []
+
+    direct = [
+        c for c in records
+        if (c["id"] and c["id"] == cleaned)
+        or (c["name"] and c["name"] == cleaned)
+        or (c["nm"] and c["nm"] == cleaned)
+    ]
+    if len(direct) == 1:
+        return "ok", direct[0], direct
+    if len(direct) > 1:
+        return "ambiguous", None, direct
+    return "not_found", None, []

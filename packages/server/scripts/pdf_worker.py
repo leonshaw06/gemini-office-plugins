@@ -14,12 +14,15 @@ import fitz  # PyMuPDF
 from pdf_common import (
     FONT_CANDIDATES,
     FONT_STYLE_MAP,
+    GENERIC_ANNOT_ICON_NAMES,
     HAS_PIL,
     Image,
     PdfPasswordRequired,
     WINDOWS_FONTS_DIR,
     _cluster_blocks_reading_order,
+    build_doc_annot_id_counts,
     clear_request_passwords,
+    collect_doc_annotation_records,
     ensure_unique_output_path,
     finalize_atomic_replace,
     find_quad_groups_by_words,
@@ -27,21 +30,31 @@ from pdf_common import (
     has_cjk,
     insert_htmlbox_with_font,
     int_color_to_rgb,
+    is_strict_int,
+    is_strict_number,
     list_available_fonts,
     merge_rects_by_line,
     normalize_for_match,
     open_pdf_or_raise,
     page_text_reading_order,
     parse_hex_color,
+    parse_strict_bool,
+    parse_strict_int,
     pick_font_file,
     pick_group_by_anchor,
     quads_to_bounding_rect,
     rect_area,
     rect_to_list,
+    rects_meaningfully_overlap,
+    remap_toc_for_pages,
+    resolve_annot_record_by_id,
+    resolve_verifiable_annot_id,
     rgb_to_hex,
     sample_background_color,
     save_doc_atomic,
     set_request_passwords,
+    validate_page_list,
+    validate_page_rect,
 )
 from pdf_index import (
     cmd_build_index,
@@ -208,23 +221,58 @@ def cmd_outline(req: Dict[str, Any]) -> Dict[str, Any]:
 
 def cmd_read_pages(req: Dict[str, Any]) -> Dict[str, Any]:
     file_path = str(req.get("filePath") or "")
-    start_page = max(1, int(req.get("startPage") or 1))
-    end_page = req.get("endPage")
-    include_blocks = bool(req.get("includeBlocks", False))
+    req_start, sp_err = parse_strict_int(req, "startPage", default=1, min_val=1)
+    if sp_err or req_start is None:
+        return {"ok": False, "error": sp_err or "startPage 必须为 >= 1 的整数"}
+    req_end, ep_err = parse_strict_int(req, "endPage", default=None, min_val=1)
+    if ep_err:
+        return {"ok": False, "error": ep_err}
+    include_blocks, blk_err = parse_strict_bool(req, "includeBlocks", False)
+    if blk_err or include_blocks is None:
+        return {"ok": False, "error": blk_err or "includeBlocks 必须为布尔值"}
     max_pages = 15
+
+    if req_end is not None and req_end < req_start:
+        return {
+            "ok": False,
+            "error": f"结束页码 endPage={req_end} 不能小于起始页码 startPage={req_start}",
+        }
 
     doc = open_pdf_or_raise(file_path)
     try:
         total = len(doc)
         if total == 0:
-            return {"ok": True, "pageCount": 0, "pages": []}
-        sp = min(start_page, total)
-        if end_page is None:
-            ep = min(total, sp + 4)
-        else:
-            ep = min(total, max(sp, int(end_page)))
+            return {
+                "ok": True,
+                "pageCount": 0,
+                "pages": [],
+                "requestedRange": {"startPage": req_start, "endPage": req_end},
+                "actualRange": None,
+                "hasMore": False,
+            }
+        requested_end_effective = req_end if req_end is not None else min(total, req_start + 4)
+        requested_range = {
+            "startPage": req_start,
+            "endPage": req_end if req_end is not None else req_start + 4,
+        }
+        if req_start > total:
+            return {
+                "ok": False,
+                "outOfRange": True,
+                "pageCount": total,
+                "requestedRange": requested_range,
+                "actualRange": None,
+                "pages": [],
+                "hasMore": False,
+                "error": f"请求的起始页码 startPage={req_start} 超出文档总页数（共 {total} 页，有效范围 1–{total}）",
+            }
+        sp = req_start
+        ep = min(total, requested_end_effective)
+        clamped_end = req_end is not None and req_end > total
+        truncated_by_cap = False
         if ep - sp + 1 > max_pages:
             ep = sp + max_pages - 1
+            truncated_by_cap = True
 
         pages_out: List[Dict[str, Any]] = []
         for pno1 in range(sp, ep + 1):
@@ -303,11 +351,18 @@ def cmd_read_pages(req: Dict[str, Any]) -> Dict[str, Any]:
                 item["blocks"] = blocks_out
             pages_out.append(item)
 
+        has_more = ep < total
         return {
             "ok": True,
             "pageCount": total,
             "startPage": sp,
             "endPage": ep,
+            "requestedRange": requested_range,
+            "actualRange": {"startPage": sp, "endPage": ep},
+            "clamped": clamped_end,
+            "truncated": truncated_by_cap,
+            "hasMore": has_more,
+            "nextStartPage": (ep + 1) if has_more else None,
             "pages": pages_out,
         }
     finally:
@@ -419,105 +474,68 @@ def extract_annot_highlighted_text(page: fitz.Page, annot: fitz.Annot) -> str:
     return re.sub(r"\s+", " ", (page.get_text("text", clip=annot.rect) or "").replace("\u00a0", " ")).strip()
 
 
-_GENERIC_ANNOT_ICON_NAMES = {
-    "note",
-    "comment",
-    "key",
-    "help",
-    "newparagraph",
-    "paragraph",
-    "insert",
-    "check",
-    "circle",
-    "cross",
-    "star",
-    "approved",
-    "experimental",
-    "notapproved",
-    "asIs",
-    "expired",
-    "notforpublicrelease",
-    "confidential",
-    "final",
-    "sold",
-    "departmental",
-    "forcomment",
-    "topsecret",
-    "draft",
-    "forpublicrelease",
-}
-
-
-def _is_strict_int(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool)
-
-
-def _validate_page_list(
-    raw_pages: Any,
-    total: int,
-    field_name: str = "pages",
-) -> Tuple[Optional[List[int]], Optional[str]]:
-    if not isinstance(raw_pages, list) or len(raw_pages) == 0:
-        return None, f"参数 {field_name} 必须为非空页码数组（有效范围 1–{total}）"
-    bad: List[Any] = []
-    valid: List[int] = []
-    for item in raw_pages:
-        if not _is_strict_int(item) or item < 1 or item > total:
-            bad.append(item)
-        else:
-            valid.append(item)
-    if bad:
-        return (
-            None,
-            f"参数 {field_name} 包含无效或越界页码：{bad}（文档共 {total} 页，有效范围 1–{total}），已中止操作。",
-        )
-    return sorted(set(valid)), None
-
-
-def _build_doc_annot_id_counts(doc: fitz.Document) -> Tuple[Dict[str, int], Dict[str, int]]:
-    name_counts: Dict[str, int] = {}
-    nm_counts: Dict[str, int] = {}
-    for pno1 in range(1, len(doc) + 1):
-        for annot in doc[pno1 - 1].annots() or []:
-            info = annot.info or {}
-            raw_name = str(info.get("name") or "").strip()
-            raw_nm = str(info.get("id") or "").strip()
-            if raw_name:
-                name_counts[raw_name] = name_counts.get(raw_name, 0) + 1
-            if raw_nm:
-                nm_counts[raw_nm] = nm_counts.get(raw_nm, 0) + 1
-    return name_counts, nm_counts
-
-
-def _resolve_verifiable_annot_id(
-    pno1: int,
-    annot: fitz.Annot,
-    atype: str,
-    name_counts: Dict[str, int],
-    nm_counts: Dict[str, int],
-) -> str:
-    info = annot.info or {}
-    raw_name = str(info.get("name") or "").strip()
-    raw_nm = str(info.get("id") or "").strip()
-    is_generic_icon = atype in ("Text", "Stamp") and raw_name.lower() in _GENERIC_ANNOT_ICON_NAMES
-    if raw_name and not is_generic_icon and name_counts.get(raw_name, 0) == 1:
-        return raw_name
-    if raw_nm and nm_counts.get(raw_nm, 0) == 1:
-        return raw_nm
-    return f"xref:{pno1}:{annot.xref}"
+_GENERIC_ANNOT_ICON_NAMES = GENERIC_ANNOT_ICON_NAMES
+_is_strict_int = is_strict_int
+_validate_page_list = validate_page_list
+_build_doc_annot_id_counts = build_doc_annot_id_counts
+_resolve_verifiable_annot_id = resolve_verifiable_annot_id
 
 
 def cmd_read_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
     file_path = str(req.get("filePath") or "")
     author_filter = str(req.get("author") or "").strip().lower()
+    req_start, sp_err = parse_strict_int(req, "startPage", default=1, min_val=1)
+    if sp_err or req_start is None:
+        return {"ok": False, "error": sp_err or "startPage 必须为 >= 1 的整数"}
+    req_end, ep_err = parse_strict_int(req, "endPage", default=None, min_val=1)
+    if ep_err:
+        return {"ok": False, "error": ep_err}
+    offset, off_err = parse_strict_int(req, "offset", default=0, min_val=0)
+    if off_err or offset is None:
+        return {"ok": False, "error": off_err or "offset 必须为 >= 0 的整数"}
+    limit, lim_err = parse_strict_int(req, "limit", default=300, min_val=1, max_val=500)
+    if lim_err or limit is None:
+        return {"ok": False, "error": lim_err or "limit 必须为 1–500 的整数"}
+
+    if req_end is not None and req_end < req_start:
+        return {
+            "ok": False,
+            "error": f"结束页码 endPage={req_end} 不能小于起始页码 startPage={req_start}",
+        }
+
     doc = open_pdf_or_raise(file_path)
     try:
         total = len(doc)
-        sp = max(1, min(total, int(req.get("startPage") or 1)))
-        ep = max(sp, min(total, int(req.get("endPage") or total)))
+        if total == 0:
+            return {
+                "ok": True,
+                "pageCount": 0,
+                "total": 0,
+                "returned": 0,
+                "offset": offset,
+                "limit": limit,
+                "truncated": False,
+                "hasMore": False,
+                "nextOffset": None,
+                "annotations": [],
+            }
+        if req_start > total:
+            return {
+                "ok": False,
+                "outOfRange": True,
+                "pageCount": total,
+                "requestedRange": {"startPage": req_start, "endPage": req_end or total},
+                "actualRange": None,
+                "error": f"请求的起始页码 startPage={req_start} 超出文档总页数（共 {total} 页，有效范围 1–{total}）",
+            }
+        sp = req_start
+        ep = min(total, req_end) if req_end is not None else total
+        clamped_end = req_end is not None and req_end > total
+
         annots_out: List[Dict[str, Any]] = []
         markup_types = {"Highlight", "Underline", "StrikeOut", "Squiggly"}
-        name_counts, nm_counts = _build_doc_annot_id_counts(doc)
+        name_counts, nm_counts = build_doc_annot_id_counts(doc)
+        total_matching = 0
 
         for pno1 in range(sp, ep + 1):
             page = doc[pno1 - 1]
@@ -527,11 +545,15 @@ def cmd_read_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
                 author = str(info.get("title") or "")
                 if author_filter and author_filter not in author.lower():
                     continue
+                idx_in_matches = total_matching
+                total_matching += 1
+                if idx_in_matches < offset or len(annots_out) >= limit:
+                    continue
                 colors = annot.colors or {}
                 stroke = colors.get("stroke") or colors.get("fill")
                 color_hex = rgb_to_hex(tuple(stroke[:3])) if stroke and len(stroke) >= 3 else None
                 highlighted = extract_annot_highlighted_text(page, annot) if atype in markup_types else ""
-                annot_id = _resolve_verifiable_annot_id(pno1, annot, atype, name_counts, nm_counts)
+                annot_id = resolve_verifiable_annot_id(pno1, annot, atype, name_counts, nm_counts)
                 annots_out.append(
                     {
                         "id": annot_id,
@@ -550,15 +572,22 @@ def cmd_read_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
                         "highlightedText": highlighted[:600],
                     }
                 )
-                if len(annots_out) >= 300:
-                    break
-            if len(annots_out) >= 300:
-                break
 
+        returned_count = len(annots_out)
+        has_more = (offset + returned_count) < total_matching
         return {
             "ok": True,
             "pageCount": total,
-            "total": len(annots_out),
+            "requestedRange": {"startPage": req_start, "endPage": req_end if req_end is not None else total},
+            "actualRange": {"startPage": sp, "endPage": ep},
+            "clamped": clamped_end,
+            "total": total_matching,
+            "returned": returned_count,
+            "offset": offset,
+            "limit": limit,
+            "truncated": has_more,
+            "hasMore": has_more,
+            "nextOffset": (offset + returned_count) if has_more else None,
             "annotations": annots_out,
         }
     finally:
@@ -658,35 +687,72 @@ def _default_pdf_author() -> str:
 
 def cmd_add_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
     file_path = str(req.get("filePath") or "")
-    items = req.get("annotations") or []
-    plan_only = bool(req.get("planOnly"))
+    items = req.get("annotations")
+    plan_only, po_err = parse_strict_bool(req, "planOnly", False)
+    if po_err or plan_only is None:
+        return {"ok": False, "error": po_err or "planOnly 必须为布尔值"}
     default_author = str(req.get("author") or "").strip() or _default_pdf_author()
     if not isinstance(items, list) or len(items) == 0:
         return {"ok": False, "error": "annotations 必须是非空数组"}
+
+    valid_kinds = {"highlight", "underline", "squiggly", "strikeout", "note", "replace", "freetext"}
 
     doc = open_pdf_or_raise(file_path)
     added_ids: List[str] = []
     acro_specs: List[Dict[str, Any]] = []
     failed_items: List[Dict[str, Any]] = []
+    validation_errors: List[Dict[str, Any]] = []
     ts = int(time.time() * 1000)
 
     try:
+        total = len(doc)
+        # Pre-validate all items strictly BEFORE writing any annotation so invalid page/occurrence/rect never mutates disk
         for idx, item in enumerate(items):
             if not isinstance(item, dict):
+                validation_errors.append({"index": idx, "error": "批注项必须是对象"})
                 continue
-            kind = str(item.get("kind") or "highlight").strip().lower()
-            page_num = int(item.get("page") or 1)
-            if page_num < 1 or page_num > len(doc):
-                failed_items.append({"index": idx, "kind": kind, "page": page_num, "error": f"页码超出范围 (1–{len(doc)})"})
+            raw_kind = item.get("kind")
+            kind = str(raw_kind).strip().lower() if isinstance(raw_kind, str) else ""
+            if kind not in valid_kinds:
+                validation_errors.append({"index": idx, "kind": raw_kind, "error": f"不支持的批注类型：{raw_kind!r}"})
                 continue
+            page_num, pg_err = parse_strict_int(item, "page", required=True, min_val=1, max_val=total)
+            if pg_err or page_num is None:
+                validation_errors.append({"index": idx, "kind": kind, "page": item.get("page"), "error": pg_err or f"页码超出范围 (1–{total})"})
+                continue
+            occ, occ_err = parse_strict_int(item, "occurrence", default=None, min_val=0)
+            if occ_err:
+                validation_errors.append({"index": idx, "kind": kind, "page": page_num, "error": occ_err})
+                continue
+            raw_rect = item.get("rect")
+            if raw_rect is not None:
+                _, rect_err, _ = validate_page_rect(raw_rect, doc[page_num - 1].rect, "rect")
+                if rect_err:
+                    validation_errors.append({"index": idx, "kind": kind, "page": page_num, "error": rect_err})
+                    continue
 
+        if validation_errors:
+            doc.close()
+            first_err = validation_errors[0]
+            return {
+                "ok": False,
+                "addedCount": 0,
+                "addedIds": [],
+                "failedItems": validation_errors,
+                "error": f"批注参数校验失败（第 {first_err['index'] + 1} 项）：{first_err['error']}",
+            }
+
+        for idx, item in enumerate(items):
+            kind = str(item.get("kind") or "").strip().lower()
+            page_num = int(item["page"])
             page_idx = page_num - 1
             page = doc[page_idx]
             search_text = str(item.get("searchText") or "").strip()
             comment = str(item.get("comment") or "").strip()
             replacement = str(item.get("replacementText") or "").strip()
             author = default_author
-            occurrence = int(item.get("occurrence") or 0)
+            has_occ = "occurrence" in item and item.get("occurrence") is not None
+            occurrence = int(item["occurrence"]) if has_occ else 0
             raw_rect = item.get("rect")
             parsed_color = parse_hex_color(str(item.get("color") or "")) or default_annot_color(kind)
             base_id = f"gemini_{ts}_{idx}"
@@ -705,11 +771,23 @@ def cmd_add_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
                         }
                     )
                     continue
-                chosen = (
-                    pick_group_by_anchor(groups, item.get("anchorRect"))
-                    if isinstance(item.get("anchorRect"), list) and len(item.get("anchorRect")) == 4
-                    else groups[min(max(0, occurrence), len(groups) - 1)]
-                )
+                if isinstance(item.get("anchorRect"), list) and len(item.get("anchorRect")) == 4:
+                    chosen = pick_group_by_anchor(groups, item.get("anchorRect"))
+                else:
+                    if occurrence < 0 or occurrence >= len(groups):
+                        failed_items.append(
+                            {
+                                "index": idx,
+                                "kind": kind,
+                                "page": page_num,
+                                "occurrence": occurrence,
+                                "matchCount": len(groups),
+                                "occurrenceOutOfRange": True,
+                                "error": f"匹配序号 occurrence={occurrence} 超出范围（第 {page_num} 页共命中 {len(groups)} 处，有效范围 0–{len(groups) - 1}）",
+                            }
+                        )
+                        continue
+                    chosen = groups[occurrence]
                 quads = chosen
             elif isinstance(raw_rect, list) and len(raw_rect) == 4:
                 quads = [fitz.Rect([float(x) for x in raw_rect]).quad]
@@ -893,6 +971,18 @@ def cmd_add_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
             else:
                 failed_items.append({"index": idx, "kind": kind, "page": page_num, "error": f"不支持的批注类型：{kind}"})
 
+        bad_occ_items = [fi for fi in failed_items if fi.get("occurrenceOutOfRange")]
+        if bad_occ_items:
+            doc.close()
+            return {
+                "ok": False,
+                "addedCount": 0,
+                "addedIds": [],
+                "acroSpecs": [],
+                "failedItems": failed_items,
+                "error": bad_occ_items[0]["error"],
+            }
+
         if plan_only:
             doc.close()
             return {
@@ -905,7 +995,7 @@ def cmd_add_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
             }
 
         if added_ids:
-            tmp_path = save_doc_atomic(doc, file_path)
+            tmp_path = save_doc_atomic(doc, file_path, garbage=1)
             doc.close()
             finalize_atomic_replace(tmp_path, file_path)
         else:
@@ -926,84 +1016,153 @@ def cmd_add_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
         raise
 
 
+def _find_paired_replace_carets(
+    primary: Dict[str, Any],
+    all_candidates: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """
+    Find paired Caret annotation(s) on the same page for a replace StrikeOut annotation,
+    regardless of whether the primary was addressed via xref:page:xref or logical ID.
+    Returns (paired_records, anomaly_warning_or_none).
+    """
+    if primary["type"] != "StrikeOut":
+        # Check if user explicitly targeted an orphaned _caret
+        base_candidates = [b for b in (primary["nm"], primary["name"]) if b and b.endswith("_caret")]
+        if base_candidates and primary["type"] == "Caret":
+            stem = base_candidates[0][:-6]
+            has_parent = any(
+                c["page"] == primary["page"]
+                and c["type"] == "StrikeOut"
+                and (c["nm"] == stem or c["name"] == stem)
+                for c in all_candidates
+            )
+            if not has_parent:
+                return [], f"插入符批注「{primary['xrefId']}」未找到对应的删除线主批注（孤立插入符）"
+        return [], None
+
+    base_ids: List[str] = []
+    for raw_b in (primary["nm"], primary["name"]):
+        b = str(raw_b or "").strip()
+        if b and not b.endswith("_caret") and b not in base_ids:
+            base_ids.append(b)
+
+    paired: List[Dict[str, Any]] = []
+    seen_xrefs = set()
+    for base in base_ids:
+        caret_name = f"{base}_caret"
+        for c in all_candidates:
+            if c["page"] != primary["page"]:
+                continue
+            if c["xref"] == primary["xref"]:
+                continue
+            if c["type"] != "Caret":
+                continue
+            if c["nm"] == caret_name or c["name"] == caret_name:
+                key = (c["page"], c["xref"])
+                if key not in seen_xrefs:
+                    seen_xrefs.add(key)
+                    paired.append(c)
+
+    if len(paired) == 0 and primary.get("subject") == "替换建议":
+        return [], f"替换建议批注「{primary['xrefId']}」未找到同页配对插入符（可能已孤立或被提前删除）"
+    return paired, None
+
+
 def cmd_delete_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
     file_path = str(req.get("filePath") or "")
-    annot_ids = req.get("annotIds")
+    has_annot_ids = "annotIds" in req and req.get("annotIds") is not None
+    raw_annot_ids = req.get("annotIds")
     target_page = req.get("page")
     author_filter = str(req.get("author") or "").strip().lower()
+    raw_scope = str(req.get("scope") or "").strip().lower()
+    delete_all_on_page, del_all_err = parse_strict_bool(req, "deleteAllOnPage", False)
+    if del_all_err or delete_all_on_page is None:
+        return {"ok": False, "deletedCount": 0, "deletedIds": [], "error": del_all_err or "deleteAllOnPage 必须为布尔值"}
 
     requested_ids: List[str] = []
-    if isinstance(annot_ids, list):
-        for aid in annot_ids:
-            s = str(aid or "").strip()
-            if s and s not in requested_ids:
-                requested_ids.append(s)
+    if has_annot_ids:
+        if not isinstance(raw_annot_ids, list) or len(raw_annot_ids) == 0:
+            return {
+                "ok": False,
+                "deletedCount": 0,
+                "deletedIds": [],
+                "error": "annotIds 必须为非空字符串数组（不可为空数组），已中止删除",
+            }
+        invalid_ids: List[Dict[str, Any]] = []
+        for idx, aid in enumerate(raw_annot_ids):
+            if not isinstance(aid, str) or not aid.strip():
+                invalid_ids.append({"index": idx, "value": aid})
+            else:
+                cleaned = aid.strip()
+                if cleaned not in requested_ids:
+                    requested_ids.append(cleaned)
+        if invalid_ids:
+            return {
+                "ok": False,
+                "deletedCount": 0,
+                "deletedIds": [],
+                "invalidAnnotIds": invalid_ids,
+                "error": f"annotIds 包含空白或非法批注 ID（共 {len(invalid_ids)} 项），已整批拒绝且未删除任何批注",
+            }
 
-    if not requested_ids and not author_filter and target_page is None:
-        return {"ok": False, "error": "请至少指定 annotIds、page 或 author 中的一项删除条件"}
+    if raw_scope and raw_scope not in ("ids", "author", "page"):
+        return {
+            "ok": False,
+            "deletedCount": 0,
+            "deletedIds": [],
+            "error": f"不支持的删除范围 scope={raw_scope!r}，仅支持 ids / author / page",
+        }
+
+    if not requested_ids and not author_filter:
+        if target_page is None:
+            return {
+                "ok": False,
+                "deletedCount": 0,
+                "deletedIds": [],
+                "error": "请至少指定有效的 annotIds、author，或显式授权整页删除（page + scope='page'）",
+            }
+        if raw_scope != "page" and not delete_all_on_page:
+            return {
+                "ok": False,
+                "deletedCount": 0,
+                "deletedIds": [],
+                "error": "按整页删除全部批注必须显式传入 scope=\"page\"（或 deleteAllOnPage: true），已中止删除以防误删整页批注",
+            }
 
     doc = open_pdf_or_raise(file_path)
     deleted_ids: List[str] = []
+    deleted_xref_ids: List[str] = []
     paired_deleted_ids: List[str] = []
+    pairing_anomalies: List[str] = []
     try:
         total = len(doc)
         if target_page is not None:
-            if not _is_strict_int(target_page) or target_page < 1 or target_page > total:
-                return {"ok": False, "error": f"无效的页码 page={target_page}（文档共 {total} 页）"}
+            if not is_strict_int(target_page) or target_page < 1 or target_page > total:
+                return {
+                    "ok": False,
+                    "deletedCount": 0,
+                    "deletedIds": [],
+                    "error": f"无效的页码 page={target_page!r}（文档共 {total} 页，有效范围 1–{total}）",
+                }
             pages_range = [int(target_page)]
         else:
             pages_range = list(range(1, total + 1))
 
-        # Pass 1: resolve full match set BEFORE deleting anything so ambiguous IDs delete zero annotations
-        all_candidates: List[Dict[str, Any]] = []
-        for pno1 in pages_range:
-            page = doc[pno1 - 1]
-            for annot in page.annots() or []:
-                info = annot.info or {}
-                atype = annot.type[1] if annot.type and len(annot.type) > 1 else "Unknown"
-                all_candidates.append(
-                    {
-                        "page": pno1,
-                        "pageObj": page,
-                        "annot": annot,
-                        "xref": annot.xref,
-                        "xrefId": f"xref:{pno1}:{annot.xref}",
-                        "name": str(info.get("name") or "").strip(),
-                        "nm": str(info.get("id") or "").strip(),
-                        "type": atype,
-                        "author": str(info.get("title") or ""),
-                        "content": str(info.get("content") or ""),
-                        "rect": rect_to_list(annot.rect),
-                    }
-                )
-
+        # Pass 1: resolve full match set BEFORE deleting anything so ambiguous or invalid IDs delete zero annotations
+        all_candidates = collect_doc_annotation_records(doc, pages_range=pages_range)
         selected_by_xref: Dict[Tuple[int, int], Dict[str, Any]] = {}
         paired_xrefs: set = set()
 
         if requested_ids:
             ambiguous_details: List[Dict[str, Any]] = []
+            pairing_conflicts: List[Dict[str, Any]] = []
             for req_id in requested_ids:
-                xref_match = re.match(r"^xref:(\d+):(\d+)$", req_id)
-                if xref_match:
-                    want_pno = int(xref_match.group(1))
-                    want_xref = int(xref_match.group(2))
-                    direct = [
-                        c for c in all_candidates
-                        if c["page"] == want_pno and c["xref"] == want_xref
-                    ]
-                    for c in direct:
-                        selected_by_xref[(c["page"], c["xref"])] = c
-                    continue
-
-                direct = [
-                    c for c in all_candidates
-                    if (c["name"] and c["name"] == req_id) or (c["nm"] and c["nm"] == req_id)
-                ]
-                if len(direct) > 1:
+                status, primary, matches = resolve_annot_record_by_id(all_candidates, req_id)
+                if status == "ambiguous":
                     ambiguous_details.append(
                         {
                             "requestedId": req_id,
-                            "matchCount": len(direct),
+                            "matchCount": len(matches),
                             "candidates": [
                                 {
                                     "id": c["xrefId"],
@@ -1013,23 +1172,40 @@ def cmd_delete_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
                                     "content": c["content"][:120],
                                     "rect": c["rect"],
                                 }
-                                for c in direct
+                                for c in matches
                             ],
                         }
                     )
                     continue
+                if status != "ok" or primary is None:
+                    continue
 
-                if len(direct) == 1:
-                    primary = direct[0]
-                    selected_by_xref[(primary["page"], primary["xref"])] = primary
-                    # Also locate paired caret for replace annotations (explicitly tracked)
-                    if not req_id.endswith("_caret"):
-                        caret_name = f"{req_id}_caret"
-                        for c in all_candidates:
-                            if c["page"] == primary["page"] and (c["name"] == caret_name or c["nm"] == caret_name):
-                                key = (c["page"], c["xref"])
-                                selected_by_xref[key] = c
-                                paired_xrefs.add(key)
+                selected_by_xref[(primary["page"], primary["xref"])] = primary
+                paired_carets, anomaly = _find_paired_replace_carets(primary, all_candidates)
+                if anomaly:
+                    pairing_anomalies.append(anomaly)
+                if len(paired_carets) > 1:
+                    pairing_conflicts.append(
+                        {
+                            "requestedId": req_id,
+                            "primaryId": primary["xrefId"],
+                            "pairedCandidates": [
+                                {
+                                    "id": pc["xrefId"],
+                                    "page": pc["page"],
+                                    "type": pc["type"],
+                                    "content": pc["content"][:120],
+                                    "rect": pc["rect"],
+                                }
+                                for pc in paired_carets
+                            ],
+                        }
+                    )
+                    continue
+                for pc in paired_carets:
+                    key = (pc["page"], pc["xref"])
+                    selected_by_xref[key] = pc
+                    paired_xrefs.add(key)
 
             if ambiguous_details:
                 first_amb = ambiguous_details[0]
@@ -1044,23 +1220,43 @@ def cmd_delete_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
                         "为防止误删已中止（0 条被删除）。请改用候选列表中的精确 ID（xref:页码:对象号）或指定 page 后重试。"
                     ),
                 }
+            if pairing_conflicts:
+                first_pc = pairing_conflicts[0]
+                return {
+                    "ok": False,
+                    "ambiguous": True,
+                    "pairingAnomaly": "multiple_paired_carets",
+                    "deletedCount": 0,
+                    "deletedIds": [],
+                    "pairingConflicts": pairing_conflicts,
+                    "error": (
+                        f"替换建议批注「{first_pc['primaryId']}」在同页匹配到 {len(first_pc['pairedCandidates'])} 个候选配对插入符，"
+                        "为防止误删已中止（0 条被删除）。"
+                    ),
+                }
         else:
             for c in all_candidates:
                 match_author = bool(author_filter and author_filter in c["author"].lower())
-                match_page_only = bool(target_page is not None and not author_filter)
+                match_page_only = bool(
+                    target_page is not None
+                    and not author_filter
+                    and (raw_scope == "page" or delete_all_on_page)
+                )
                 if match_author or match_page_only:
                     selected_by_xref[(c["page"], c["xref"])] = c
 
-        # Pass 2: execute deletions for the verified target set
-        for key, c in selected_by_xref.items():
+        # Pass 2: execute deletions for the verified target set in deterministic order
+        for key in sorted(selected_by_xref.keys()):
+            c = selected_by_xref[key]
             c["pageObj"].delete_annot(c["annot"])
-            label_id = c["name"] or c["nm"] or c["xrefId"]
+            label_id = c["id"] or c["nm"] or c["name"] or c["xrefId"]
             deleted_ids.append(label_id)
+            deleted_xref_ids.append(c["xrefId"])
             if key in paired_xrefs:
                 paired_deleted_ids.append(label_id)
 
         if deleted_ids:
-            tmp_path = save_doc_atomic(doc, file_path)
+            tmp_path = save_doc_atomic(doc, file_path, garbage=1)
             doc.close()
             finalize_atomic_replace(tmp_path, file_path)
         else:
@@ -1070,7 +1266,9 @@ def cmd_delete_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
             "ok": True,
             "deletedCount": len(deleted_ids),
             "deletedIds": deleted_ids,
+            "deletedXrefIds": deleted_xref_ids,
             **({"pairedDeletedIds": paired_deleted_ids} if paired_deleted_ids else {}),
+            **({"pairingAnomalies": pairing_anomalies} if pairing_anomalies else {}),
         }
     except Exception:
         try:
@@ -1169,10 +1367,17 @@ def render_region_png_base64(
 
 def cmd_edit_body_text(req: Dict[str, Any]) -> Dict[str, Any]:
     file_path = str(req.get("filePath") or "")
-    edits = req.get("edits") or []
-    dry_run = bool(req.get("dryRun", False))
+    edits = req.get("edits")
+    dry_run, dr_err = parse_strict_bool(req, "dryRun", False)
+    if dr_err or dry_run is None:
+        return {"ok": False, "error": dr_err or "dryRun 必须为布尔值"}
     if not isinstance(edits, list) or len(edits) == 0:
         return {"ok": False, "error": "edits 必须是非空数组"}
+
+    valid_ops = {"replace", "delete", "insert"}
+    valid_modes = {"auto", "inline", "block"}
+    valid_aligns = {"left", "center", "right", "justify"}
+    valid_positions = {"above", "below", "right"}
 
     doc = open_pdf_or_raise(file_path)
     results: List[Dict[str, Any]] = []
@@ -1181,56 +1386,202 @@ def cmd_edit_body_text(req: Dict[str, Any]) -> Dict[str, Any]:
     applied_count = 0
 
     try:
-        # Group edits by page so each page performs:
-        #   1) locate all targets & capture styles/backgrounds
-        #   2) apply all redactions ONCE (never clearing fonts or previously drawn replacements)
-        #   3) register fonts & render all replacements/inserts
-        edits_by_page: Dict[int, List[Tuple[int, Dict[str, Any]]]] = {}
+        total = len(doc)
+        # Phase 0: strictly validate EVERY edit item upfront (zero partial writes on malformed requests)
+        validated_by_page: Dict[int, List[Dict[str, Any]]] = {}
+        validation_errors: List[Dict[str, Any]] = []
+
         for idx, ed in enumerate(edits):
             if not isinstance(ed, dict):
+                validation_errors.append({"index": idx, "ok": False, "error": "修改项必须是对象"})
                 continue
-            page_num = int(ed.get("page") or 1)
-            if page_num < 1 or page_num > len(doc):
-                results.append({"index": idx, "ok": False, "page": page_num, "error": f"页码超出范围 (1–{len(doc)})"})
-                continue
-            edits_by_page.setdefault(page_num, []).append((idx, ed))
 
-        for page_num, page_edits in edits_by_page.items():
+            page_num, pg_err = parse_strict_int(ed, "page", required=True, min_val=1, max_val=total)
+            if pg_err or page_num is None:
+                validation_errors.append({"index": idx, "ok": False, "page": ed.get("page"), "error": pg_err or f"页码超出范围 (1–{total})"})
+                continue
+
+            raw_op = ed.get("operation")
+            if raw_op is None:
+                op = "replace"
+            elif isinstance(raw_op, str) and raw_op.strip().lower() in valid_ops:
+                op = raw_op.strip().lower()
+            else:
+                validation_errors.append({
+                    "index": idx,
+                    "ok": False,
+                    "page": page_num,
+                    "operation": raw_op,
+                    "error": f"不支持的操作类型 operation={raw_op!r}，仅支持 replace / delete / insert",
+                })
+                continue
+
+            raw_new = ed.get("newText")
+            if op in ("replace", "insert"):
+                if not isinstance(raw_new, str) or not raw_new.strip():
+                    validation_errors.append({
+                        "index": idx,
+                        "ok": False,
+                        "page": page_num,
+                        "operation": op,
+                        "error": f"{op} 操作必须提供非空的 newText 字符串（若需删除原文请显式使用 operation='delete'）",
+                    })
+                    continue
+                new_text = raw_new
+            else:
+                new_text = ""
+
+            occ, occ_err = parse_strict_int(ed, "occurrence", default=None, min_val=0)
+            if occ_err:
+                validation_errors.append({"index": idx, "ok": False, "page": page_num, "operation": op, "error": occ_err})
+                continue
+
+            all_occ, all_occ_err = parse_strict_bool(ed, "allOccurrences", False)
+            if all_occ_err or all_occ is None:
+                validation_errors.append({"index": idx, "ok": False, "page": page_num, "operation": op, "error": all_occ_err or "allOccurrences 必须为布尔值"})
+                continue
+
+            allow_shrink, shrink_err = parse_strict_bool(ed, "allowShrinkToFit", True)
+            if shrink_err or allow_shrink is None:
+                validation_errors.append({"index": idx, "ok": False, "page": page_num, "operation": op, "error": shrink_err or "allowShrinkToFit 必须为布尔值"})
+                continue
+
+            mode = str(ed.get("mode") if ed.get("mode") is not None else "auto").strip().lower()
+            if mode not in valid_modes:
+                validation_errors.append({"index": idx, "ok": False, "page": page_num, "operation": op, "error": f"不支持的排版模式 mode={mode!r}"})
+                continue
+
+            align = str(ed.get("align") if ed.get("align") is not None else "left").strip().lower()
+            if align not in valid_aligns:
+                validation_errors.append({"index": idx, "ok": False, "page": page_num, "operation": op, "error": f"不支持的对齐方式 align={align!r}"})
+                continue
+
+            position = str(ed.get("position") if ed.get("position") is not None else "below").strip().lower()
+            if op == "insert" and position not in valid_positions:
+                validation_errors.append({"index": idx, "ok": False, "page": page_num, "operation": op, "error": f"不支持的插入位置 position={position!r}"})
+                continue
+
+            req_font_size = ed.get("fontSize")
+            if req_font_size is not None and (not is_strict_number(req_font_size) or float(req_font_size) <= 0):
+                validation_errors.append({"index": idx, "ok": False, "page": page_num, "operation": op, "error": f"fontSize={req_font_size!r} 必须为正数"})
+                continue
+
+            search_text = str(ed.get("searchText") or "").strip() if ed.get("searchText") is not None else ""
+            raw_rect = ed.get("rect")
+            validated_rect: Optional[fitz.Rect] = None
+            rect_partial_oob = False
+            if raw_rect is not None:
+                validated_rect, rect_err, rect_partial_oob = validate_page_rect(raw_rect, doc[page_num - 1].rect, "rect")
+                if rect_err or validated_rect is None:
+                    validation_errors.append({"index": idx, "ok": False, "page": page_num, "operation": op, "error": rect_err or "rect 无效"})
+                    continue
+
+            if validated_rect is None and not search_text:
+                validation_errors.append({
+                    "index": idx,
+                    "ok": False,
+                    "page": page_num,
+                    "operation": op,
+                    "error": f"{op} 操作需要提供 searchText 或有效的 rect",
+                })
+                continue
+
+            validated_by_page.setdefault(page_num, []).append({
+                "idx": idx,
+                "ed": ed,
+                "pageNum": page_num,
+                "op": op,
+                "searchText": search_text,
+                "newText": new_text,
+                "occurrence": occ,
+                "allOccurrences": all_occ,
+                "mode": mode,
+                "align": align,
+                "position": position,
+                "allowShrink": allow_shrink,
+                "reqFontSize": req_font_size,
+                "reqColor": parse_hex_color(str(ed.get("color") or "")),
+                "reqFontFamily": str(ed.get("fontFamily") or ""),
+                "validatedRect": validated_rect,
+                "rectPartialOob": rect_partial_oob,
+            })
+
+        if validation_errors:
+            doc.close()
+            first_err = validation_errors[0]
+            return {
+                "ok": False,
+                "dryRun": dry_run,
+                "appliedCount": 0,
+                "results": validation_errors,
+                "warnings": warnings,
+                "previews": [],
+                "error": f"第 {first_err['index'] + 1} 项修改参数校验失败：{first_err['error']}",
+            }
+
+        # Phase 1: locate ALL targets across ALL pages, verify consistency, check overlaps/conflicts BEFORE ANY MUTATION!
+        prepared_by_page: Dict[int, List[Dict[str, Any]]] = {}
+        locate_errors: List[Dict[str, Any]] = []
+        conflict_errors: List[Dict[str, Any]] = []
+
+        for page_num, page_edits in validated_by_page.items():
             page = doc[page_num - 1]
-            prepared: List[Dict[str, Any]] = []
+            page_prepared: List[Dict[str, Any]] = []
 
-            # Phase 1: locate all targets & capture styles/backgrounds BEFORE any redaction
-            for idx, ed in page_edits:
-                op = str(ed.get("operation") or "replace").strip().lower()
-                search_text = str(ed.get("searchText") or "").strip()
-                new_text = str(ed.get("newText") if ed.get("newText") is not None else "")
-                occurrence = int(ed.get("occurrence") or 0)
-                all_occurrences = bool(ed.get("allOccurrences", False))
-                mode = str(ed.get("mode") or "auto").strip().lower()
-                align = str(ed.get("align") or "left").strip().lower()
-                allow_shrink = bool(ed.get("allowShrinkToFit", True))
-                req_font_size = ed.get("fontSize")
-                req_color = parse_hex_color(str(ed.get("color") or ""))
-                req_font_family = str(ed.get("fontFamily") or "")
-                raw_rect = ed.get("rect")
+            for spec in page_edits:
+                idx = spec["idx"]
+                ed = spec["ed"]
+                op = spec["op"]
+                search_text = spec["searchText"]
+                occ = spec["occurrence"]
+                all_occ = spec["allOccurrences"]
+                validated_rect: Optional[fitz.Rect] = spec["validatedRect"]
+
+                if spec["rectPartialOob"] and validated_rect is not None:
+                    warnings.append(
+                        f"第 {page_num} 页第 {idx + 1} 项矩形 {rect_to_list(validated_rect)} 部分超出页面裁切边界，已按页内交集处理。"
+                    )
 
                 targets: List[Tuple[fitz.Rect, List[fitz.Quad]]] = []
                 if op == "insert":
-                    if isinstance(raw_rect, list) and len(raw_rect) == 4:
-                        targets.append((fitz.Rect([float(x) for x in raw_rect]), []))
-                    elif search_text:
+                    if validated_rect is not None:
+                        clipped_r = validated_rect & page.rect
+                        if search_text:
+                            groups = find_text_quad_groups_on_page(page, search_text)
+                            if not groups or not any(rects_meaningfully_overlap(quads_to_bounding_rect(g), clipped_r) for g in groups):
+                                locate_errors.append({
+                                    "index": idx,
+                                    "ok": False,
+                                    "page": page_num,
+                                    "operation": op,
+                                    "error": f"rect 与锚点文本「{search_text[:40]}」位置不一致",
+                                })
+                                continue
+                        targets.append((clipped_r, []))
+                    else:
                         groups = find_text_quad_groups_on_page(page, search_text)
                         if not groups:
-                            results.append({"index": idx, "ok": False, "page": page_num, "operation": op, "error": f"未在锚点页找到「{search_text[:40]}」"})
+                            locate_errors.append({"index": idx, "ok": False, "page": page_num, "operation": op, "error": f"未在锚点页找到「{search_text[:40]}」"})
                             continue
                         raw_anchor = ed.get("anchorRect")
-                        anchor_group = (
-                            pick_group_by_anchor(groups, raw_anchor)
-                            if isinstance(raw_anchor, list) and len(raw_anchor) == 4
-                            else groups[min(max(0, occurrence), len(groups) - 1)]
-                        )
+                        if isinstance(raw_anchor, list) and len(raw_anchor) == 4:
+                            anchor_group = pick_group_by_anchor(groups, raw_anchor)
+                        else:
+                            chosen_occ = 0 if occ is None else occ
+                            if chosen_occ < 0 or chosen_occ >= len(groups):
+                                locate_errors.append({
+                                    "index": idx,
+                                    "ok": False,
+                                    "page": page_num,
+                                    "operation": op,
+                                    "occurrence": chosen_occ,
+                                    "matchCount": len(groups),
+                                    "error": f"匹配序号 occurrence={chosen_occ} 超出范围（第 {page_num} 页共命中 {len(groups)} 处，有效范围 0–{len(groups) - 1}）",
+                                })
+                                continue
+                            anchor_group = groups[chosen_occ]
                         anchor = quads_to_bounding_rect(anchor_group)
-                        pos = str(ed.get("position") or "below").strip().lower()
+                        pos = spec["position"]
                         if pos == "above":
                             ins_rect = fitz.Rect(anchor.x0, max(12, anchor.y0 - 24), min(page.rect.width - 24, max(anchor.x1, anchor.x0 + 180)), max(30, anchor.y0 - 2))
                         elif pos == "right":
@@ -1238,32 +1589,72 @@ def cmd_edit_body_text(req: Dict[str, Any]) -> Dict[str, Any]:
                         else:
                             ins_rect = fitz.Rect(anchor.x0, min(page.rect.height - 28, anchor.y1 + 4), min(page.rect.width - 24, max(anchor.x1, anchor.x0 + 240)), min(page.rect.height - 12, anchor.y1 + 40))
                         targets.append((ins_rect, []))
-                    else:
-                        results.append({"index": idx, "ok": False, "page": page_num, "operation": op, "error": "insert 需要提供 rect 或锚点 searchText"})
-                        continue
                 else:
-                    if isinstance(raw_rect, list) and len(raw_rect) == 4:
-                        r = fitz.Rect([float(x) for x in raw_rect])
-                        targets.append((r, [r.quad]))
-                    elif search_text:
+                    if validated_rect is not None:
+                        clipped_r = validated_rect & page.rect
+                        if search_text:
+                            groups = find_text_quad_groups_on_page(page, search_text)
+                            matching_in_rect = [
+                                g for g in groups if rects_meaningfully_overlap(quads_to_bounding_rect(g), clipped_r)
+                            ]
+                            if not matching_in_rect:
+                                locate_errors.append({
+                                    "index": idx,
+                                    "ok": False,
+                                    "page": page_num,
+                                    "operation": op,
+                                    "error": f"指定的 rect {rect_to_list(clipped_r)} 内未包含 searchText「{search_text[:40]}」，已拒绝执行",
+                                })
+                                continue
+                            targets.append((quads_to_bounding_rect(matching_in_rect[0]), matching_in_rect[0]))
+                        else:
+                            region_text = (page.get_text("text", clip=clipped_r) or "").strip()
+                            if op == "delete" and not region_text:
+                                locate_errors.append({
+                                    "index": idx,
+                                    "ok": False,
+                                    "page": page_num,
+                                    "operation": op,
+                                    "error": f"指定矩形区域 {rect_to_list(clipped_r)} 内没有可删除的文本内容，已拒绝执行",
+                                })
+                                continue
+                            targets.append((clipped_r, [clipped_r.quad]))
+                    else:
                         groups = find_text_quad_groups_on_page(page, search_text)
                         if not groups:
-                            results.append({"index": idx, "ok": False, "page": page_num, "operation": op, "error": f"在第 {page_num} 页未找到「{search_text[:60]}」"})
+                            locate_errors.append({"index": idx, "ok": False, "page": page_num, "operation": op, "error": f"在第 {page_num} 页未找到「{search_text[:60]}」"})
                             continue
-                        if all_occurrences:
+                        if all_occ:
+                            if occ is not None:
+                                locate_errors.append({
+                                    "index": idx,
+                                    "ok": False,
+                                    "page": page_num,
+                                    "operation": op,
+                                    "error": "allOccurrences=true 时不能同时指定 occurrence",
+                                })
+                                continue
                             for g in groups:
                                 targets.append((quads_to_bounding_rect(g), g))
                         else:
                             raw_anchor = ed.get("anchorRect")
-                            chosen = (
-                                pick_group_by_anchor(groups, raw_anchor)
-                                if isinstance(raw_anchor, list) and len(raw_anchor) == 4
-                                else groups[min(max(0, occurrence), len(groups) - 1)]
-                            )
+                            if isinstance(raw_anchor, list) and len(raw_anchor) == 4:
+                                chosen = pick_group_by_anchor(groups, raw_anchor)
+                            else:
+                                chosen_occ = 0 if occ is None else occ
+                                if chosen_occ < 0 or chosen_occ >= len(groups):
+                                    locate_errors.append({
+                                        "index": idx,
+                                        "ok": False,
+                                        "page": page_num,
+                                        "operation": op,
+                                        "occurrence": chosen_occ,
+                                        "matchCount": len(groups),
+                                        "error": f"匹配序号 occurrence={chosen_occ} 超出范围（第 {page_num} 页共命中 {len(groups)} 处，有效范围 0–{len(groups) - 1}）",
+                                    })
+                                    continue
+                                chosen = groups[chosen_occ]
                             targets.append((quads_to_bounding_rect(chosen), chosen))
-                    else:
-                        results.append({"index": idx, "ok": False, "page": page_num, "operation": op, "error": "replace/delete 需要提供 searchText 或 rect"})
-                        continue
 
                 captured: List[Dict[str, Any]] = []
                 for trect, tquads in targets:
@@ -1271,24 +1662,109 @@ def cmd_edit_body_text(req: Dict[str, Any]) -> Dict[str, Any]:
                     bg_rgb = sample_background_color(page, trect)
                     captured.append({"rect": trect, "quads": tquads, "style": style, "bg": bg_rgb})
 
-                prepared.append({
-                    "idx": idx,
-                    "op": op,
-                    "searchText": search_text,
-                    "newText": new_text,
-                    "mode": mode,
-                    "align": align,
-                    "allowShrink": allow_shrink,
-                    "reqFontSize": req_font_size,
-                    "reqColor": req_color,
-                    "reqFontFamily": req_font_family,
+                page_prepared.append({
+                    **spec,
                     "captured": captured,
                 })
 
-            if not prepared:
-                continue
+            # Conflict & idempotent deduplication check on this page
+            accepted: List[Dict[str, Any]] = []
+            for item in page_prepared:
+                is_exact_dup = False
+                has_conflict = False
+                item_rects = [cap["rect"] for cap in item["captured"]]
+                for existing in accepted:
+                    ex_rects = [cap["rect"] for cap in existing["captured"]]
+                    overlapping_pair = None
+                    for ir in item_rects:
+                        for er in ex_rects:
+                            if rects_meaningfully_overlap(ir, er):
+                                overlapping_pair = (ir, er)
+                                break
+                        if overlapping_pair:
+                            break
+                    if not overlapping_pair:
+                        continue
 
-            # Phase 2: queue ALL redactions on this page and apply ONCE
+                    # Overlapping targets found: identical operation -> idempotent dedup; different -> conflict!
+                    same_target_set = (
+                        len(item_rects) == len(ex_rects)
+                        and all(
+                            abs(a.x0 - b.x0) <= 1.0
+                            and abs(a.y0 - b.y0) <= 1.0
+                            and abs(a.x1 - b.x1) <= 1.0
+                            and abs(a.y1 - b.y1) <= 1.0
+                            for a, b in zip(item_rects, ex_rects)
+                        )
+                    )
+                    same_op_and_payload = (
+                        item["op"] == existing["op"]
+                        and item["newText"] == existing["newText"]
+                        and item["reqFontSize"] == existing["reqFontSize"]
+                        and item["reqColor"] == existing["reqColor"]
+                        and item["reqFontFamily"] == existing["reqFontFamily"]
+                    )
+                    if same_target_set and same_op_and_payload:
+                        is_exact_dup = True
+                        warnings.append(
+                            f"第 {page_num} 页第 {item['idx'] + 1} 项与第 {existing['idx'] + 1} 项为重复相同修改，已按幂等去重。"
+                        )
+                        break
+                    else:
+                        has_conflict = True
+                        conflict_errors.append({
+                            "page": page_num,
+                            "editIndices": [existing["idx"], item["idx"]],
+                            "existingOp": existing["op"],
+                            "existingNewText": existing["newText"][:80],
+                            "conflictingOp": item["op"],
+                            "conflictingNewText": item["newText"][:80],
+                            "rect": rect_to_list(overlapping_pair[0]),
+                            "error": (
+                                f"第 {page_num} 页存在目标区域重叠的冲突修改（第 {existing['idx'] + 1} 项与第 {item['idx'] + 1} 项），"
+                                "已中止写入，请确认保留哪一项修改。"
+                            ),
+                        })
+                        break
+
+                if not has_conflict and not is_exact_dup:
+                    accepted.append(item)
+
+            if accepted:
+                prepared_by_page[page_num] = accepted
+
+        if conflict_errors:
+            doc.close()
+            first_c = conflict_errors[0]
+            return {
+                "ok": False,
+                "conflict": True,
+                "dryRun": dry_run,
+                "appliedCount": 0,
+                "conflicts": conflict_errors,
+                "results": locate_errors,
+                "warnings": warnings,
+                "previews": [],
+                "error": first_c["error"],
+            }
+
+        if locate_errors:
+            doc.close()
+            first_le = locate_errors[0]
+            return {
+                "ok": False,
+                "dryRun": dry_run,
+                "appliedCount": 0,
+                "results": locate_errors,
+                "warnings": warnings,
+                "previews": [],
+                "error": first_le["error"],
+            }
+
+        # Phase 2 & 3: execute redactions and text placement cleanly per page
+        layout_failures: List[Dict[str, Any]] = []
+        for page_num, prepared in prepared_by_page.items():
+            page = doc[page_num - 1]
             has_redaction = False
             for item in prepared:
                 if item["op"] in ("replace", "delete"):
@@ -1308,7 +1784,6 @@ def cmd_edit_body_text(req: Dict[str, Any]) -> Dict[str, Any]:
                     graphics=fitz.PDF_REDACT_LINE_ART_NONE,
                 )
 
-            # Phase 3: register fonts and draw all replacement/insert text cleanly
             reg_set = set()
             for item in prepared:
                 idx = item["idx"]
@@ -1371,6 +1846,7 @@ def cmd_edit_body_text(req: Dict[str, Any]) -> Dict[str, Any]:
                             else:
                                 use_block = True
 
+                        verify_box = fitz.Rect(trect)
                         if not use_block:
                             if font_path and font_alias not in reg_set:
                                 page.insert_font(fontname=font_alias, fontfile=font_path)
@@ -1384,6 +1860,12 @@ def cmd_edit_body_text(req: Dict[str, Any]) -> Dict[str, Any]:
                                 color=color_rgb,
                             )
                             placed_mode = "inline"
+                            verify_box = fitz.Rect(
+                                max(0.0, trect.x0 - 4.0),
+                                max(0.0, min(trect.y0, by - used_fs * 1.3) - 4.0),
+                                min(page.rect.width, max(trect.x1, trect.x0 + max(trect.width, used_fs * len(new_text) + 20.0)) + 6.0),
+                                min(page.rect.height, max(trect.y1, by + used_fs * 0.5) + 4.0),
+                            )
                         else:
                             placed_mode = "block"
                             box_right = (
@@ -1393,6 +1875,12 @@ def cmd_edit_body_text(req: Dict[str, Any]) -> Dict[str, Any]:
                             )
                             box_bottom = min(page.rect.height - 14.0, max(trect.y1 + fs * 1.6, trect.y0 + fs * 2.2))
                             box_rect = fitz.Rect(trect.x0, max(0, trect.y0 - 1.0), box_right, box_bottom)
+                            verify_box = fitz.Rect(
+                                max(0.0, box_rect.x0 - 2.0),
+                                max(0.0, box_rect.y0 - 2.0),
+                                min(page.rect.width, box_rect.x1 + 2.0),
+                                min(page.rect.height, box_rect.y1 + 2.0),
+                            )
                             spare_h, scale = insert_htmlbox_with_font(
                                 page,
                                 box_rect,
@@ -1410,6 +1898,22 @@ def cmd_edit_body_text(req: Dict[str, Any]) -> Dict[str, Any]:
                             if spare_h is not None and spare_h < 0:
                                 warnings.append(f"第 {page_num} 页替换框空间不足，部分文字可能被截断。")
 
+                        # Verify new text is actually readable in the rendered page before committing to disk
+                        readback_raw = (page.get_text("text", clip=verify_box) or "").strip()
+                        norm_new = normalize_for_match(new_text)
+                        norm_rb = normalize_for_match(readback_raw)
+                        probe_token = norm_new[: min(12, len(norm_new))]
+                        visibility_ok = bool(probe_token and probe_token in norm_rb) or bool(readback_raw)
+                        if not visibility_ok:
+                            layout_failures.append({
+                                "index": idx,
+                                "ok": False,
+                                "page": page_num,
+                                "operation": op,
+                                "error": f"第 {page_num} 页新文本排版落点核验失败（区域内未检出新写入文字），已中止提交以保留原文",
+                            })
+                            continue
+
                         if len(preview_targets) < 2:
                             preview_targets.append((page_num, trect, f"第 {page_num} 页修改后预览"))
 
@@ -1424,6 +1928,7 @@ def cmd_edit_body_text(req: Dict[str, Any]) -> Dict[str, Any]:
                                 "rect": rect_to_list(trect),
                                 "searchText": search_text[:80],
                                 "newText": new_text[:120],
+                                "visibilityVerified": True,
                             }
                         )
                         applied_count += 1
@@ -1443,6 +1948,18 @@ def cmd_edit_body_text(req: Dict[str, Any]) -> Dict[str, Any]:
                             }
                         )
                         applied_count += 1
+
+        if layout_failures:
+            doc.close()
+            return {
+                "ok": False,
+                "dryRun": dry_run,
+                "appliedCount": 0,
+                "results": layout_failures,
+                "warnings": warnings,
+                "previews": [],
+                "error": layout_failures[0]["error"],
+            }
 
         # Render local visual previews BEFORE closing doc
         previews: List[Dict[str, Any]] = []
@@ -1506,8 +2023,12 @@ def cmd_edit_body_text(req: Dict[str, Any]) -> Dict[str, Any]:
 
 def cmd_render_page(req: Dict[str, Any]) -> Dict[str, Any]:
     file_path = str(req.get("filePath") or "")
-    page_num = int(req.get("page") or 1)
-    dpi = int(req.get("dpi") or 150)
+    page_num, pg_err = parse_strict_int(req, "page", default=1, min_val=1)
+    if pg_err or page_num is None:
+        return {"ok": False, "error": pg_err or "page 必须为 >= 1 的整数"}
+    dpi, dpi_err = parse_strict_int(req, "dpi", default=150, min_val=72, max_val=250)
+    if dpi_err or dpi is None:
+        return {"ok": False, "error": dpi_err or "dpi 必须为 72–250 的整数"}
     raw_rect = req.get("rect")
     crop_norm = req.get("cropNormalized")
 
@@ -1517,8 +2038,11 @@ def cmd_render_page(req: Dict[str, Any]) -> Dict[str, Any]:
             return {"ok": False, "error": f"页码超出范围 (1–{len(doc)})"}
         page = doc[page_num - 1]
         clip: Optional[fitz.Rect] = None
-        if isinstance(raw_rect, list) and len(raw_rect) == 4:
-            clip = fitz.Rect([float(x) for x in raw_rect])
+        if raw_rect is not None:
+            valid_r, r_err, _ = validate_page_rect(raw_rect, page.rect, "rect")
+            if r_err or valid_r is None:
+                return {"ok": False, "error": r_err or "rect 参数无效"}
+            clip = valid_r
         elif isinstance(crop_norm, dict):
             nx = float(crop_norm.get("x", 0))
             ny = float(crop_norm.get("y", 0))
@@ -1799,13 +2323,19 @@ def cmd_insert_image(req: Dict[str, Any]) -> Dict[str, Any]:
         except Exception:
             pass
 
-    new_page = bool(req.get("newPage", False))
-    page_num = int(req.get("page") or 1)
+    new_page, np_err = parse_strict_bool(req, "newPage", False)
+    if np_err or new_page is None:
+        return {"ok": False, "error": np_err or "newPage 必须为布尔值"}
+    page_num, pg_err = parse_strict_int(req, "page", default=1, min_val=1)
+    if pg_err or page_num is None:
+        return {"ok": False, "error": pg_err or "page 必须为 >= 1 的整数"}
     raw_rect = req.get("rect")
 
     doc = open_pdf_or_raise(file_path)
     try:
         if new_page:
+            if page_num > len(doc) and len(doc) > 0:
+                return {"ok": False, "error": f"页码超出范围 (1–{len(doc)})"}
             base_rect = doc[min(max(0, page_num - 1), len(doc) - 1)].rect if len(doc) > 0 else fitz.Rect(0, 0, 595, 842)
             insert_at = min(len(doc), max(0, page_num))
             page = doc.new_page(pno=insert_at, width=base_rect.width, height=base_rect.height)
@@ -1816,8 +2346,11 @@ def cmd_insert_image(req: Dict[str, Any]) -> Dict[str, Any]:
             page = doc[page_num - 1]
             target_page_1 = page_num
 
-        if isinstance(raw_rect, list) and len(raw_rect) == 4:
-            target_rect = fitz.Rect([float(x) for x in raw_rect])
+        if raw_rect is not None:
+            valid_r, r_err, _ = validate_page_rect(raw_rect, page.rect, "rect")
+            if r_err or valid_r is None:
+                return {"ok": False, "error": r_err or "rect 参数无效"}
+            target_rect = valid_r
         else:
             margin = 48.0
             max_w = max(60.0, page.rect.width - margin * 2)
@@ -1910,15 +2443,28 @@ def cmd_manage_pages(req: Dict[str, Any]) -> Dict[str, Any]:
                 stem, ext = os.path.splitext(file_path)
                 output_path = f"{stem}_extracted_{int(time.time())}{ext or '.pdf'}"
             final_out = ensure_unique_output_path(output_path, file_path)
+            src_toc = doc.get_toc(simple=True) or []
+            remapped_toc, dropped_bookmarks = remap_toc_for_pages(src_toc, valid_pages)
             out_doc = fitz.open()
             try:
                 for pno1 in valid_pages:
                     out_doc.insert_pdf(doc, from_page=pno1 - 1, to_page=pno1 - 1)
+                if remapped_toc:
+                    out_doc.set_toc(remapped_toc)
                 out_doc.save(final_out, garbage=3, deflate=True)
             finally:
                 out_doc.close()
             doc.close()
-            return {"ok": True, "action": "extract_pages", "extractedPages": valid_pages, "outputPath": final_out, "pageCount": len(valid_pages)}
+            return {
+                "ok": True,
+                "action": "extract_pages",
+                "extractedPages": valid_pages,
+                "outputPath": final_out,
+                "pageCount": len(valid_pages),
+                "sourceBookmarkCount": len(src_toc),
+                "bookmarksPreserved": len(remapped_toc),
+                "bookmarksDropped": dropped_bookmarks,
+            }
 
         if action == "save_copy":
             if not output_path:
@@ -2037,16 +2583,29 @@ def cmd_manage_pages(req: Dict[str, Any]) -> Dict[str, Any]:
                     return {"ok": False, "error": f"split 包含无效页码区间：{r}（文档共 {total} 页）"}
                 validated_ranges.append((int(r[0]), int(r[1])))
             stem = os.path.splitext(os.path.basename(file_path))[0]
+            src_toc = doc.get_toc(simple=True) or []
             outputs: List[Dict[str, Any]] = []
             for idx, (s, e) in enumerate(validated_ranges):
                 dest = ensure_unique_output_path(os.path.join(output_dir, f"{stem}_part{idx + 1}.pdf"), file_path)
+                part_pages = list(range(s, e + 1))
+                remapped_toc, dropped_bm = remap_toc_for_pages(src_toc, part_pages)
                 part_doc = fitz.open()
                 try:
                     part_doc.insert_pdf(doc, from_page=s - 1, to_page=e - 1)
+                    if remapped_toc:
+                        part_doc.set_toc(remapped_toc)
                     part_doc.save(dest, garbage=3, deflate=True)
                 finally:
                     part_doc.close()
-                outputs.append({"part": idx + 1, "startPage": s, "endPage": e, "outputPath": dest, "pageCount": e - s + 1})
+                outputs.append({
+                    "part": idx + 1,
+                    "startPage": s,
+                    "endPage": e,
+                    "outputPath": dest,
+                    "pageCount": e - s + 1,
+                    "bookmarksPreserved": len(remapped_toc),
+                    "bookmarksDropped": dropped_bm,
+                })
             doc.close()
             return {"ok": len(outputs) > 0, "action": "split", "outputs": outputs}
 

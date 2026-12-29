@@ -2,6 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { formatUserMessageForWire, runAgentConversationTurn } from '../src/core/agentRunner.ts';
 import { TurnLifecycleManager } from '../src/core/turnManager.ts';
+import {
+  PdfDocumentSessionManager,
+  createEmptyPdfSession,
+  isSamePdfDocument,
+  type PdfSessionSnapshot,
+} from '../src/core/pdfSessionManager.ts';
 import { PdfHostAdapter } from '../src/hosts/pdf/pdfAdapter.ts';
 import { WordHostAdapter, parseResolveTrackedChangesArgs } from '../src/hosts/word/wordAdapter.ts';
 import { ExcelHostAdapter } from '../src/hosts/excel/excelAdapter.ts';
@@ -607,4 +613,795 @@ test('PowerPoint added-shape deletes cleanly when host supports shape.delete()',
     delete (globalThis as Record<string, unknown>).PowerPoint;
     delete (globalThis as Record<string, unknown>).Office;
   }
+});
+
+test('Review 9855477 Issue 05 & 23: PowerPoint undo blocks overwriting manual text/format/replaced-shape edits and rejects missing text', async () => {
+  (globalThis as Record<string, unknown>).Office = {
+    context: {
+      document: { url: 'D:/Course/Lesson1.pptx' },
+      requirements: { isSetSupported: () => true },
+    },
+  };
+  let shapes: Array<Record<string, unknown>> = [];
+  const makeShape = (id: string, name: string, text: string) => ({
+    id,
+    name,
+    type: 'TextBox',
+    load: () => {},
+    textFrame: {
+      load: () => {},
+      hasText: true,
+      textRange: {
+        text,
+        load: () => {},
+        font: { name: 'Arial', size: 18, bold: false, italic: false, color: '#000000', load: () => {} },
+      },
+    },
+  });
+  shapes.push(makeShape('3', 'Title 3', 'Original Text'));
+  const slide = {
+    id: 'S1',
+    load: () => {},
+    shapes: {
+      get items() {
+        return shapes;
+      },
+      load: () => {},
+      getItem: (id: string) => {
+        const hit = shapes.find((s) => s.id === id);
+        if (!hit) throw new Error('missing ' + id);
+        return hit;
+      },
+    },
+  };
+  (globalThis as Record<string, unknown>).PowerPoint = {
+    run: async (fn: (ctx: unknown) => Promise<unknown>) =>
+      fn({
+        presentation: {
+          slides: { items: [slide], load: () => {}, getItem: () => slide },
+          getSelectedSlides: () => ({ items: [slide], load: () => {} }),
+        },
+        sync: async () => {},
+      }),
+  };
+
+  try {
+    const adapter = new PowerPointHostAdapter();
+    // Issue 23: direct adapter call missing text must fail without wiping shape
+    const badCall = await adapter.executeTool({
+      id: 'p_bad',
+      name: 'ppt_update_shape_text',
+      args: { slideIndex: 1, shapeId: '3' },
+    });
+    assert.equal(badCall.ok, false);
+    assert.equal(
+      ((shapes[0]!.textFrame as Record<string, unknown>).textRange as Record<string, unknown>).text,
+      'Original Text',
+    );
+
+    // AI updates text
+    const okWrite = await adapter.executeTool({
+      id: 'p_ok',
+      name: 'ppt_update_shape_text',
+      args: { slideIndex: 1, shapeId: '3', text: 'AI Draft Text' },
+    });
+    assert.equal(okWrite.ok, true);
+    assert.equal(adapter.getUndoDepth(), 1);
+
+    // 1) User manually edits text after AI -> undo must detect conflict, preserve user text, keep stack top!
+    const tr = (shapes[0]!.textFrame as Record<string, unknown>).textRange as Record<string, unknown>;
+    tr.text = 'User Manual Edit';
+    const conflictText = await adapter.undoLastMutation();
+    assert.equal(conflictText.ok, false);
+    assert.equal(tr.text, 'User Manual Edit');
+    assert.equal(adapter.getUndoDepth(), 1);
+
+    // 2) Restore AI text, then user adds new bold formatting -> undo must detect conflict and keep stack top!
+    tr.text = 'AI Draft Text';
+    (tr.font as Record<string, unknown>).bold = true;
+    const conflictFmt = await adapter.undoLastMutation();
+    assert.equal(conflictFmt.ok, false);
+    assert.equal((tr.font as Record<string, unknown>).bold, true);
+    assert.equal(adapter.getUndoDepth(), 1);
+
+    // 3) Shape replaced by another shape with SAME name but DIFFERENT ID -> must refuse to overwrite
+    shapes = [makeShape('99', 'Title 3', 'AI Draft Text')];
+    const conflictId = await adapter.undoLastMutation();
+    assert.equal(conflictId.ok, false);
+    assert.equal(adapter.getUndoDepth(), 1);
+
+    // 4) Restore original shape matching AI post-write state -> normal undo succeeds!
+    shapes = [makeShape('3', 'Title 3', 'AI Draft Text')];
+    const okUndo = await adapter.undoLastMutation();
+    assert.equal(okUndo.ok, true, okUndo.message);
+    assert.equal(
+      ((shapes[0]!.textFrame as Record<string, unknown>).textRange as Record<string, unknown>).text,
+      'Original Text',
+    );
+    assert.equal(adapter.getUndoDepth(), 0);
+  } finally {
+    delete (globalThis as Record<string, unknown>).PowerPoint;
+    delete (globalThis as Record<string, unknown>).Office;
+  }
+});
+
+test('Review 9855477 Excel fixes: Issues 10, 11, 13, 14, 18, 19, 20', async () => {
+  // Build rich multi-sheet mock Excel host
+  interface CellState {
+    value: unknown;
+    formula: unknown;
+    valueType: string;
+    numberFormat: string;
+  }
+  const makeGridSheet = (id: string, name: string, rows: number, cols: number) => {
+    const grid: CellState[][] = Array.from({ length: rows }, () =>
+      Array.from({ length: cols }, () => ({
+        value: '',
+        formula: '',
+        valueType: 'Empty',
+        numberFormat: 'General',
+      })),
+    );
+    const makeRange = (r0: number, c0: number, rCnt: number, cCnt: number) => {
+      const colLetter = (idx: number) => {
+        let n = idx + 1;
+        let s = '';
+        while (n > 0) {
+          const rem = (n - 1) % 26;
+          s = String.fromCharCode(65 + rem) + s;
+          n = Math.floor((n - 1) / 26);
+        }
+        return s;
+      };
+      const quotedName = /[\s!']/.test(name) ? `'${name.replace(/'/g, "''")}'` : name;
+      const startRef = `${colLetter(c0)}${r0 + 1}`;
+      const endRef = `${colLetter(c0 + cCnt - 1)}${r0 + rCnt}`;
+      const localRef = rCnt === 1 && cCnt === 1 ? startRef : `${startRef}:${endRef}`;
+      return {
+        isNullObject: false,
+        address: `${quotedName}!${localRef}`,
+        rowIndex: r0,
+        columnIndex: c0,
+        rowCount: rCnt,
+        columnCount: cCnt,
+        format: { autofitColumns: () => {} },
+        load: () => {},
+        get values() {
+          return Array.from({ length: rCnt }, (_, r) =>
+            Array.from({ length: cCnt }, (_, c) => grid[r0 + r]?.[c0 + c]?.value ?? ''),
+          );
+        },
+        get formulas() {
+          return Array.from({ length: rCnt }, (_, r) =>
+            Array.from({ length: cCnt }, (_, c) => grid[r0 + r]?.[c0 + c]?.formula ?? ''),
+          );
+        },
+        set formulas(mat: unknown[][]) {
+          for (let r = 0; r < mat.length; r++) {
+            for (let c = 0; c < (mat[r]?.length ?? 0); c++) {
+              const cell = grid[r0 + r]?.[c0 + c];
+              if (cell) {
+                cell.formula = mat[r]![c];
+                cell.value = mat[r]![c];
+                cell.valueType = typeof mat[r]![c] === 'number' ? 'Double' : 'String';
+              }
+            }
+          }
+        },
+        get valueTypes() {
+          return Array.from({ length: rCnt }, (_, r) =>
+            Array.from({ length: cCnt }, (_, c) => grid[r0 + r]?.[c0 + c]?.valueType ?? 'Empty'),
+          );
+        },
+        get numberFormat() {
+          return Array.from({ length: rCnt }, (_, r) =>
+            Array.from({ length: cCnt }, (_, c) => grid[r0 + r]?.[c0 + c]?.numberFormat ?? 'General'),
+          );
+        },
+        set numberFormat(mat: string[][]) {
+          for (let r = 0; r < mat.length; r++) {
+            for (let c = 0; c < (mat[r]?.length ?? 0); c++) {
+              const cell = grid[r0 + r]?.[c0 + c];
+              if (cell) cell.numberFormat = mat[r]![c]!;
+            }
+          }
+        },
+        getCell(dr: number, dc: number) {
+          return makeRange(r0 + dr, c0 + dc, 1, 1);
+        },
+        getResizedRange(dr: number, dc: number) {
+          return makeRange(r0, c0, rCnt + dr, cCnt + dc);
+        },
+        getDirectPrecedents() {
+          if (depMode === 'throw') throw new Error('Simulated Host API failure');
+          const err = new Error('ItemNotFound') as Error & { code: string };
+          err.code = 'ItemNotFound';
+          throw err;
+        },
+        getDirectDependents() {
+          if (depMode === 'throw') throw new Error('Simulated Host API failure');
+          const err = new Error('ItemNotFound') as Error & { code: string };
+          err.code = 'ItemNotFound';
+          throw err;
+        },
+      };
+    };
+
+    const parseLocal = (addr: string) => {
+      if (addr.includes('!')) throw new Error(`Invalid local address with bang: ${addr}`);
+      const [a, b] = addr.split(':');
+      const parseCell = (tok: string) => {
+        const m = /^([A-Z]+)(\d+)$/i.exec(tok.trim());
+        if (!m) throw new Error(`Invalid cell: ${tok}`);
+        let col = 0;
+        for (const ch of m[1]!.toUpperCase()) col = col * 26 + (ch.charCodeAt(0) - 64);
+        return { r: Number(m[2]) - 1, c: col - 1 };
+      };
+      const s = parseCell(a!);
+      const e = b ? parseCell(b) : s;
+      return { r0: s.r, c0: s.c, rCnt: e.r - s.r + 1, cCnt: e.c - s.c + 1 };
+    };
+
+    return {
+      id,
+      name,
+      grid,
+      load: () => {},
+      getRange: (addr: string) => {
+        const { r0, c0, rCnt, cCnt } = parseLocal(addr);
+        return makeRange(r0, c0, rCnt, cCnt);
+      },
+      getUsedRangeOrNullObject: () => makeRange(0, 0, rows, cols),
+    };
+  };
+
+  let depMode: 'none' | 'throw' = 'none';
+  const wsBang = makeGridSheet('ID_BANG', '2026 Q4! 汇总', 10, 10);
+  wsBang.grid[1]![2] = { value: 100, formula: 100, valueType: 'Double', numberFormat: 'General' }; // C2
+  wsBang.grid[0]![0] = { value: 'Sheet1-A1', formula: 'Sheet1-A1', valueType: 'String', numberFormat: '@' };
+
+  const wsBig = makeGridSheet('ID_BIG', '数据主表', 2005, 65);
+  wsBig.grid[0]![0] = { value: 'Sheet2-A1', formula: 'Sheet2-A1', valueType: 'String', numberFormat: '¥#,##0.00' };
+  wsBig.grid[2]![3] = { value: '#DIV/0!', formula: '=1/0', valueType: 'Error', numberFormat: 'General' }; // D3 real error
+  wsBig.grid[3]![3] = { value: '#N/A', formula: '#N/A', valueType: 'String', numberFormat: '@' }; // D4 plain text #N/A
+  wsBig.grid[500]![2] = { value: '#DIV/0!', formula: '=1/0', valueType: 'Error', numberFormat: 'General' }; // C501 beyond row 500
+  wsBig.grid[0]![50] = { value: '#NAME?', formula: '=BADFN()', valueType: 'Error', numberFormat: 'General' }; // AY1 beyond col 50
+  wsBig.grid[2000]![0] = { value: 'R2001', formula: 'R2001', valueType: 'String', numberFormat: 'General' }; // A2001 beyond row 2000
+  wsBig.grid[0]![60] = { value: 'COL61_HIT', formula: 'COL61_HIT', valueType: 'String', numberFormat: 'General' }; // BI1 beyond col 60
+
+  const sheets = [wsBang, wsBig];
+  (globalThis as Record<string, unknown>).Excel = {
+    CalculationType: { recalculate: 1 },
+    run: async (fn: (ctx: unknown) => Promise<unknown>) =>
+      fn({
+        workbook: {
+          worksheets: {
+            items: sheets,
+            load: () => {},
+            getActiveWorksheet: () => wsBang,
+            getItem: (n: string) => {
+              const hit = sheets.find((s) => s.name === n);
+              if (!hit) throw new Error(`Sheet not found: ${n}`);
+              return hit;
+            },
+          },
+        },
+        application: { calculate: () => {} },
+        sync: async () => {},
+      }),
+  };
+
+  try {
+    const adapter = new ExcelHostAdapter();
+
+    // Issue 20: startCell tail validation rejects A1:XFE9999999 and dimension mismatch
+    assert.equal(
+      adapter.validateToolCall({
+        id: 'v1',
+        name: 'excel_write_range',
+        args: { startCell: 'A1:XFE9999999', data: [[1]] },
+      }).ok,
+      false,
+    );
+    assert.equal(
+      adapter.validateToolCall({
+        id: 'v2',
+        name: 'excel_write_range',
+        args: { startCell: 'A1:B2', data: [[1]] },
+      }).ok,
+      false,
+    );
+    assert.equal(
+      adapter.validateToolCall({
+        id: 'v3',
+        name: 'excel_write_range',
+        args: { startCell: 'XFD1048576', data: [[1]] },
+      }).ok,
+      true,
+    );
+
+    // Issue 10 & Issue 14: Sheet name containing '!' writes and undoes cleanly WITHOUT clobbering user's format
+    const w1 = await adapter.executeTool({
+      id: 'x10',
+      name: 'excel_write_range',
+      args: { sheetName: '2026 Q4! 汇总', startCell: 'C2', data: [[250]], autoFitColumns: false },
+    });
+    assert.equal(w1.ok, true);
+    assert.equal(wsBang.grid[1]![2]!.value, 250);
+    // User manually changes C2's numberFormat to 0.0000%
+    wsBang.grid[1]![2]!.numberFormat = '0.0000%';
+    const u1 = await adapter.undoLastMutation();
+    assert.equal(u1.ok, true, u1.message);
+    assert.equal(wsBang.grid[1]![2]!.value, 100);
+    assert.equal(wsBang.grid[1]![2]!.numberFormat, '0.0000%', 'User numberFormat must survive value-only undo!');
+
+    // Issue 11 & Issue 18: Cross-sheet read returns actual resolved sheetName AND matching numberFormat matrix
+    const rCross = await adapter.executeTool({
+      id: 'x11',
+      name: 'excel_read_range',
+      args: { address: "'数据主表'!A1:A1" },
+    });
+    assert.equal(rCross.ok, true);
+    const rOut = rCross.output as { sheetName: string; values: unknown[][]; numberFormat: string[][] };
+    assert.equal(rOut.sheetName, '数据主表');
+    assert.equal(rOut.values[0]?.[0], 'Sheet2-A1');
+    assert.equal(rOut.numberFormat[0]?.[0], '¥#,##0.00');
+
+    // Issue 13 & Issue 19: scan_errors rejects missing sheet, finds C501 & AY1, ignores plain-text #N/A!
+    const badScan = await adapter.executeTool({
+      id: 'x13_missing',
+      name: 'excel_scan_errors',
+      args: { sheetName: 'NonExistentSheet' },
+    });
+    assert.equal(badScan.ok, false);
+
+    const fullScan = await adapter.executeTool({
+      id: 'x13_full',
+      name: 'excel_scan_errors',
+      args: { sheetName: '数据主表' },
+    });
+    assert.equal(fullScan.ok, true);
+    const scanOut = fullScan.output as {
+      errorCount: number;
+      scanComplete: boolean;
+      errors: Array<{ cell: string; error: string }>;
+    };
+    assert.equal(scanOut.scanComplete, true);
+    assert.deepEqual(
+      scanOut.errors.map((e) => e.cell).sort(),
+      ['AY1', 'C501', 'D3'],
+      'Must detect D3, C501, AY1 while NOT flagging plain-text D4 #N/A',
+    );
+
+    // Partial scan (maxScanRows=100) must report scanComplete=false & truncated=true
+    const partialScan = await adapter.executeTool({
+      id: 'x13_partial',
+      name: 'excel_scan_errors',
+      args: { sheetName: '数据主表', maxScanRows: 100 },
+    });
+    assert.equal(partialScan.ok, true);
+    assert.equal((partialScan.output as { scanComplete: boolean }).scanComplete, false);
+    assert.equal((partialScan.output as { truncated: boolean }).truncated, true);
+
+    // Issue 13: find_cells finds A2001 and BI1 via chunking
+    const find2001 = await adapter.executeTool({
+      id: 'x13_find1',
+      name: 'excel_find_cells',
+      args: { sheetName: '数据主表', query: 'R2001' },
+    });
+    assert.equal(find2001.ok, true);
+    assert.equal((find2001.output as { scanComplete: boolean }).scanComplete, true);
+    assert.equal((find2001.output as { matches: Array<{ cell: string }> }).matches[0]?.cell, 'A2001');
+
+    const findCol61 = await adapter.executeTool({
+      id: 'x13_find2',
+      name: 'excel_find_cells',
+      args: { sheetName: '数据主表', query: 'COL61_HIT' },
+    });
+    assert.equal(findCol61.ok, true);
+    assert.equal((findCol61.output as { matches: Array<{ cell: string }> }).matches[0]?.cell, 'BI1');
+
+    // Issue 19: trace_dependencies distinguishes ItemNotFound (0 deps) from host API failure (unavailable)
+    depMode = 'none';
+    const depOk = await adapter.executeTool({
+      id: 'x19_ok',
+      name: 'excel_trace_dependencies',
+      args: { sheetName: '数据主表', cellAddress: 'A1' },
+    });
+    assert.equal(depOk.ok, true);
+    assert.equal((depOk.output as { status: string }).status, 'ok');
+
+    depMode = 'throw';
+    const depFail = await adapter.executeTool({
+      id: 'x19_fail',
+      name: 'excel_trace_dependencies',
+      args: { sheetName: '数据主表', cellAddress: 'A1' },
+    });
+    assert.equal(depFail.ok, false);
+    assert.equal((depFail.output as { status: string }).status, 'unavailable');
+    assert.equal((depFail.output as { precedentsStatus: string }).precedentsStatus, 'unavailable');
+  } finally {
+    delete (globalThis as Record<string, unknown>).Excel;
+  }
+});
+
+test('Review 9855477 Issue 09 & 21: Word adapter preserves OMML fractions on read and blocks plain-text formula overwrite', async () => {
+  const mathOoxml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">
+  <pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml">
+    <pkg:xmlData>
+      <wx:document xmlns:wx="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                   xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+        <wx:body>
+          <wx:p>
+            <wx:r><wx:t>建立逆深度（</wx:t></wx:r>
+            <m:oMath><m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>z</m:t></m:r></m:den></m:f></m:oMath>
+            <wx:r><wx:t>）模型</wx:t></wx:r>
+            <wx:ins wx:id="1"><wx:r><wx:t>并测试</wx:t></wx:r></wx:ins>
+          </wx:p>
+        </wx:body>
+      </wx:document>
+    </pkg:xmlData>
+  </pkg:part>
+</pkg:package>`;
+
+  let insertedTextCalled = false;
+  const mockRange = {
+    text: '建立逆深度（1/z）模型并测试',
+    load: () => {},
+    getOoxml: () => ({ value: mathOoxml }),
+    getTrackedChanges: () => ({
+      items: [{ type: 'Added', text: '并测试' }],
+      load: () => {},
+      getFirstOrNullObject: () => ({ isNullObject: false, load: () => {} }),
+    }),
+    inlinePictures: { getFirstOrNullObject: () => ({ isNullObject: true, load: () => {} }) },
+    insertText: () => {
+      insertedTextCalled = true;
+    },
+    search: () => ({ items: [], load: () => {} }),
+  };
+  const mockPara = {
+    text: '建立逆深度（1/z）模型并测试',
+    style: 'Normal',
+    isListItem: false,
+    load: () => {},
+    getOoxml: () => ({ value: mathOoxml }),
+    getRange: () => mockRange,
+    getTrackedChanges: () => ({
+      items: [{ type: 'Added', text: '并测试' }],
+      load: () => {},
+    }),
+    inlinePictures: { getFirstOrNullObject: () => ({ isNullObject: true, load: () => {} }) },
+  };
+  (globalThis as Record<string, unknown>).Office = {
+    context: {
+      document: { url: 'D:/report.docx' },
+      requirements: { isSetSupported: (_set: string, ver: string) => ver === '1.6' || ver === '1.4' },
+    },
+  };
+  (globalThis as Record<string, unknown>).Word = {
+    RangeLocation: { content: 'Content', whole: 'Whole' },
+    InsertLocation: { replace: 'Replace', after: 'After', before: 'Before' },
+    ChangeTrackingMode: { trackAll: 'TrackAll', off: 'Off' },
+    run: async (fn: (ctx: unknown) => Promise<unknown>) =>
+      fn({
+        document: {
+          changeTrackingMode: 'Off',
+          load: () => {},
+          body: {
+            paragraphs: { items: [mockPara], load: () => {} },
+            getTrackedChanges: () => ({
+              getFirstOrNullObject: () => ({ isNullObject: false, load: () => {} }),
+            }),
+          },
+          getSelection: () => ({
+            ...mockRange,
+            paragraphs: { items: [mockPara], load: () => {} },
+          }),
+        },
+        sync: async () => {},
+      }),
+  };
+
+  try {
+    const adapter = new WordHostAdapter();
+    const readRes = await adapter.executeTool({
+      id: 'w_read',
+      name: 'word_read_paragraphs',
+      args: { startIndex: 0, count: 5 },
+    });
+    assert.equal(readRes.ok, true);
+    const paras = (readRes.output as { paragraphs: Array<{ text: string; hasMath?: boolean; mathObjects?: Array<{ linearizedText: string }> }> }).paragraphs;
+    assert.ok(paras[0]!.text.includes('1/z'));
+    assert.ok(!paras[0]!.text.includes('1z'));
+    assert.equal(paras[0]!.hasMath, true);
+    assert.equal(paras[0]!.mathObjects?.[0]?.linearizedText, '1/z');
+
+    // Attempting to overwrite the formula via replace_selection must be blocked!
+    const badOverwrite = await adapter.executeTool({
+      id: 'w_bad_edit',
+      name: 'word_propose_edit',
+      args: { operation: 'replace_selection', newText: '完全用纯文本重写整段' },
+    });
+    assert.equal(badOverwrite.ok, false);
+    assert.match(badOverwrite.error || '', /OMML|公式/);
+    assert.equal(insertedTextCalled, false);
+  } finally {
+    delete (globalThis as Record<string, unknown>).Word;
+    delete (globalThis as Record<string, unknown>).Office;
+  }
+});
+
+test('Review 9855477 PdfHostAdapter validateToolCall & direct executeTool reject bad inputs (Issues 01-04, 23-24)', async () => {
+  const adapter = new PdfHostAdapter();
+  const invalidCalls = [
+    { id: '1', name: 'pdf_delete_annotations', args: { annotIds: ['   '], page: 1 } },
+    { id: '2', name: 'pdf_delete_annotations', args: { annotIds: [], page: 1 } },
+    { id: '3', name: 'pdf_delete_annotations', args: { annotIds: ['valid_id', ' '], page: 1 } },
+    { id: '4', name: 'pdf_delete_annotations', args: { page: 1 } },
+    { id: '5', name: 'pdf_edit_body_text', args: { edits: [{ page: 0, operation: 'delete', searchText: 'a' }] } },
+    { id: '6', name: 'pdf_edit_body_text', args: { edits: [{ page: 1.9, operation: 'delete', searchText: 'a' }] } },
+    { id: '7', name: 'pdf_edit_body_text', args: { edits: [{ page: 1, operation: 'delete', searchText: 'a', occurrence: -1 }] } },
+    { id: '8', name: 'pdf_edit_body_text', args: { edits: [{ page: 1, operation: 'replace', searchText: 'a' }] } },
+    { id: '9', name: 'pdf_edit_body_text', args: { edits: [{ page: 1, operation: 'remove', searchText: 'a' }] } },
+    { id: '10', name: 'pdf_edit_body_text', args: { edits: [{ page: 1, operation: 'delete', searchText: 'a', allOccurrences: 'false' }] } },
+    { id: '11', name: 'pdf_edit_body_text', args: { edits: [{ page: 1, operation: 'delete', rect: [200, 200, 100, 100] }] } },
+    { id: '12', name: 'pdf_stamp', args: { kind: 'footer', text: 'x', pages: [] } },
+    { id: '13', name: 'pdf_stamp', args: { kind: 'footer', text: 'x', pages: [1, 1.5] } },
+  ];
+  for (const call of invalidCalls) {
+    const val = adapter.validateToolCall(call);
+    assert.equal(val.ok, false, `validateToolCall must reject ${call.name} ${JSON.stringify(call.args)}`);
+    const execRes = await adapter.executeTool(call);
+    assert.equal(execRes.ok, false, `executeTool must reject ${call.name} ${JSON.stringify(call.args)}`);
+  }
+
+  // Valid explicit scope='page' passes validation
+  assert.equal(
+    adapter.validateToolCall({ id: 'ok1', name: 'pdf_delete_annotations', args: { page: 1, scope: 'page' } }).ok,
+    true,
+  );
+});
+
+test('PdfDocumentSessionManager starts a fresh chat when opening a new PDF and isolates sessions across tabs', () => {
+  const mgr = new PdfDocumentSessionManager();
+  const makeSession = (convId: string, text: string, draft = ''): PdfSessionSnapshot => ({
+    ...createEmptyPdfSession(draft),
+    activeConversationId: convId,
+    messages: [{ id: `u_${convId}`, role: 'user', text, createdAt: 1 }],
+    pendingQuotes: [
+      { id: `q_${convId}`, host: 'pdf', source: 'pdf:page:1', label: '第1页', text: `quote-${convId}`, createdAt: 1 },
+      { id: `qc_${convId}`, host: 'pdf', source: 'chat:quote', label: '对话引用', text: 'inline', createdAt: 1 },
+    ],
+  });
+
+  // 1) Initial bind on Paper_A.pdf (no switch)
+  const bindA = mgr.reconcile(
+    {
+      hasDoc: true,
+      pinned: false,
+      filePath: 'D:\\papers\\Paper_A.pdf',
+      displayName: 'Paper_A.pdf',
+      openDocCount: 1,
+      openFileNames: ['Paper_A.pdf'],
+      statusOk: true,
+    },
+    createEmptyPdfSession(),
+    { busy: false },
+  );
+  assert.equal(bindA.switched, false);
+  assert.equal(mgr.getBoundDocKey(), 'path:d:\\papers\\paper_a.pdf');
+
+  // 2) Reopening sidebar on same Paper_A.pdf keeps conversation
+  const sessionA = makeSession('conv_a', '分析论文A的贡献', '草稿A');
+  const stayA = mgr.reconcile(
+    {
+      hasDoc: true,
+      pinned: false,
+      filePath: 'd:/papers/Paper_A.pdf',
+      displayName: 'Paper_A.pdf',
+      openDocCount: 1,
+      openFileNames: ['Paper_A.pdf'],
+      statusOk: true,
+    },
+    sessionA,
+    { busy: false },
+  );
+  assert.equal(stayA.switched, false);
+
+  // 3) Opening a new Paper_B.pdf while Paper_A.pdf is also open -> fresh empty conversation for Paper_B.pdf
+  const switchToB = mgr.reconcile(
+    {
+      hasDoc: true,
+      pinned: false,
+      filePath: 'D:\\papers\\Paper_B.pdf',
+      displayName: 'Paper_B.pdf',
+      openDocCount: 2,
+      openFileNames: ['Paper_A.pdf', 'Paper_B.pdf'],
+      statusOk: true,
+    },
+    sessionA,
+    { busy: false },
+  );
+  assert.equal(switchToB.switched, true);
+  if (switchToB.switched) {
+    assert.equal(switchToB.mode, 'fresh');
+    assert.equal(switchToB.displayName, 'Paper_B.pdf');
+    assert.equal(switchToB.nextSession.activeConversationId, null);
+    assert.equal(switchToB.nextSession.messages.length, 0);
+    assert.equal(switchToB.nextSession.pendingQuotes.length, 0);
+    assert.equal(switchToB.nextSession.inputText, '');
+    assert.equal(switchToB.hadPreviousContent, true);
+    assert.equal(switchToB.restoredHasContent, false);
+  }
+
+  // 4) Switching back to Paper_A.pdf tab restores A's live session (without chat:quote DOM chips)
+  const sessionB = makeSession('conv_b', '总结论文B');
+  const backToA = mgr.reconcile(
+    {
+      hasDoc: true,
+      pinned: false,
+      filePath: 'D:\\papers\\Paper_A.pdf',
+      displayName: 'Paper_A.pdf',
+      openDocCount: 2,
+      openFileNames: ['Paper_A.pdf', 'Paper_B.pdf'],
+      statusOk: true,
+    },
+    sessionB,
+    { busy: false },
+  );
+  assert.equal(backToA.switched, true);
+  if (backToA.switched) {
+    assert.equal(backToA.mode, 'restored');
+    assert.equal(backToA.nextSession.activeConversationId, 'conv_a');
+    assert.equal(backToA.nextSession.messages[0]?.text, '分析论文A的贡献');
+    assert.equal(backToA.nextSession.inputText, '草稿A');
+    assert.equal(backToA.nextSession.pendingQuotes.length, 1);
+    assert.equal(backToA.nextSession.pendingQuotes[0]?.source, 'pdf:page:1');
+  }
+
+  // 5) Closing Paper_B.pdf tab prunes B; reopening Paper_B.pdf later starts fresh!
+  const stayAOnly = mgr.reconcile(
+    {
+      hasDoc: true,
+      pinned: false,
+      filePath: 'D:\\papers\\Paper_A.pdf',
+      displayName: 'Paper_A.pdf',
+      openDocCount: 1,
+      openFileNames: ['Paper_A.pdf'],
+      statusOk: true,
+    },
+    sessionA,
+    { busy: false },
+  );
+  assert.equal(stayAOnly.switched, false);
+  assert.equal(mgr.getStashedCount(), 0);
+
+  const reopenB = mgr.reconcile(
+    {
+      hasDoc: true,
+      pinned: false,
+      filePath: 'D:\\papers\\Paper_B.pdf',
+      displayName: 'Paper_B.pdf',
+      openDocCount: 2,
+      openFileNames: ['Paper_A.pdf', 'Paper_B.pdf'],
+      statusOk: true,
+    },
+    sessionA,
+    { busy: false },
+  );
+  assert.equal(reopenB.switched, true);
+  if (reopenB.switched) {
+    assert.equal(reopenB.mode, 'fresh');
+    assert.equal(reopenB.nextSession.messages.length, 0);
+  }
+});
+
+test('PdfDocumentSessionManager handles Acrobat close/reopen, internal reload, busy deferral, draft preservation, and path matching', () => {
+  assert.equal(isSamePdfDocument('path:d:\\v1\\a.pdf', 'path:d:\\v2\\a.pdf'), false);
+  assert.equal(isSamePdfDocument('name:a.pdf', 'path:d:\\v1\\a.pdf'), true);
+  assert.equal(isSamePdfDocument('title:a', 'path:d:\\v1\\a.pdf'), true);
+  assert.equal(isSamePdfDocument('name:a.pdf', 'name:b.pdf'), false);
+
+  const mgr = new PdfDocumentSessionManager();
+  const chatA: PdfSessionSnapshot = {
+    ...createEmptyPdfSession('正在输入的B问题'),
+    activeConversationId: 'conv_a',
+    messages: [{ id: 'u1', role: 'user', text: '旧问题A', createdAt: 1 }],
+  };
+
+  // Bind via fallback title first, then upgrade seamlessly to full path
+  mgr.reconcile(
+    { hasDoc: true, pinned: false, docKey: 'name:paper_a.pdf', displayName: 'Paper_A.pdf', statusOk: true },
+    createEmptyPdfSession(),
+    { busy: false },
+  );
+  const upgraded = mgr.reconcile(
+    { hasDoc: true, pinned: false, filePath: 'D:\\docs\\Paper_A.pdf', displayName: 'Paper_A.pdf', statusOk: true },
+    chatA,
+    { busy: false },
+  );
+  assert.equal(upgraded.switched, false);
+  assert.equal(mgr.getBoundDocKey(), 'path:d:\\docs\\paper_a.pdf');
+
+  // Internal Acrobat reload (reopening: true) or streaming (busy: true) must NEVER switch or clear
+  const duringReload = mgr.reconcile(
+    { hasDoc: true, pinned: false, filePath: 'D:\\docs\\Paper_B.pdf', reopening: true, statusOk: true },
+    chatA,
+    { busy: false },
+  );
+  assert.equal(duringReload.switched, false);
+
+  const duringStream = mgr.reconcile(
+    { hasDoc: true, pinned: false, filePath: 'D:\\docs\\Paper_B.pdf', statusOk: true },
+    chatA,
+    { busy: true },
+  );
+  assert.equal(duringStream.switched, false);
+
+  // Switching with preserveComposerDraft keeps newly typed text for B while clearing old messages
+  const withDraft = mgr.reconcile(
+    {
+      hasDoc: true,
+      pinned: false,
+      filePath: 'D:\\docs\\Paper_B.pdf',
+      displayName: 'Paper_B.pdf',
+      openDocCount: 2,
+      openFileNames: ['Paper_A.pdf', 'Paper_B.pdf'],
+      statusOk: true,
+    },
+    chatA,
+    { busy: false, preserveComposerDraft: true },
+  );
+  assert.equal(withDraft.switched, true);
+  if (withDraft.switched) {
+    assert.equal(withDraft.mode, 'fresh');
+    assert.equal(withDraft.nextSession.messages.length, 0);
+    assert.equal(withDraft.nextSession.inputText, '正在输入的B问题');
+  }
+
+  // Closing all PDFs (openDocCount === 0) marks session closed so reopening even the same Paper_B.pdf starts fresh
+  const closed = mgr.reconcile(
+    { hasDoc: false, pinned: false, openDocCount: 0, openFileNames: [], statusOk: true },
+    chatA,
+    { busy: false },
+  );
+  assert.equal(closed.switched, false);
+  assert.equal(mgr.getStashedCount(), 0);
+
+  const reopenedSame = mgr.reconcile(
+    {
+      hasDoc: true,
+      pinned: false,
+      filePath: 'D:\\docs\\Paper_B.pdf',
+      displayName: 'Paper_B.pdf',
+      openDocCount: 1,
+      openFileNames: ['Paper_B.pdf'],
+      statusOk: true,
+    },
+    chatA,
+    { busy: false },
+  );
+  assert.equal(reopenedSame.switched, true);
+  if (reopenedSame.switched) {
+    assert.equal(reopenedSame.mode, 'fresh');
+    assert.equal(reopenedSame.nextSession.messages.length, 0);
+  }
+
+  // Deleting a stashed conversation ID from history prunes it so switching back won't resurrect it
+  const mgr2 = new PdfDocumentSessionManager();
+  mgr2.reconcile(
+    { hasDoc: true, pinned: false, filePath: 'D:\\docs\\A.pdf', openDocCount: 2, openFileNames: ['A.pdf', 'B.pdf'], statusOk: true },
+    createEmptyPdfSession(),
+    { busy: false },
+  );
+  mgr2.reconcile(
+    { hasDoc: true, pinned: false, filePath: 'D:\\docs\\B.pdf', openDocCount: 2, openFileNames: ['A.pdf', 'B.pdf'], statusOk: true },
+    { ...createEmptyPdfSession(), activeConversationId: 'conv_del', messages: [{ id: 'u', role: 'user', text: 'hi', createdAt: 1 }] },
+    { busy: false },
+  );
+  assert.equal(mgr2.getStashedCount(), 1);
+  mgr2.pruneDeletedConversations(['conv_del']);
+  assert.equal(mgr2.getStashedCount(), 0);
 });

@@ -217,10 +217,31 @@ export async function extractWordShapeImageFromDocx(
       ? Math.floor(req.inlineIndex)
       : 0;
 
-  const matched =
-    (wantId ? candidates.find((c) => c.id === wantId) : undefined) ||
-    (wantName ? candidates.find((c) => c.name.trim() === wantName) : undefined) ||
-    (wantInline > 0 ? candidates.find((c) => c.isInline && c.inlineOrdinal === wantInline) : undefined);
+  let matched: DrawingCandidate | undefined;
+  let matchedBy: 'id' | 'name' | 'inlineIndex' | undefined;
+  if (wantId) {
+    // Explicit shapeId must never silently degrade to name or ordinal lookup on stale ID
+    matched = candidates.find((c) => c.id === wantId);
+    if (!matched) return null;
+    matchedBy = 'id';
+  } else if (wantName) {
+    const byName = candidates.filter((c) => c.name.trim() === wantName);
+    if (byName.length === 0) return null;
+    if (byName.length > 1) {
+      throw new Error(
+        `文档中存在 ${byName.length} 个同名图片对象「${wantName}」（shapeId: ${byName.map((b) => b.id).join(', ')}），请指定精确 shapeId`,
+      );
+    }
+    matched = byName[0];
+    matchedBy = 'name';
+  } else if (wantInline > 0) {
+    matched = candidates.find((c) => c.isInline && c.inlineOrdinal === wantInline);
+    if (!matched) return null;
+    matchedBy = 'inlineIndex';
+  } else {
+    return null;
+  }
+
   if (!matched) return null;
 
   const rawTarget = rels.get(matched.embedId);
@@ -233,6 +254,9 @@ export async function extractWordShapeImageFromDocx(
     mimeType: mimeFromExt(mediaPath),
     dataBase64: await mediaFile.async('base64'),
     fileName: mediaPath.split('/').pop() || 'word-image.png',
+    shapeId: matched.id || undefined,
+    shapeName: matched.name || undefined,
+    matchedBy,
     crop: matched.crop,
   };
 }
@@ -321,15 +345,32 @@ export async function extractExcelShapeImageFromXlsx(
   const sheets = getChildrenByLocalName(sheetsRoot, 'sheet');
   if (sheets.length === 0) return null;
 
-  const targetSheets = req.sheetName
-    ? sheets.filter((s) => String(s['@_name'] || '').toLowerCase() === req.sheetName!.toLowerCase())
-    : sheets;
-  const sheetsToCheck = targetSheets.length > 0 ? targetSheets : sheets;
+  const explicitSheetName = req.sheetName ? String(req.sheetName).trim() : '';
+  let sheetsToCheck: Record<string, unknown>[];
+  if (explicitSheetName) {
+    sheetsToCheck = sheets.filter(
+      (s) => String(s['@_name'] || '').toLowerCase() === explicitSheetName.toLowerCase(),
+    );
+    if (sheetsToCheck.length === 0) {
+      throw new Error(`未找到指定工作表「${explicitSheetName}」（当前工作簿无此表，已拒绝跨表回退提取图片）`);
+    }
+  } else {
+    sheetsToCheck = sheets;
+  }
 
   const wantId = req.shapeId ? String(req.shapeId).trim() : '';
   const wantName = req.shapeName ? String(req.shapeName).trim() : '';
+  if (!wantId && !wantName) return null;
+
+  const matchedBy: 'id' | 'name' = wantId ? 'id' : 'name';
+  const allMatches: Array<{
+    sheetName: string;
+    candidate: ExcelBlipCandidate;
+    mediaPath: string;
+  }> = [];
 
   for (const s of sheetsToCheck) {
+    const resolvedSheetName = String(s['@_name'] || '');
     const rId = getRelAttr(s, 'id');
     const relTarget = rId ? wbRels.get(rId) : undefined;
     if (!relTarget) continue;
@@ -364,25 +405,43 @@ export async function extractExcelShapeImageFromXlsx(
       const candidates: ExcelBlipCandidate[] = [];
       collectExcelDrawingBlips(wsDr, candidates);
 
-      const matched =
-        (wantId ? candidates.find((c) => c.id === wantId) : undefined) ||
-        (wantName ? candidates.find((c) => c.name.trim() === wantName) : undefined);
-      if (!matched) continue;
+      // Explicit shapeId never degrades to name-based lookup when missing
+      const hits = wantId
+        ? candidates.filter((c) => c.id === wantId)
+        : candidates.filter((c) => c.name.trim() === wantName);
 
-      const mediaTarget = drawRels.get(matched.embedId);
-      if (!mediaTarget) continue;
-      const mediaPath = resolveZipPath(drawDir, mediaTarget);
-      const mediaFile = zip.file(mediaPath);
-      if (!mediaFile) continue;
-
-      return {
-        mimeType: mimeFromExt(mediaPath),
-        dataBase64: await mediaFile.async('base64'),
-        fileName: mediaPath.split('/').pop() || 'excel-image.png',
-        crop: matched.crop,
-      };
+      for (const hit of hits) {
+        const mediaTarget = drawRels.get(hit.embedId);
+        if (!mediaTarget) continue;
+        const mediaPath = resolveZipPath(drawDir, mediaTarget);
+        if (!zip.file(mediaPath)) continue;
+        allMatches.push({ sheetName: resolvedSheetName, candidate: hit, mediaPath });
+      }
     }
   }
 
-  return null;
+  if (allMatches.length === 0) return null;
+  if (allMatches.length > 1) {
+    const desc = allMatches
+      .map((m) => `${m.sheetName}#${m.candidate.id || '?'}(${m.candidate.name || '未命名'})`)
+      .join('、');
+    throw new Error(
+      `工作簿中匹配到 ${allMatches.length} 个候选图片对象（${desc}），存在歧义，请明确指定工作表名与精确 shapeId`,
+    );
+  }
+
+  const chosen = allMatches[0]!;
+  const mediaFile = zip.file(chosen.mediaPath);
+  if (!mediaFile) return null;
+
+  return {
+    mimeType: mimeFromExt(chosen.mediaPath),
+    dataBase64: await mediaFile.async('base64'),
+    fileName: chosen.mediaPath.split('/').pop() || 'excel-image.png',
+    sheetName: chosen.sheetName || undefined,
+    shapeId: chosen.candidate.id || undefined,
+    shapeName: chosen.candidate.name || undefined,
+    matchedBy,
+    crop: chosen.candidate.crop,
+  };
 }

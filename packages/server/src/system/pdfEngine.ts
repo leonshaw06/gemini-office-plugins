@@ -683,6 +683,8 @@ export async function readPdfAnnotations(req: {
   startPage?: number;
   endPage?: number;
   author?: string;
+  offset?: number;
+  limit?: number;
 }): Promise<Record<string, unknown>> {
   const resolved = await resolveActiveOrExplicitPdfPath(req.filePath);
   if (!resolved.ok) return { ok: false, error: resolved.error };
@@ -692,6 +694,8 @@ export async function readPdfAnnotations(req: {
     startPage: req.startPage,
     endPage: req.endPage,
     author: req.author,
+    offset: req.offset,
+    limit: req.limit,
   });
 }
 
@@ -844,13 +848,48 @@ export async function addPdfAnnotations(req: {
 
 export async function deletePdfAnnotations(req: {
   filePath?: string;
-  annotIds?: string[];
-  page?: number;
+  annotIds?: unknown;
+  page?: unknown;
   author?: string;
+  scope?: 'ids' | 'author' | 'page';
+  deleteAllOnPage?: boolean;
   expectedDocVersion?: string;
 }): Promise<Record<string, unknown>> {
   const resolved = await resolveActiveOrExplicitPdfPath(req.filePath);
   if (!resolved.ok) return { ok: false, error: resolved.error };
+
+  if (req.annotIds !== undefined) {
+    if (!Array.isArray(req.annotIds) || req.annotIds.length === 0) {
+      return {
+        ok: false,
+        deletedCount: 0,
+        deletedIds: [],
+        filePath: resolved.filePath,
+        error: 'annotIds 必须为非空字符串数组（不可为空数组），已中止删除',
+      };
+    }
+    const hasInvalid = req.annotIds.some((id) => typeof id !== 'string' || !id.trim());
+    if (hasInvalid) {
+      return {
+        ok: false,
+        deletedCount: 0,
+        deletedIds: [],
+        filePath: resolved.filePath,
+        error: 'annotIds 包含空白或非法批注 ID，已整批拒绝且未删除任何批注',
+      };
+    }
+  }
+  if (req.page !== undefined) {
+    if (typeof req.page !== 'number' || !Number.isSafeInteger(req.page) || req.page < 1) {
+      return {
+        ok: false,
+        deletedCount: 0,
+        deletedIds: [],
+        filePath: resolved.filePath,
+        error: `无效的页码 page=${String(req.page)}（必须为 >= 1 的整数）`,
+      };
+    }
+  }
 
   let snapshotId: string | undefined;
   const res = await withAcrobatReloadLock(resolved.filePath, async () => {
@@ -867,6 +906,8 @@ export async function deletePdfAnnotations(req: {
         annotIds: req.annotIds,
         page: req.page,
         author: req.author,
+        scope: req.scope,
+        deleteAllOnPage: req.deleteAllOnPage,
       });
       if (workerRes.ok === false || Number(workerRes.deletedCount || 0) === 0) {
         deletePdfBackupSnapshot(snap.snapshotId);
@@ -885,6 +926,57 @@ export async function deletePdfAnnotations(req: {
   return { ...res, snapshotId, filePath: resolved.filePath, docVersion: getPdfFileVersion(resolved.filePath) };
 }
 
+export function validatePdfBodyEdits(edits: unknown): string | null {
+  if (!Array.isArray(edits) || edits.length === 0) {
+    return 'edits 必须是非空数组';
+  }
+  const validOps = new Set(['replace', 'delete', 'insert']);
+  for (let i = 0; i < edits.length; i += 1) {
+    const ed = edits[i] as Record<string, unknown> | null;
+    if (!ed || typeof ed !== 'object' || Array.isArray(ed)) {
+      return `edits[${i}] 必须是对象`;
+    }
+    if (typeof ed.page !== 'number' || !Number.isSafeInteger(ed.page) || ed.page < 1) {
+      return `edits[${i}].page=${String(ed.page)} 必须为 >= 1 的整数`;
+    }
+    const op = ed.operation === undefined ? 'replace' : ed.operation;
+    if (typeof op !== 'string' || !validOps.has(op.trim().toLowerCase())) {
+      return `edits[${i}].operation=${String(op)} 无效，仅支持 replace / delete / insert`;
+    }
+    const normOp = op.trim().toLowerCase();
+    if (normOp === 'replace' || normOp === 'insert') {
+      if (typeof ed.newText !== 'string' || !ed.newText.trim()) {
+        return `edits[${i}] (${normOp}) 必须提供非空的 newText 字符串（若需删除原文请显式使用 operation="delete"）`;
+      }
+    }
+    if (ed.occurrence !== undefined) {
+      if (typeof ed.occurrence !== 'number' || !Number.isSafeInteger(ed.occurrence) || ed.occurrence < 0) {
+        return `edits[${i}].occurrence=${String(ed.occurrence)} 必须为 >= 0 的整数`;
+      }
+    }
+    if (ed.allOccurrences !== undefined && typeof ed.allOccurrences !== 'boolean') {
+      return `edits[${i}].allOccurrences 必须为布尔值 true/false（收到 ${JSON.stringify(ed.allOccurrences)}）`;
+    }
+    if (ed.allowShrinkToFit !== undefined && typeof ed.allowShrinkToFit !== 'boolean') {
+      return `edits[${i}].allowShrinkToFit 必须为布尔值 true/false`;
+    }
+    if (ed.rect !== undefined) {
+      if (
+        !Array.isArray(ed.rect) ||
+        ed.rect.length !== 4 ||
+        ed.rect.some((v) => typeof v !== 'number' || !Number.isFinite(v))
+      ) {
+        return `edits[${i}].rect 必须是 4 元有限数字数组 [x0, y0, x1, y1]`;
+      }
+      const [x0, y0, x1, y1] = ed.rect as [number, number, number, number];
+      if (x1 <= x0 || y1 <= y0) {
+        return `edits[${i}].rect 方向无效或面积为 0（须满足 x1 > x0 且 y1 > y0）`;
+      }
+    }
+  }
+  return null;
+}
+
 export async function editPdfBodyText(req: {
   filePath?: string;
   edits: PdfBodyTextEditInput[];
@@ -892,6 +984,11 @@ export async function editPdfBodyText(req: {
 }): Promise<Record<string, unknown>> {
   const resolved = await resolveActiveOrExplicitPdfPath(req.filePath);
   if (!resolved.ok) return { ok: false, error: resolved.error };
+
+  const validationErr = validatePdfBodyEdits(req.edits);
+  if (validationErr) {
+    return { ok: false, appliedCount: 0, filePath: resolved.filePath, error: validationErr };
+  }
 
   let snapshotId: string | undefined;
   const res = await withAcrobatReloadLock(resolved.filePath, async () => {

@@ -8,6 +8,7 @@ import {
   type AttachmentItem,
   type CitationTarget,
   type GeneratedImageItem,
+  type ParsedWordMathObject,
   type ParsedWordParagraphRevision,
   type SelectionSyncReason,
   type TextDiffHunk,
@@ -675,6 +676,8 @@ interface ParagraphRevisionView {
   annotatedText?: string;
   paragraphMarkDeleted?: boolean;
   paragraphMarkInserted?: boolean;
+  hasMath?: boolean;
+  mathObjects?: ParsedWordMathObject[];
 }
 
 function queueHasTrackedChangesProbe(
@@ -703,6 +706,11 @@ function buildRevisionViewFromParsed(
   rawText: string,
   parsed: ParsedWordParagraphRevision,
 ): ParagraphRevisionView {
+  const mathFields =
+    parsed.hasMath && parsed.mathObjects && parsed.mathObjects.length > 0
+      ? { hasMath: true as const, mathObjects: parsed.mathObjects }
+      : {};
+
   if (parsed.revisionStatus === 'deleted') {
     return {
       currentText: '',
@@ -710,6 +718,7 @@ function buildRevisionViewFromParsed(
       revisionStatus: 'deleted',
       deletedText: parsed.deletedText || rawText,
       ...(parsed.paragraphMarkDeleted ? { paragraphMarkDeleted: true } : {}),
+      ...mathFields,
     };
   }
 
@@ -719,6 +728,7 @@ function buildRevisionViewFromParsed(
       rawText,
       revisionStatus: 'inserted',
       ...(parsed.paragraphMarkInserted ? { paragraphMarkInserted: true } : {}),
+      ...mathFields,
     };
   }
 
@@ -733,13 +743,15 @@ function buildRevisionViewFromParsed(
       ...(parsed.annotatedText ? { annotatedText: parsed.annotatedText } : {}),
       ...(parsed.paragraphMarkDeleted ? { paragraphMarkDeleted: true } : {}),
       ...(parsed.paragraphMarkInserted ? { paragraphMarkInserted: true } : {}),
+      ...mathFields,
     };
   }
 
   return {
-    currentText: rawText,
+    currentText: parsed.hasMath ? parsed.currentText || rawText : rawText,
     rawText,
     revisionStatus: 'none',
+    ...mathFields,
   };
 }
 
@@ -751,6 +763,8 @@ interface ParagraphRevisionFields {
   insertedSegments?: string[];
   paragraphMarkDeleted?: boolean;
   paragraphMarkInserted?: boolean;
+  hasMath?: boolean;
+  mathObjects?: ParsedWordMathObject[];
 }
 
 function formatParagraphRevisionFields(view: ParagraphRevisionView): ParagraphRevisionFields {
@@ -771,6 +785,10 @@ function formatParagraphRevisionFields(view: ParagraphRevisionView): ParagraphRe
   }
   if (view.paragraphMarkDeleted) fields.paragraphMarkDeleted = true;
   if (view.paragraphMarkInserted) fields.paragraphMarkInserted = true;
+  if (view.hasMath && view.mathObjects && view.mathObjects.length > 0) {
+    fields.hasMath = true;
+    fields.mathObjects = view.mathObjects;
+  }
   return fields;
 }
 
@@ -917,7 +935,14 @@ async function inspectParagraphsRevisions(
       return;
     }
     const parsed = parseWordSingleParagraphOoxml(ooxml);
-    if (!parsed) {
+    // If OOXML parsed to nothing despite non-empty host text (e.g. unexpected wrapper/namespace),
+    // fall back to host text reading instead of returning a silent empty string.
+    if (
+      !parsed ||
+      (rawTexts[idx]!.trim().length > 0 &&
+        parsed.currentText.trim().length === 0 &&
+        !parsed.hasTextRevisions)
+    ) {
       fallbackIndices.push(idx);
       return;
     }
@@ -1207,6 +1232,7 @@ async function applyFineGrainedTextEdit(
 
   let oldText = rawOldWithoutCr;
   let hasPreExistingDeletions = false;
+  let rangeMathObjects: ParsedWordMathObject[] = [];
   const rangeHasTracked = readHasTrackedChangesProbe(rangeTrackedProbe);
 
   if (
@@ -1216,6 +1242,9 @@ async function applyFineGrainedTextEdit(
     const revView = await inspectRangeRevision(context, targetRange, rawOldWithoutCr, {
       skipTrackedCheck: rangeHasTracked === true,
     });
+    if (revView.hasMath && revView.mathObjects && revView.mathObjects.length > 0) {
+      rangeMathObjects = revView.mathObjects;
+    }
     if (revView.revisionStatus === 'deleted' && normalizedNew.trim().length === 0) {
       return {
         applied: false,
@@ -1230,7 +1259,24 @@ async function applyFineGrainedTextEdit(
       hasPreExistingDeletions = true;
       oldText = revView.currentText;
     }
+  } else if (typeof targetRange.getOoxml === 'function') {
+    // Lightweight guard: detect native OMML math objects before plain-text edits can clobber them
+    try {
+      const ooxmlRes = targetRange.getOoxml();
+      await context.sync();
+      const rawOoxml = ooxmlRes.value || '';
+      if (rawOoxml && rawOoxml.includes('oMath')) {
+        const parsedMath = parseWordRangeOoxml(rawOoxml);
+        if (parsedMath?.hasMath && parsedMath.mathObjects && parsedMath.mathObjects.length > 0) {
+          rangeMathObjects = parsedMath.mathObjects;
+        }
+      }
+    } catch {
+      // ignore on mocks/hosts without range.getOoxml()
+    }
   }
+
+  const rangeHasMath = rangeMathObjects.length > 0;
 
   const diff = computeFineGrainedDiff(oldText, normalizedNew);
   if (diff.unchanged) {
@@ -1244,11 +1290,34 @@ async function applyFineGrainedTextEdit(
     };
   }
 
+  if (rangeHasMath) {
+    const touchesMath = diff.hunks.some((h) => {
+      if (!h.oldText) return false;
+      if (h.oldText.includes('[OMML_FORMULA:')) return true;
+      return rangeMathObjects.some(
+        (mo) =>
+          mo.linearizedText.length > 0 &&
+          (h.oldText.includes(mo.linearizedText) ||
+            (h.oldText.length >= 2 && mo.linearizedText.includes(h.oldText))),
+      );
+    });
+    if (touchesMath) {
+      throw new Error(
+        '目标段落包含原生 Word 公式对象（OMML），已阻止纯文本修改覆盖公式以防结构失真；请仅对公式旁的正文执行局部替换。',
+      );
+    }
+  }
+
   // If line breaks differ structurally (multi-paragraph edit inside a single range), replace directly.
   const hasLineBreakChange =
     /[\r\n]/.test(oldText) || /[\r\n]/.test(normalizedNew);
 
   const wholeReplaceFallback = async (): Promise<AppliedDiffResult> => {
+    if (rangeHasMath) {
+      throw new Error(
+        '目标段落包含原生 Word 公式对象（OMML），已阻止纯文本整段替换以保护公式 XML、超链接与修订边界；请仅对公式旁的正文执行局部替换。',
+      );
+    }
     if (trimmedTrailingCr && hasDesktop14) {
       const inner = targetRange.getRange(Word.RangeLocation.whole);
       inner.start = targetRange.start;

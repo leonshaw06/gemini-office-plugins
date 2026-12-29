@@ -14,7 +14,7 @@ const isCheckMode = process.argv.includes("--check");
 const PACKAGE_DESCRIPTIONS = {
   "@gemini-office/shared": "共享类型定义、工具参数严格校验（toolValidation）、Word OOXML 修订解析（wordOoxml）、细粒度文本 Diff（textDiff）、分宿主品牌规范（brandRules）、Citation 协议、模型模糊搜索与工具契约",
   "@gemini-office/server": "本地 HTTPS Hub、多模型网关、联网检索/抓取、本机 Python 执行、MCP 客户端、会话历史存储、原生目录选择、SSE 定向选区桥接、Office COM/PPT 合成与 Adobe PDF/PyMuPDF 引擎",
-  "@gemini-office/addin": "Office.js 与 PDF 任务窗格（React + Vite，按宿主代码分割与弹窗懒加载、Word/Excel/PPT/PDF 适配器、多轮并发隔离与安全回滚、图像裁剪与缩放预览、Mermaid/SVG 渲染、内联引用输入框、工具差异预览、历史抽屉与托盘组件）",
+  "@gemini-office/addin": "Office.js 与 PDF 任务窗格（React + Vite，按宿主代码分割与弹窗懒加载、Word/Excel/PPT/PDF 适配器、PDF 按文档会话隔离、多轮并发隔离与安全回滚、KaTeX 公式与中文 Markdown 渲染、图像裁剪与缩放预览、Mermaid/SVG 渲染、内联引用输入框、工具差异预览、历史抽屉与托盘组件）",
 };
 
 const SCRIPT_DESCRIPTIONS = {

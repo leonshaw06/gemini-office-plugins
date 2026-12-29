@@ -12,6 +12,8 @@ import fitz  # PyMuPDF
 from pdf_common import (
     HAS_PIL,
     Image,
+    build_doc_annot_id_counts,
+    collect_doc_annotation_records,
     ensure_unique_output_path,
     finalize_atomic_replace,
     find_text_quad_groups_on_page,
@@ -19,16 +21,23 @@ from pdf_common import (
     has_cjk,
     insert_htmlbox_with_font,
     int_color_to_rgb,
+    is_strict_int,
     merge_rects_by_line,
     open_pdf_or_raise,
     page_text_reading_order,
     parse_hex_color,
+    parse_strict_bool,
+    parse_strict_int,
     pick_font_file,
     quads_to_bounding_rect,
     rect_to_list,
+    resolve_annot_record_by_id,
+    resolve_verifiable_annot_id,
     rgb_to_hex,
     sample_background_color,
     save_doc_atomic,
+    validate_page_list,
+    validate_page_rect,
 )
 
 MAX_FORM_FIELDS = 300
@@ -291,11 +300,20 @@ def _apply_redactions_compat(page: fitz.Page) -> None:
 
 def cmd_redact(req: Dict[str, Any]) -> Dict[str, Any]:
     file_path = str(req.get("filePath") or "")
-    targets = req.get("targets") or []
-    dry_run = bool(req.get("dryRun", True))
-    in_place = bool(req.get("inPlace", False))
+    targets = req.get("targets")
+    dry_run, dr_err = parse_strict_bool(req, "dryRun", True)
+    if dr_err or dry_run is None:
+        return {"ok": False, "error": dr_err or "dryRun 必须为布尔值"}
+    in_place, ip_err = parse_strict_bool(req, "inPlace", False)
+    if ip_err or in_place is None:
+        return {"ok": False, "error": ip_err or "inPlace 必须为布尔值"}
+    scrub_metadata, sm_err = parse_strict_bool(req, "scrubMetadata", False)
+    if sm_err or scrub_metadata is None:
+        return {"ok": False, "error": sm_err or "scrubMetadata 必须为布尔值"}
+    allow_partial, ap_err = parse_strict_bool(req, "allowPartial", False)
+    if ap_err or allow_partial is None:
+        return {"ok": False, "error": ap_err or "allowPartial 必须为布尔值"}
     output_path = str(req.get("outputPath") or "").strip()
-    scrub_metadata = bool(req.get("scrubMetadata", False))
 
     if not isinstance(targets, list) or len(targets) == 0:
         return {"ok": False, "error": "targets 必须是非空数组"}
@@ -329,28 +347,122 @@ def cmd_redact(req: Dict[str, Any]) -> Dict[str, Any]:
                 char_cache[pno1] = _page_chars(doc[pno1 - 1])
             return char_cache[pno1]
 
-        for t in targets:
+        target_reports: List[Dict[str, Any]] = []
+        invalid_targets: List[Dict[str, Any]] = []
+        unmatched_targets: List[Dict[str, Any]] = []
+        matched_targets: List[Dict[str, Any]] = []
+        verified_search_checks: List[Tuple[int, str]] = []
+
+        for t_idx, t in enumerate(targets):
             if not isinstance(t, dict):
+                rep = {
+                    "index": t_idx,
+                    "status": "invalid_target",
+                    "matchedCount": 0,
+                    "processedCount": 0,
+                    "error": "脱敏目标必须是对象",
+                }
+                target_reports.append(rep)
+                invalid_targets.append(rep)
                 continue
+
             tp = t.get("page")
             if tp is not None:
-                pnum = int(tp)
-                page_list = [pnum] if 1 <= pnum <= total_pages else []
+                if not is_strict_int(tp) or tp < 1 or tp > total_pages:
+                    rep = {
+                        "index": t_idx,
+                        "page": tp,
+                        "status": "invalid_range",
+                        "matchedCount": 0,
+                        "processedCount": 0,
+                        "error": f"目标页码 page={tp!r} 超出有效范围（文档共 {total_pages} 页，有效范围 1–{total_pages}）",
+                    }
+                    target_reports.append(rep)
+                    invalid_targets.append(rep)
+                    continue
+                page_list = [int(tp)]
             else:
                 page_list = list(range(1, total_pages + 1))
 
             raw_rect = t.get("rect")
-            search_text = str(t.get("searchText") or "").strip()
-            preset = str(t.get("preset") or "").strip().lower()
-            regex_pat = str(t.get("regex") or "").strip()
-            if preset and preset in REDACT_PRESETS:
+            search_text = str(t.get("searchText") or "").strip() if t.get("searchText") is not None else ""
+            raw_preset = t.get("preset")
+            preset = str(raw_preset or "").strip().lower() if raw_preset is not None else ""
+            regex_pat = str(t.get("regex") or "").strip() if t.get("regex") is not None else ""
+
+            if preset and preset not in REDACT_PRESETS:
+                rep = {
+                    "index": t_idx,
+                    "page": tp,
+                    "kind": preset,
+                    "status": "invalid_target",
+                    "matchedCount": 0,
+                    "processedCount": 0,
+                    "error": f"不支持的预置脱敏规则 preset={preset!r}，仅支持 {sorted(REDACT_PRESETS.keys())}",
+                }
+                target_reports.append(rep)
+                invalid_targets.append(rep)
+                continue
+
+            if preset:
                 regex_pat = REDACT_PRESETS[preset]
+
+            if raw_rect is None and not search_text and not regex_pat:
+                rep = {
+                    "index": t_idx,
+                    "page": tp,
+                    "status": "invalid_target",
+                    "matchedCount": 0,
+                    "processedCount": 0,
+                    "error": "脱敏目标必须指定 searchText、preset、regex 或 rect 之一",
+                }
+                target_reports.append(rep)
+                invalid_targets.append(rep)
+                continue
+
+            compiled_re = None
+            if regex_pat and raw_rect is None and not search_text:
+                try:
+                    compiled_re = re.compile(regex_pat)
+                except re.error as exc:
+                    rep = {
+                        "index": t_idx,
+                        "page": tp,
+                        "kind": preset or "regex",
+                        "status": "invalid_target",
+                        "matchedCount": 0,
+                        "processedCount": 0,
+                        "error": f"无效正则表达式：{exc}",
+                    }
+                    target_reports.append(rep)
+                    invalid_targets.append(rep)
+                    continue
+
+            t_kind = "rect" if raw_rect is not None else ("search" if search_text else (preset or "regex"))
+            t_match_count = 0
+            t_rect_invalid = False
 
             for pno1 in page_list:
                 page = doc[pno1 - 1]
-                if isinstance(raw_rect, list) and len(raw_rect) == 4:
-                    r = fitz.Rect([float(x) for x in raw_rect])
+                if raw_rect is not None:
+                    valid_r, r_err, _ = validate_page_rect(raw_rect, page.rect, "rect")
+                    if r_err or valid_r is None:
+                        rep = {
+                            "index": t_idx,
+                            "page": pno1,
+                            "kind": "rect",
+                            "status": "invalid_range",
+                            "matchedCount": 0,
+                            "processedCount": 0,
+                            "error": r_err or "rect 超出页面范围或无效",
+                        }
+                        target_reports.append(rep)
+                        invalid_targets.append(rep)
+                        t_rect_invalid = True
+                        break
+                    r = valid_r & page.rect
                     candidates_by_page.setdefault(pno1, []).append({
+                        "targetIndex": t_idx,
                         "priority": REDACT_PRIORITY["rect"],
                         "order_idx": order_counter,
                         "kind": "rect",
@@ -360,6 +472,7 @@ def cmd_redact(req: Dict[str, Any]) -> Dict[str, Any]:
                         "bbox": fitz.Rect(r),
                     })
                     order_counter += 1
+                    t_match_count += 1
                 elif search_text:
                     groups = find_text_quad_groups_on_page(page, search_text)
                     for g in groups:
@@ -367,6 +480,7 @@ def cmd_redact(req: Dict[str, Any]) -> Dict[str, Any]:
                         if not g_rects:
                             continue
                         candidates_by_page.setdefault(pno1, []).append({
+                            "targetIndex": t_idx,
                             "priority": REDACT_PRIORITY["search"],
                             "order_idx": order_counter,
                             "kind": "search",
@@ -376,23 +490,23 @@ def cmd_redact(req: Dict[str, Any]) -> Dict[str, Any]:
                             "bbox": quads_to_bounding_rect(g),
                         })
                         order_counter += 1
-                elif regex_pat:
-                    try:
-                        compiled = re.compile(regex_pat)
-                    except re.error as exc:
-                        return {"ok": False, "error": f"无效正则表达式：{exc}"}
+                        t_match_count += 1
+                    if groups:
+                        verified_search_checks.append((pno1, search_text))
+                elif compiled_re is not None:
                     full_text, char_rects = get_chars(pno1)
                     if not full_text:
                         continue
                     kind_name = preset or "regex"
                     prio = REDACT_PRIORITY.get(kind_name, 2)
-                    for m in compiled.finditer(full_text):
+                    for m in compiled_re.finditer(full_text):
                         s, e = m.start(), m.end()
                         hit_rects = [char_rects[i] for i in range(s, min(e, len(char_rects))) if char_rects[i] is not None]
                         if not hit_rects:
                             continue
                         merged = merge_rects_by_line(hit_rects)
                         candidates_by_page.setdefault(pno1, []).append({
+                            "targetIndex": t_idx,
                             "priority": prio,
                             "order_idx": order_counter,
                             "kind": kind_name,
@@ -402,7 +516,43 @@ def cmd_redact(req: Dict[str, Any]) -> Dict[str, Any]:
                             "bbox": _union_rects(merged),
                         })
                         order_counter += 1
+                        t_match_count += 1
 
+            if t_rect_invalid:
+                continue
+
+            rep = {
+                "index": t_idx,
+                "page": tp,
+                "kind": t_kind,
+                "status": "matched" if t_match_count > 0 else "unmatched",
+                "matchedCount": t_match_count,
+                "processedCount": 0,
+            }
+            target_reports.append(rep)
+            if t_match_count > 0:
+                matched_targets.append(rep)
+            else:
+                unmatched_targets.append(rep)
+
+        if invalid_targets:
+            doc.close()
+            first_inv = invalid_targets[0]
+            return {
+                "ok": False,
+                "dryRun": dry_run,
+                "redactedCount": 0,
+                "matchCount": 0,
+                "regionCount": 0,
+                "matches": [],
+                "targetReports": target_reports,
+                "invalidTargets": invalid_targets,
+                "unmatchedTargets": unmatched_targets,
+                "matchedTargets": matched_targets,
+                "error": f"脱敏目标包含 {len(invalid_targets)} 项无效范围或参数（第 {first_inv['index'] + 1} 项：{first_inv['error']}），已中止操作且未写入文件。",
+            }
+
+        processed_by_target: Dict[int, int] = {}
         for pno1 in sorted(candidates_by_page.keys()):
             cands = candidates_by_page[pno1]
             cands.sort(
@@ -442,6 +592,8 @@ def cmd_redact(req: Dict[str, Any]) -> Dict[str, Any]:
             kept_cands.sort(key=lambda c: (round(float(c["bbox"].y0), 1), round(float(c["bbox"].x0), 1), c["order_idx"]))
             page_rects = rects_by_page.setdefault(pno1, [])
             for cand in kept_cands:
+                t_i = int(cand["targetIndex"])
+                processed_by_target[t_i] = processed_by_target.get(t_i, 0) + 1
                 for r in cand["rects"]:
                     if any(_coverage_ratio(r, existing) >= 0.85 for existing in page_rects):
                         continue
@@ -449,6 +601,7 @@ def cmd_redact(req: Dict[str, Any]) -> Dict[str, Any]:
                 if len(matches_out) < MAX_REDACT_MATCHES:
                     matches_out.append({
                         "page": pno1,
+                        "targetIndex": t_i,
                         "kind": cand["kind"],
                         "maskedText": cand["maskedText"],
                         "rect": rect_to_list(cand["rects"][0]),
@@ -463,7 +616,47 @@ def cmd_redact(req: Dict[str, Any]) -> Dict[str, Any]:
                 "matchCount": len(matches_out),
                 "regionCount": total_regions,
                 "matches": matches_out,
+                "targetReports": target_reports,
+                "invalidTargets": invalid_targets,
+                "unmatchedTargets": unmatched_targets,
+                "matchedTargets": matched_targets,
                 "warning": reminder,
+            }
+
+        if total_regions == 0:
+            doc.close()
+            return {
+                "ok": False,
+                "dryRun": False,
+                "redactedCount": 0,
+                "matchCount": 0,
+                "matches": [],
+                "targetReports": target_reports,
+                "invalidTargets": invalid_targets,
+                "unmatchedTargets": unmatched_targets,
+                "matchedTargets": matched_targets,
+                "error": "所有脱敏目标均为 0 命中，已中止写入（未生成或修改文件）。",
+            }
+
+        if unmatched_targets and not allow_partial:
+            doc.close()
+            unmatched_desc = ", ".join(f"第{u['index'] + 1}项({u.get('kind', '')})" for u in unmatched_targets[:5])
+            return {
+                "ok": False,
+                "dryRun": False,
+                "partialUnmatched": True,
+                "redactedCount": 0,
+                "matchCount": len(matches_out),
+                "regionCount": total_regions,
+                "matches": matches_out,
+                "targetReports": target_reports,
+                "invalidTargets": invalid_targets,
+                "unmatchedTargets": unmatched_targets,
+                "matchedTargets": matched_targets,
+                "error": (
+                    f"共有 {len(unmatched_targets)} 项脱敏目标 0 命中（{unmatched_desc}），默认已中止写入以防遗漏。"
+                    "如确认仅对已命中目标执行部分脱敏，请显式传入 allowPartial: true。"
+                ),
             }
 
         for pno1, rlist in rects_by_page.items():
@@ -487,6 +680,10 @@ def cmd_redact(req: Dict[str, Any]) -> Dict[str, Any]:
                 except Exception:
                     pass
 
+        for rep in target_reports:
+            if rep["status"] == "matched":
+                rep["processedCount"] = processed_by_target.get(rep["index"], rep["matchedCount"])
+
         if in_place:
             tmp_path = save_doc_atomic(doc, file_path)
             doc.close()
@@ -503,14 +700,60 @@ def cmd_redact(req: Dict[str, Any]) -> Dict[str, Any]:
             doc.save(final_out, **save_kwargs)
             doc.close()
 
+        # Re-open output file and verify every matched search target & redacted rect was genuinely removed
+        remaining_hits: List[Dict[str, Any]] = []
+        checked_regions = 0
+        verify_doc = open_pdf_or_raise(final_out)
+        try:
+            seen_search_checks = set()
+            for pno1, stxt in verified_search_checks:
+                key = (pno1, stxt)
+                if key in seen_search_checks or pno1 > len(verify_doc):
+                    continue
+                seen_search_checks.add(key)
+                leftover = find_text_quad_groups_on_page(verify_doc[pno1 - 1], stxt)
+                if leftover:
+                    remaining_hits.append({
+                        "page": pno1,
+                        "kind": "search",
+                        "maskedText": _mask_text(stxt),
+                        "remainingCount": len(leftover),
+                    })
+            for pno1, rlist in rects_by_page.items():
+                if pno1 > len(verify_doc):
+                    continue
+                vpage = verify_doc[pno1 - 1]
+                for r in rlist:
+                    checked_regions += 1
+                    txt_left = (vpage.get_text("text", clip=r) or "").strip()
+                    if txt_left:
+                        remaining_hits.append({
+                            "page": pno1,
+                            "kind": "rect",
+                            "rect": rect_to_list(r),
+                            "remainingLength": len(txt_left),
+                        })
+        finally:
+            verify_doc.close()
+
         return {
             "ok": True,
             "dryRun": False,
             "inPlace": in_place,
+            "partial": bool(unmatched_targets),
             "outputPath": final_out,
             "redactedCount": total_regions,
             "matchCount": len(matches_out),
             "matches": matches_out,
+            "targetReports": target_reports,
+            "invalidTargets": invalid_targets,
+            "unmatchedTargets": unmatched_targets,
+            "matchedTargets": matched_targets,
+            "verification": {
+                "verified": len(remaining_hits) == 0,
+                "checkedRegions": checked_regions,
+                "remainingHits": remaining_hits,
+            },
             "warning": reminder,
         }
     except Exception:
@@ -683,12 +926,15 @@ def _block_union_rect(lines: List[Dict[str, Any]]) -> fitz.Rect:
 
 def cmd_translate_extract(req: Dict[str, Any]) -> Dict[str, Any]:
     file_path = str(req.get("filePath") or "")
+    has_pages_arg = "pages" in req and req.get("pages") is not None
     raw_pages = req.get("pages")
     doc = open_pdf_or_raise(file_path)
     try:
         total = len(doc)
-        if isinstance(raw_pages, list) and len(raw_pages) > 0:
-            pages = sorted(set(int(p) for p in raw_pages if 1 <= int(p) <= total))
+        if has_pages_arg:
+            pages, pages_err = validate_page_list(raw_pages, total, "pages")
+            if pages_err or not pages:
+                return {"ok": False, "error": pages_err or "pages 参数无效"}
         else:
             pages = list(range(1, min(total, 30) + 1))
 
@@ -1106,13 +1352,24 @@ def cmd_translate_apply(req: Dict[str, Any]) -> Dict[str, Any]:
 
 def cmd_stamp(req: Dict[str, Any]) -> Dict[str, Any]:
     file_path = str(req.get("filePath") or "")
-    kind = str(req.get("kind") or "page_number").strip().lower()
+    raw_kind = req.get("kind")
+    kind = str(raw_kind if raw_kind is not None else "page_number").strip().lower()
+    valid_stamp_kinds = {"header", "footer", "page_number", "watermark", "bates"}
+    if kind not in valid_stamp_kinds:
+        return {
+            "ok": False,
+            "error": f"不支持的加盖类型 kind={raw_kind!r}，仅支持 {sorted(valid_stamp_kinds)}",
+        }
     template = str(req.get("text") if req.get("text") is not None else "")
     position = str(req.get("position") or "").strip().lower()
     margin = float(req.get("margin") if req.get("margin") is not None else 24.0)
     bates_prefix = str(req.get("batesPrefix") or "")
-    bates_start = int(req.get("batesStart") or 1)
-    bates_digits = max(1, min(12, int(req.get("batesDigits") or 6)))
+    bates_start, bs_err = parse_strict_int(req, "batesStart", default=1)
+    if bs_err or bates_start is None:
+        return {"ok": False, "error": bs_err or "batesStart 必须为整数"}
+    bates_digits, bd_err = parse_strict_int(req, "batesDigits", default=6, min_val=1, max_val=12)
+    if bd_err or bates_digits is None:
+        return {"ok": False, "error": bd_err or "batesDigits 必须为 1–12 的整数"}
 
     if not template:
         if kind == "page_number":
@@ -1138,11 +1395,22 @@ def cmd_stamp(req: Dict[str, Any]) -> Dict[str, Any]:
 
     try:
         total = len(doc)
-        raw_pages = req.get("pages")
-        if isinstance(raw_pages, list) and len(raw_pages) > 0:
-            target_pages = sorted(set(int(p) for p in raw_pages if 1 <= int(p) <= total))
+        has_pages_arg = "pages" in req and req.get("pages") is not None
+        if has_pages_arg:
+            target_pages, pages_err = validate_page_list(req.get("pages"), total, "pages")
+            if pages_err or not target_pages:
+                doc.close()
+                return {
+                    "ok": False,
+                    "kind": kind,
+                    "stampedPages": [],
+                    "pageCount": total,
+                    "error": pages_err or "pages 参数必须为非空有效页码数组，已拒绝扩展到全文。",
+                }
+            scope = "explicit_pages"
         else:
             target_pages = list(range(1, total + 1))
+            scope = "all_pages"
 
         cjk_font: Optional[fitz.Font] = None
         latin_font: Optional[fitz.Font] = None
@@ -1227,6 +1495,8 @@ def cmd_stamp(req: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "ok": len(stamped_pages) > 0,
             "kind": kind,
+            "scope": scope,
+            "pageCount": total,
             "stampedPages": stamped_pages,
             "warnings": warnings,
             "error": None if stamped_pages else "未能向任何页面加盖内容",
@@ -1419,12 +1689,13 @@ def cmd_export(req: Dict[str, Any]) -> Dict[str, Any]:
         seen_xrefs = set()
         try:
             total = len(doc)
-            raw_pages = req.get("pages")
-            pages = (
-                sorted(set(int(p) for p in raw_pages if 1 <= int(p) <= total))
-                if isinstance(raw_pages, list) and len(raw_pages) > 0
-                else list(range(1, total + 1))
-            )
+            has_pages_arg = "pages" in req and req.get("pages") is not None
+            if has_pages_arg:
+                pages, pages_err = validate_page_list(req.get("pages"), total, "pages")
+                if pages_err or not pages:
+                    return {"ok": False, "action": "extract_images", "error": pages_err or "pages 参数无效"}
+            else:
+                pages = list(range(1, total + 1))
             for pno1 in pages:
                 page = doc[pno1 - 1]
                 for img_info in page.get_images(full=True) or []:
@@ -1473,9 +1744,11 @@ def cmd_export(req: Dict[str, Any]) -> Dict[str, Any]:
         doc = open_pdf_or_raise(file_path)
         try:
             total = len(doc)
-            raw_pages = req.get("pages")
-            if isinstance(raw_pages, list) and len(raw_pages) > 0:
-                target_pages_1 = sorted(set(int(p) for p in raw_pages if 1 <= int(p) <= total))
+            has_pages_arg = "pages" in req and req.get("pages") is not None
+            if has_pages_arg:
+                target_pages_1, pages_err = validate_page_list(req.get("pages"), total, "pages")
+                if pages_err or not target_pages_1:
+                    return {"ok": False, "action": "to_markdown", "error": pages_err or "pages 参数无效"}
             else:
                 target_pages_1 = list(range(1, total + 1))
             target_pages_0 = [p - 1 for p in target_pages_1]
@@ -1648,40 +1921,60 @@ def cmd_review(req: Dict[str, Any]) -> Dict[str, Any]:
     file_path = str(req.get("filePath") or "")
     action = str(req.get("action") or "summary").strip().lower()
     author = str(req.get("author") or "").strip() or str(os.environ.get("USERNAME") or "User")
+    offset, off_err = parse_strict_int(req, "offset", default=0, min_val=0)
+    if off_err or offset is None:
+        return {"ok": False, "error": off_err or "offset 必须为 >= 0 的整数"}
+    limit, lim_err = parse_strict_int(req, "limit", default=MAX_REVIEW_ROWS, min_val=1, max_val=500)
+    if lim_err or limit is None:
+        return {"ok": False, "error": lim_err or "limit 必须为 1–500 的整数"}
+    target_page_filter = req.get("page")
+
     doc = open_pdf_or_raise(file_path)
 
     try:
+        total_pages = len(doc)
         if action == "summary":
+            name_counts, nm_counts = build_doc_annot_id_counts(doc)
             xref_to_id: Dict[int, str] = {}
-            raw_list: List[Tuple[int, fitz.Page, fitz.Annot]] = []
-            for pno in range(len(doc)):
+            xref_to_page: Dict[int, int] = {}
+            raw_list: List[Tuple[int, fitz.Page, fitz.Annot, str, str]] = []
+            for pno in range(total_pages):
+                pno1 = pno + 1
                 page = doc[pno]
                 for annot in page.annots() or []:
-                    aid = _annot_primary_id(annot) or f"xref_{annot.xref}"
+                    atype = annot.type[1] if annot.type and len(annot.type) > 1 else "Unknown"
+                    aid = resolve_verifiable_annot_id(pno1, annot, atype, name_counts, nm_counts)
+                    xref_id = f"xref:{pno1}:{annot.xref}"
                     xref_to_id[annot.xref] = aid
-                    raw_list.append((pno + 1, page, annot))
+                    xref_to_page[annot.xref] = pno1
+                    raw_list.append((pno1, page, annot, atype, xref_id))
 
             # Collect latest state per parent xref
             state_by_parent: Dict[int, str] = {}
-            for _pno1, _page, annot in raw_list:
+            for _pno1, _page, annot, _atype, _xref_id in raw_list:
                 irt = _read_annot_irt_xref(doc, annot)
                 st = _read_annot_xref_state(doc, annot.xref)
                 if irt > 0 and st:
                     state_by_parent[irt] = st
 
+            total_rows = len(raw_list)
             rows: List[Dict[str, Any]] = []
-            for pno1, page, annot in raw_list:
+            for idx_r, (pno1, page, annot, atype, xref_id) in enumerate(raw_list):
+                if idx_r < offset or len(rows) >= limit:
+                    continue
                 info = annot.info or {}
-                atype = annot.type[1] if annot.type and len(annot.type) > 1 else "Unknown"
                 irt = _read_annot_irt_xref(doc, annot)
                 st = _read_annot_xref_state(doc, annot.xref)
-                # Hide pure state-marker entries from flat list? Keep flag visibility accurate
                 is_state_marker = bool(irt > 0 and st)
                 highlighted = ""
                 if atype in ("Highlight", "Underline", "StrikeOut", "Squiggly"):
                     highlighted = re.sub(r"\s+", " ", (page.get_text("text", clip=annot.rect) or "").replace("\u00a0", " ")).strip()
                 rows.append({
-                    "id": xref_to_id.get(annot.xref, ""),
+                    "id": xref_to_id.get(annot.xref, xref_id),
+                    "xref": annot.xref,
+                    "xrefId": xref_id,
+                    "nm": str(info.get("id") or ""),
+                    "iconName": str(info.get("name") or ""),
                     "page": pno1,
                     "type": atype,
                     "author": str(info.get("title") or ""),
@@ -1691,39 +1984,83 @@ def cmd_review(req: Dict[str, Any]) -> Dict[str, Any]:
                     "isReply": bool(irt > 0 and not is_state_marker),
                     "isStatusMarker": is_state_marker,
                     "parentId": xref_to_id.get(irt, "") if irt > 0 else "",
+                    "parentXref": irt if irt > 0 else None,
+                    "parentPage": xref_to_page.get(irt) if irt > 0 else None,
                     "highlightedText": highlighted[:300],
                     "modifiedAt": str(info.get("modDate") or ""),
                 })
-                if len(rows) >= MAX_REVIEW_ROWS:
-                    break
 
             doc.close()
-            return {"ok": True, "action": "summary", "total": len(rows), "rows": rows}
+            returned_count = len(rows)
+            has_more = (offset + returned_count) < total_rows
+            return {
+                "ok": True,
+                "action": "summary",
+                "pageCount": total_pages,
+                "total": total_rows,
+                "returned": returned_count,
+                "offset": offset,
+                "limit": limit,
+                "truncated": has_more,
+                "hasMore": has_more,
+                "nextOffset": (offset + returned_count) if has_more else None,
+                "rows": rows,
+            }
+
+        if action not in ("reply", "set_status"):
+            doc.close()
+            return {"ok": False, "error": f"未知 review 操作：{action}"}
 
         target_id = str(req.get("annotId") or "").strip()
         if not target_id:
+            doc.close()
             return {"ok": False, "error": "缺少目标批注 annotId"}
 
-        found_page: Optional[fitz.Page] = None
-        found_annot: Optional[fitz.Annot] = None
-        found_pno1 = 0
-        for pno in range(len(doc)):
-            page = doc[pno]
-            for annot in page.annots() or []:
-                info = annot.info or {}
-                aid = _annot_primary_id(annot)
-                raw_id = str(info.get("id") or "")
-                if aid == target_id or (raw_id and raw_id == target_id):
-                    found_page = page
-                    found_annot = annot
-                    found_pno1 = pno + 1
-                    break
-            if found_annot is not None:
-                break
+        pages_range: Optional[List[int]] = None
+        if target_page_filter is not None:
+            if not is_strict_int(target_page_filter) or target_page_filter < 1 or target_page_filter > total_pages:
+                doc.close()
+                return {
+                    "ok": False,
+                    "error": f"无效的页码 page={target_page_filter!r}（文档共 {total_pages} 页）",
+                }
+            pages_range = [int(target_page_filter)]
 
-        if found_annot is None or found_page is None:
+        all_records = collect_doc_annotation_records(doc, pages_range=pages_range)
+        status_res, found_rec, matched_recs = resolve_annot_record_by_id(all_records, target_id)
+
+        if status_res == "ambiguous":
+            doc.close()
+            return {
+                "ok": False,
+                "ambiguous": True,
+                "candidates": [
+                    {
+                        "id": c["xrefId"],
+                        "verifiableId": c["id"],
+                        "page": c["page"],
+                        "type": c["type"],
+                        "author": c["author"],
+                        "content": c["content"][:120],
+                        "rect": c["rect"],
+                    }
+                    for c in matched_recs
+                ],
+                "error": (
+                    f"批注 ID「{target_id}」在文档中命中了 {len(matched_recs)} 条不同批注，"
+                    "为防止写入错误页面已中止。请改用候选列表中的精确 ID（xref:页码:对象号）重试。"
+                ),
+            }
+
+        if status_res != "ok" or found_rec is None:
             doc.close()
             return {"ok": False, "error": f"未找到批注 ID：{target_id}"}
+
+        found_page: fitz.Page = found_rec["pageObj"]
+        found_annot: fitz.Annot = found_rec["annot"]
+        found_pno1: int = int(found_rec["page"])
+        parent_verifiable_id = found_rec["id"]
+        parent_xref_id = found_rec["xrefId"]
 
         if action == "reply":
             text = str(req.get("text") or "").strip()
@@ -1743,15 +2080,19 @@ def cmd_review(req: Dict[str, Any]) -> Dict[str, Any]:
             else:
                 doc.xref_set_key(rep.xref, "IRT", f"{found_annot.xref} 0 R")
             rep.update()
-            tmp_path = save_doc_atomic(doc, file_path)
+            reply_xref = rep.xref
+            tmp_path = save_doc_atomic(doc, file_path, garbage=1)
             doc.close()
             finalize_atomic_replace(tmp_path, file_path)
             return {
                 "ok": True,
                 "action": "reply",
                 "page": found_pno1,
-                "parentId": target_id,
+                "parentId": parent_verifiable_id,
+                "parentXref": found_annot.xref,
+                "parentXrefId": parent_xref_id,
                 "replyId": rep_id,
+                "replyXrefId": f"xref:{found_pno1}:{reply_xref}",
             }
 
         if action == "set_status":
@@ -1779,14 +2120,19 @@ def cmd_review(req: Dict[str, Any]) -> Dict[str, Any]:
             # Hidden flag (bit 2 = 2)
             st_annot.set_flags(int(st_annot.flags or 0) | 2)
             st_annot.update()
-            tmp_path = save_doc_atomic(doc, file_path)
+            st_xref = st_annot.xref
+            tmp_path = save_doc_atomic(doc, file_path, garbage=1)
             doc.close()
             finalize_atomic_replace(tmp_path, file_path)
             return {
                 "ok": True,
                 "action": "set_status",
                 "page": found_pno1,
-                "parentId": target_id,
+                "parentId": parent_verifiable_id,
+                "parentXref": found_annot.xref,
+                "parentXrefId": parent_xref_id,
+                "statusAnnotId": st_id,
+                "statusXrefId": f"xref:{found_pno1}:{st_xref}",
                 "status": status,
             }
 

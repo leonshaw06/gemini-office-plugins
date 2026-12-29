@@ -32,6 +32,7 @@ import {
   type PdfManagePagesAction,
 } from '../../core/api';
 import { stripDataUrlPrefix } from '../../core/imageTrim';
+import { buildPdfDocKey } from '../../core/pdfSessionManager';
 import type {
   HostAdapter,
   HostContextSnapshot,
@@ -142,7 +143,7 @@ const PDF_TOOLS: ToolDefinition[] = [
   {
     name: 'pdf_read_annotations',
     description:
-      '读取当前 PDF 中已有的全部批注（高亮、下划线、波浪线、删除线、便签、文本框、替换建议等），并自动提取高亮/删除线下方的原文 highlightedText。',
+      '读取当前 PDF 中已有的全部批注（高亮、下划线、波浪线、删除线、便签、文本框、替换建议等），并自动提取高亮/删除线下方的原文 highlightedText。支持 offset/limit 翻页。',
     category: 'read',
     host: 'pdf',
     parameters: {
@@ -151,6 +152,8 @@ const PDF_TOOLS: ToolDefinition[] = [
         startPage: { type: 'integer', description: '可选：起始页码（1-based）' },
         endPage: { type: 'integer', description: '可选：结束页码（1-based）' },
         author: { type: 'string', description: '可选：按作者名筛选（如当前用户名）' },
+        offset: { type: 'integer', description: '可选：分页偏移量（0-based，默认 0）' },
+        limit: { type: 'integer', description: '可选：单次最多返回条数（1–500，默认 300）' },
         filePath: { type: 'string', description: '可选：指定 PDF 路径' },
       },
     },
@@ -204,7 +207,7 @@ const PDF_TOOLS: ToolDefinition[] = [
   {
     name: 'pdf_delete_annotations',
     description:
-      '按批注 ID（级联删除 replace 的配对 Caret）、页码或作者删除 PDF 批注。写入前自动备份快照并支持撤销。',
+      '按批注 ID（级联删除 replace 的配对 Caret）、作者或显式整页范围（scope="page"）删除 PDF 批注。写入前自动备份快照并支持撤销。',
     category: 'write',
     host: 'pdf',
     parameters: {
@@ -213,10 +216,19 @@ const PDF_TOOLS: ToolDefinition[] = [
         annotIds: {
           type: 'array',
           items: { type: 'string' },
-          description: '要删除的批注 ID 列表（来自 pdf_read_annotations）',
+          description: '要删除的非空批注 ID 列表（来自 pdf_read_annotations）',
         },
-        page: { type: 'integer', description: '可选：限定删除该页码上的批注（1-based）' },
+        page: { type: 'integer', description: '可选：限定页码（1-based）；若不传 annotIds/author 而要删整页，必须同时传 scope="page"' },
         author: { type: 'string', description: '可选：按作者名筛选删除（如当前用户名）' },
+        scope: {
+          type: 'string',
+          enum: ['ids', 'author', 'page'],
+          description: '可选：删除范围；按整页清空全部批注时必须显式传 "page"',
+        },
+        deleteAllOnPage: {
+          type: 'boolean',
+          description: '可选：显式授权删除指定页全部批注（等价于 scope="page"）',
+        },
         filePath: { type: 'string', description: '可选：指定 PDF 路径' },
       },
     },
@@ -557,6 +569,7 @@ const PDF_TOOLS: ToolDefinition[] = [
         },
         dryRun: { type: 'boolean', description: '默认 true：仅预览掩码命中不写入文件' },
         inPlace: { type: 'boolean', description: '默认 false：另存为 _脱敏.pdf；true 则原地脱敏（自动备份）' },
+        allowPartial: { type: 'boolean', description: '默认 false：当部分目标 0 命中时中止；显式传 true 才允许仅脱敏已命中目标' },
         outputPath: { type: 'string', description: '可选：另存输出路径' },
         scrubMetadata: { type: 'boolean', description: '可选：是否同时清理元数据与隐藏文本' },
         filePath: { type: 'string', description: '可选：指定 PDF 路径' },
@@ -676,14 +689,17 @@ const PDF_TOOLS: ToolDefinition[] = [
   {
     name: 'pdf_review_annotations',
     description:
-      '审阅流管理：summary（汇总全部批注、回复及状态为平面表格，可继续推送工作区）、reply（回复指定批注）、set_status（设置 Accepted/Rejected/Cancelled/Completed/None 状态）。',
+      '审阅流管理：summary（汇总全部批注、回复及状态为平面表格，可分页并继续推送工作区）、reply（回复指定批注）、set_status（设置 Accepted/Rejected/Cancelled/Completed/None 状态）。',
     category: 'write',
     host: 'pdf',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['summary', 'reply', 'set_status'] },
-        annotId: { type: 'string', description: 'reply / set_status 目标批注 ID' },
+        annotId: { type: 'string', description: 'reply / set_status 目标批注 ID（支持精确 xref:页码:对象号）' },
+        page: { type: 'integer', description: '可选：限定目标批注所在页码（1-based）' },
+        offset: { type: 'integer', description: '可选：summary 分页偏移量（默认 0）' },
+        limit: { type: 'integer', description: '可选：summary 单次返回条数（1–500，默认 300）' },
         text: { type: 'string', description: 'reply 回复内容' },
         status: { type: 'string', enum: ['Accepted', 'Rejected', 'Cancelled', 'Completed', 'None'] },
         filePath: { type: 'string', description: '可选：指定 PDF 路径' },
@@ -946,7 +962,18 @@ export class PdfHostAdapter implements HostAdapter {
           hasDoc: true,
           pinned: Boolean(active.pinned),
           filePath: active.filePath,
+          docKey:
+            buildPdfDocKey({
+              filePath: active.filePath,
+              fileName: active.fileName,
+              title: active.title,
+            }) || undefined,
+          displayName: docName,
           needsPassword: Boolean(active.needsPassword),
+          reopening: Boolean(active.reopening),
+          openDocCount: active.openDocCount,
+          openFileNames: active.openFileNames,
+          statusOk: true,
         },
       };
     }
@@ -966,6 +993,9 @@ export class PdfHostAdapter implements HostAdapter {
       pdfState: {
         hasDoc: false,
         pinned: false,
+        openDocCount: active.ok ? (active.openDocCount ?? 0) : undefined,
+        openFileNames: active.ok ? (active.openFileNames ?? []) : undefined,
+        statusOk: Boolean(active.ok),
       },
     };
   }
@@ -1020,21 +1050,35 @@ export class PdfHostAdapter implements HostAdapter {
     | { ok: true; normalizedCall?: ToolCallRequest; preview?: string }
     | { ok: false; error: string } {
     const a = call.args || {};
+    const checkPageArr = (raw: unknown, field: string): string | null => {
+      if (!Array.isArray(raw) || raw.length === 0) {
+        return `参数 ${field} 必须为非空正整数页码数组`;
+      }
+      const invalid = raw.filter(
+        (p) => typeof p !== 'number' || !Number.isSafeInteger(p) || p < 1,
+      );
+      if (invalid.length > 0) {
+        return `参数 ${field} 包含无效页码（${invalid.join(', ')}），已阻止操作`;
+      }
+      return null;
+    };
+    const checkRect = (raw: unknown, field: string): string | null => {
+      if (
+        !Array.isArray(raw) ||
+        raw.length !== 4 ||
+        raw.some((v) => typeof v !== 'number' || !Number.isFinite(v))
+      ) {
+        return `参数 ${field} 必须是 4 元有限数字数组 [x0, y0, x1, y1]`;
+      }
+      const [x0, y0, x1, y1] = raw as [number, number, number, number];
+      if (x1 <= x0 || y1 <= y0) {
+        return `参数 ${field} 方向无效或面积为 0（须满足 x1 > x0 且 y1 > y0）`;
+      }
+      return null;
+    };
+
     if (call.name === 'pdf_manage_pages') {
       const action = String(a.action || '').trim();
-      const checkPageArr = (raw: unknown, field: string): string | null => {
-        if (!Array.isArray(raw) || raw.length === 0) {
-          return `参数 ${field} 必须为非空正整数页码数组`;
-        }
-        const invalid = raw.filter(
-          (p) => typeof p !== 'number' || !Number.isSafeInteger(p) || p < 1,
-        );
-        if (invalid.length > 0) {
-          return `参数 ${field} 包含无效页码（${invalid.join(', ')}），已阻止操作`;
-        }
-        return null;
-      };
-
       if (action === 'rotate' || action === 'delete_pages' || action === 'extract_pages') {
         const err = checkPageArr(a.pages, 'pages');
         if (err) return { ok: false, error: err };
@@ -1073,11 +1117,166 @@ export class PdfHostAdapter implements HostAdapter {
         if (err) return { ok: false, error: err };
       }
     }
-    if (call.name === 'pdf_delete_annotations' && a.page !== undefined) {
-      if (typeof a.page !== 'number' || !Number.isSafeInteger(a.page) || a.page < 1) {
-        return { ok: false, error: `无效的页码 page=${String(a.page)}` };
+
+    if (call.name === 'pdf_delete_annotations') {
+      if (a.annotIds !== undefined) {
+        if (!Array.isArray(a.annotIds) || a.annotIds.length === 0) {
+          return { ok: false, error: 'annotIds 必须为非空字符串数组（不可为空数组），已阻止删除' };
+        }
+        if (a.annotIds.some((id) => typeof id !== 'string' || !id.trim())) {
+          return { ok: false, error: 'annotIds 包含空白或非法批注 ID，已整批拒绝且未删除任何批注' };
+        }
+      }
+      if (a.page !== undefined) {
+        if (typeof a.page !== 'number' || !Number.isSafeInteger(a.page) || a.page < 1) {
+          return { ok: false, error: `无效的页码 page=${String(a.page)}` };
+        }
+      }
+      if (a.deleteAllOnPage !== undefined && typeof a.deleteAllOnPage !== 'boolean') {
+        return { ok: false, error: 'deleteAllOnPage 必须为布尔值' };
+      }
+      if (a.scope !== undefined && (typeof a.scope !== 'string' || !['ids', 'author', 'page'].includes(a.scope))) {
+        return { ok: false, error: `不支持的删除范围 scope=${String(a.scope)}` };
+      }
+      const hasIds = Array.isArray(a.annotIds) && a.annotIds.length > 0;
+      const hasAuthor = typeof a.author === 'string' && a.author.trim().length > 0;
+      if (!hasIds && !hasAuthor) {
+        if (a.page === undefined) {
+          return { ok: false, error: '请至少指定 annotIds、author 或显式整页删除条件（page + scope="page"）' };
+        }
+        if (a.scope !== 'page' && a.deleteAllOnPage !== true) {
+          return {
+            ok: false,
+            error: '按整页批量删除全部批注必须显式传入 scope="page"（或 deleteAllOnPage: true），已阻止执行',
+          };
+        }
       }
     }
+
+    if (call.name === 'pdf_edit_body_text' || call.name === 'pdf_preview_body_edit') {
+      if (!Array.isArray(a.edits) || a.edits.length === 0) {
+        return { ok: false, error: 'edits 必须是非空数组' };
+      }
+      const validOps = new Set(['replace', 'delete', 'insert']);
+      for (let i = 0; i < a.edits.length; i += 1) {
+        const ed = a.edits[i] as Record<string, unknown> | null;
+        if (!ed || typeof ed !== 'object' || Array.isArray(ed)) {
+          return { ok: false, error: `edits[${i}] 必须是对象` };
+        }
+        if (typeof ed.page !== 'number' || !Number.isSafeInteger(ed.page) || ed.page < 1) {
+          return { ok: false, error: `edits[${i}].page=${String(ed.page)} 必须为 >= 1 的整数` };
+        }
+        const op = ed.operation === undefined ? 'replace' : ed.operation;
+        if (typeof op !== 'string' || !validOps.has(op.trim().toLowerCase())) {
+          return { ok: false, error: `edits[${i}].operation=${String(op)} 无效，仅支持 replace / delete / insert` };
+        }
+        const normOp = op.trim().toLowerCase();
+        if (normOp === 'replace' || normOp === 'insert') {
+          if (typeof ed.newText !== 'string' || !ed.newText.trim()) {
+            return {
+              ok: false,
+              error: `edits[${i}] (${normOp}) 必须提供非空的 newText 字符串（若需删除原文请显式使用 operation="delete"）`,
+            };
+          }
+        }
+        if (ed.occurrence !== undefined) {
+          if (typeof ed.occurrence !== 'number' || !Number.isSafeInteger(ed.occurrence) || ed.occurrence < 0) {
+            return { ok: false, error: `edits[${i}].occurrence=${String(ed.occurrence)} 必须为 >= 0 的整数` };
+          }
+        }
+        if (ed.allOccurrences !== undefined && typeof ed.allOccurrences !== 'boolean') {
+          return { ok: false, error: `edits[${i}].allOccurrences 必须为布尔值 true/false` };
+        }
+        if (ed.rect !== undefined) {
+          const rErr = checkRect(ed.rect, `edits[${i}].rect`);
+          if (rErr) return { ok: false, error: rErr };
+        }
+        if (ed.rect === undefined && (typeof ed.searchText !== 'string' || !ed.searchText.trim())) {
+          return { ok: false, error: `edits[${i}] (${normOp}) 需要提供 searchText 或有效的 rect` };
+        }
+      }
+    }
+
+    if (call.name === 'pdf_add_annotations') {
+      if (!Array.isArray(a.annotations) || a.annotations.length === 0) {
+        return { ok: false, error: 'annotations 必须是非空数组' };
+      }
+      const validKinds = new Set(['highlight', 'underline', 'squiggly', 'strikeout', 'note', 'replace', 'freetext']);
+      for (let i = 0; i < a.annotations.length; i += 1) {
+        const item = a.annotations[i] as Record<string, unknown> | null;
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          return { ok: false, error: `annotations[${i}] 必须是对象` };
+        }
+        if (typeof item.kind !== 'string' || !validKinds.has(item.kind.trim().toLowerCase())) {
+          return { ok: false, error: `annotations[${i}].kind=${String(item.kind)} 无效` };
+        }
+        if (typeof item.page !== 'number' || !Number.isSafeInteger(item.page) || item.page < 1) {
+          return { ok: false, error: `annotations[${i}].page=${String(item.page)} 必须为 >= 1 的整数` };
+        }
+        if (item.occurrence !== undefined) {
+          if (typeof item.occurrence !== 'number' || !Number.isSafeInteger(item.occurrence) || item.occurrence < 0) {
+            return { ok: false, error: `annotations[${i}].occurrence=${String(item.occurrence)} 必须为 >= 0 的整数` };
+          }
+        }
+        if (item.rect !== undefined) {
+          const rErr = checkRect(item.rect, `annotations[${i}].rect`);
+          if (rErr) return { ok: false, error: rErr };
+        }
+      }
+    }
+
+    if (call.name === 'pdf_stamp') {
+      const validKinds = new Set(['header', 'footer', 'page_number', 'watermark', 'bates']);
+      if (typeof a.kind !== 'string' || !validKinds.has(a.kind.trim().toLowerCase())) {
+        return { ok: false, error: `不支持的加盖类型 kind=${String(a.kind)}` };
+      }
+      if (a.pages !== undefined) {
+        const err = checkPageArr(a.pages, 'pages');
+        if (err) return { ok: false, error: `${err}，不会自动扩展到全文` };
+      }
+      if ((a.kind === 'header' || a.kind === 'footer') && (typeof a.text !== 'string' || !a.text.trim())) {
+        return { ok: false, error: `${a.kind} 必须提供非空 text 内容` };
+      }
+    }
+
+    if (call.name === 'pdf_redact') {
+      if (!Array.isArray(a.targets) || a.targets.length === 0) {
+        return { ok: false, error: 'targets 必须是非空数组' };
+      }
+      for (const bk of ['dryRun', 'inPlace', 'scrubMetadata', 'allowPartial'] as const) {
+        if (a[bk] !== undefined && typeof a[bk] !== 'boolean') {
+          return { ok: false, error: `参数 ${bk} 必须为布尔值` };
+        }
+      }
+      for (let i = 0; i < a.targets.length; i += 1) {
+        const t = a.targets[i] as Record<string, unknown> | null;
+        if (!t || typeof t !== 'object' || Array.isArray(t)) {
+          return { ok: false, error: `targets[${i}] 必须是对象` };
+        }
+        if (t.page !== undefined) {
+          if (typeof t.page !== 'number' || !Number.isSafeInteger(t.page) || t.page < 1) {
+            return { ok: false, error: `targets[${i}].page=${String(t.page)} 必须为 >= 1 的整数` };
+          }
+        }
+        if (t.rect !== undefined) {
+          const rErr = checkRect(t.rect, `targets[${i}].rect`);
+          if (rErr) return { ok: false, error: rErr };
+        }
+      }
+    }
+
+    if (call.name === 'pdf_read_pages' || call.name === 'pdf_read_annotations') {
+      if (a.startPage !== undefined && (typeof a.startPage !== 'number' || !Number.isSafeInteger(a.startPage) || a.startPage < 1)) {
+        return { ok: false, error: `无效的 startPage=${String(a.startPage)}` };
+      }
+      if (a.endPage !== undefined && (typeof a.endPage !== 'number' || !Number.isSafeInteger(a.endPage) || a.endPage < 1)) {
+        return { ok: false, error: `无效的 endPage=${String(a.endPage)}` };
+      }
+      if (typeof a.startPage === 'number' && typeof a.endPage === 'number' && a.endPage < a.startPage) {
+        return { ok: false, error: `endPage (${a.endPage}) 不能小于 startPage (${a.startPage})` };
+      }
+    }
+
     return { ok: true };
   }
 
@@ -1247,6 +1446,9 @@ export class PdfHostAdapter implements HostAdapter {
       case 'pdf_delete_annotations': {
         const ids = Array.isArray(a.annotIds) ? a.annotIds.length : 0;
         if (ids > 0) return `从 PDF 删除 ${ids} 条指定批注（自动备份可撤销）`;
+        if (a.scope === 'page' || a.deleteAllOnPage === true) {
+          return `整页删除第 ${String(a.page ?? '?')} 页上的全部 PDF 批注（自动备份可撤销）`;
+        }
         return `按条件删除 PDF 批注（自动备份可撤销）`;
       }
       case 'pdf_edit_body_text': {
@@ -1277,8 +1479,12 @@ export class PdfHostAdapter implements HostAdapter {
           : '对比新旧两版 PDF 文本差异';
       case 'pdf_translate':
         return `将 PDF 翻译并另存为${a.mode === 'bilingual' ? '双语对照' : '译文'}副本`;
-      case 'pdf_stamp':
-        return `向 PDF 加盖内容：${String(a.kind || 'stamp')}（自动备份可撤销）`;
+      case 'pdf_stamp': {
+        const scopeDesc = Array.isArray(a.pages) && a.pages.length > 0
+          ? `指定 ${a.pages.length} 页`
+          : '全文全部页面';
+        return `向 PDF ${scopeDesc}加盖内容：${String(a.kind || 'stamp')}（自动备份可撤销）`;
+      }
       case 'pdf_structure':
         return `执行 PDF 结构操作：${String(a.action || '')}`;
       case 'pdf_export':
@@ -1393,6 +1599,15 @@ export class PdfHostAdapter implements HostAdapter {
     call: ToolCallRequest,
     execContext?: ToolExecutionContext,
   ): Promise<ToolCallResult> {
+    const validation = this.validateToolCall(call);
+    if (!validation.ok) {
+      return {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: validation.error,
+      };
+    }
     const a = call.args || {};
     const resolvedTurnId = this.resolveCallTurnId(call.id, execContext);
     try {
@@ -1466,14 +1681,22 @@ export class PdfHostAdapter implements HostAdapter {
           startPage: typeof a.startPage === 'number' ? a.startPage : undefined,
           endPage: typeof a.endPage === 'number' ? a.endPage : undefined,
           author: typeof a.author === 'string' ? a.author : undefined,
+          offset: typeof a.offset === 'number' ? a.offset : undefined,
+          limit: typeof a.limit === 'number' ? a.limit : undefined,
         });
         const pwErr = this.checkPasswordRequired(res as Record<string, unknown>, call);
         if (pwErr) return pwErr;
+        const returnedCnt = Number(res.returned ?? (Array.isArray(res.annotations) ? res.annotations.length : 0));
+        const totalCnt = Number(res.total ?? returnedCnt);
         return {
           callId: call.id,
           name: call.name,
           ok: Boolean(res.ok),
-          summary: res.ok ? `共读取 ${String(res.total ?? 0)} 条批注` : undefined,
+          summary: res.ok
+            ? res.hasMore
+              ? `已读取 ${returnedCnt}/${totalCnt} 条批注（还有更多，可用 offset=${String(res.nextOffset ?? returnedCnt)} 翻页）`
+              : `共读取 ${totalCnt} 条批注`
+            : undefined,
           error: res.ok ? undefined : String(res.error || '读取 PDF 批注失败'),
           output: res,
         };
@@ -1528,9 +1751,11 @@ export class PdfHostAdapter implements HostAdapter {
       if (call.name === 'pdf_delete_annotations') {
         const res = await deletePdfAnnotationsApi({
           filePath: typeof a.filePath === 'string' ? a.filePath : undefined,
-          annotIds: Array.isArray(a.annotIds) ? a.annotIds.map(String) : undefined,
+          annotIds: Array.isArray(a.annotIds) ? (a.annotIds as string[]) : undefined,
           page: typeof a.page === 'number' ? a.page : undefined,
           author: typeof a.author === 'string' ? a.author : undefined,
+          scope: typeof a.scope === 'string' ? (a.scope as 'ids' | 'author' | 'page') : undefined,
+          deleteAllOnPage: typeof a.deleteAllOnPage === 'boolean' ? a.deleteAllOnPage : undefined,
           expectedDocVersion: execContext?.targetLock?.version,
         });
         const pwErr = this.checkPasswordRequired(res as Record<string, unknown>, call);

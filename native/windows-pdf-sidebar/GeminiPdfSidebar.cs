@@ -703,7 +703,13 @@ namespace GeminiPdfSidebar
         private readonly HashSet<IntPtr> _dwmSuppressedHwnds = new HashSet<IntPtr>();
         private readonly DispatcherTimer _dwmRestoreTimer;
         private readonly DispatcherTimer _pendingHideSbTimer;
+        private readonly DispatcherTimer _contextHintTimer;
         private IntPtr _pendingHideSbHwnd = IntPtr.Zero;
+        private IntPtr _lastObservedAcroHwnd = IntPtr.Zero;
+        private string _lastObservedAcroTitle = "";
+        private bool _hadObservedAcro = false;
+        private string _pendingContextHintReason = "";
+        private string _pendingContextHintTitle = "";
 
         private IntPtr _selfHwnd = IntPtr.Zero;
         private IntPtr _acroHwnd = IntPtr.Zero;
@@ -864,6 +870,9 @@ namespace GeminiPdfSidebar
             _pendingHideSbTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(60) };
             _pendingHideSbTimer.Tick += OnPendingHideSbTick;
 
+            _contextHintTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
+            _contextHintTimer.Tick += OnContextHintTick;
+
             StartSignalWatcher();
             StartSseFocusListener();
 
@@ -925,6 +934,93 @@ namespace GeminiPdfSidebar
             {
                 SuppressDwmTransitionsBriefly(IntPtr.Zero, h);
                 Native.ShowWindow(h, Native.SW_HIDE);
+            }
+        }
+
+        private void OnContextHintTick(object sender, EventArgs e)
+        {
+            _contextHintTimer.Stop();
+            if (_shuttingDown) return;
+            string reason = _pendingContextHintReason;
+            string title = _pendingContextHintTitle;
+            _pendingContextHintReason = "";
+            _pendingContextHintTitle = "";
+            if (string.IsNullOrEmpty(reason)) return;
+            PostPdfContextHintAsync(reason, title);
+        }
+
+        private void SchedulePdfContextHint(string reason, string windowTitle, bool immediate)
+        {
+            if (_shuttingDown) return;
+            if (FindSidebarWindow() == IntPtr.Zero) return;
+            if (immediate)
+            {
+                _contextHintTimer.Stop();
+                _pendingContextHintReason = "";
+                _pendingContextHintTitle = "";
+                PostPdfContextHintAsync(reason, windowTitle ?? "");
+                return;
+            }
+            _pendingContextHintReason = reason;
+            _pendingContextHintTitle = windowTitle ?? "";
+            _contextHintTimer.Stop();
+            _contextHintTimer.Start();
+        }
+
+        private void PostPdfContextHintAsync(string reason, string windowTitle)
+        {
+            string url = _hubBaseUrl + "/api/pdf/context-hint";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                if (_shuttingDown) return;
+                try
+                {
+                    JavaScriptSerializer serializer = new JavaScriptSerializer();
+                    Dictionary<string, object> payload = new Dictionary<string, object>();
+                    payload["reason"] = reason ?? "unknown";
+                    payload["windowTitle"] = windowTitle ?? "";
+                    byte[] bytes = Encoding.UTF8.GetBytes(serializer.Serialize(payload));
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                    req.Method = "POST";
+                    req.ContentType = "application/json; charset=utf-8";
+                    req.ContentLength = bytes.Length;
+                    req.Timeout = 1500;
+                    req.ReadWriteTimeout = 1500;
+                    req.Proxy = null;
+                    using (Stream rs = req.GetRequestStream())
+                    {
+                        rs.Write(bytes, 0, bytes.Length);
+                    }
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse()) { }
+                }
+                catch { }
+            });
+        }
+
+        private void ObserveAcrobatContextChange(IntPtr acroHwnd)
+        {
+            if (acroHwnd == IntPtr.Zero || !Native.IsWindow(acroHwnd))
+            {
+                if (_hadObservedAcro)
+                {
+                    _hadObservedAcro = false;
+                    _lastObservedAcroHwnd = IntPtr.Zero;
+                    _lastObservedAcroTitle = "";
+                    SchedulePdfContextHint("acrobat_closed", "", false);
+                }
+                return;
+            }
+            if (Native.IsIconic(acroHwnd)) return;
+            string curTitle = Native.GetWindowTextStr(acroHwnd) ?? "";
+            if (!_hadObservedAcro ||
+                acroHwnd != _lastObservedAcroHwnd ||
+                !string.Equals(curTitle, _lastObservedAcroTitle, StringComparison.Ordinal))
+            {
+                bool wasObserved = _hadObservedAcro;
+                _hadObservedAcro = true;
+                _lastObservedAcroHwnd = acroHwnd;
+                _lastObservedAcroTitle = curTitle;
+                SchedulePdfContextHint(wasObserved ? "acrobat_doc_changed" : "acrobat_opened", curTitle, false);
             }
         }
 
@@ -1963,6 +2059,20 @@ namespace GeminiPdfSidebar
                 // Since Acrobat already finished resizing synchronously above, delayMs=0; fast-path skips ZoomTo completely if scale already matches!
                 TriggerFitWidthForAcrobat(_acroHwnd, true, true, 0);
             }
+
+            if (existingSb != IntPtr.Zero)
+            {
+                string curTitle = (_acroHwnd != IntPtr.Zero && Native.IsWindow(_acroHwnd))
+                    ? (Native.GetWindowTextStr(_acroHwnd) ?? "")
+                    : "";
+                if (_acroHwnd != IntPtr.Zero && Native.IsWindow(_acroHwnd) && !Native.IsIconic(_acroHwnd))
+                {
+                    _hadObservedAcro = true;
+                    _lastObservedAcroHwnd = _acroHwnd;
+                    _lastObservedAcroTitle = curTitle;
+                }
+                SchedulePdfContextHint("sidebar_shown", curTitle, true);
+            }
         }
 
         private void HideSidebar()
@@ -2889,6 +2999,7 @@ namespace GeminiPdfSidebar
             IntPtr acro = FindActiveAcrobatWindow();
             if (acro == IntPtr.Zero)
             {
+                ObserveAcrobatContextChange(IntPtr.Zero);
                 HideSidebarForAcrobatHidden("acrobat-not-found");
                 return;
             }
@@ -2905,6 +3016,8 @@ namespace GeminiPdfSidebar
                 HideSidebarForAcrobatHidden("acrobat-minimized");
                 return;
             }
+
+            ObserveAcrobatContextChange(acro);
 
             bool restoredFromHidden = _wasAcrobatHidden;
             if (restoredFromHidden)
@@ -2967,6 +3080,7 @@ namespace GeminiPdfSidebar
             _shuttingDown = true;
             _syncTimer.Stop();
             _dragSyncTimer.Stop();
+            _contextHintTimer.Stop();
             CancelPendingHideSb();
             RestoreAllDockedAcrobatWindows(false);
             RestoreAllDwmTransitions();

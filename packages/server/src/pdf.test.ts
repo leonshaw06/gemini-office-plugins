@@ -10,6 +10,7 @@ import {
   __setAcrobatReloadHooksForTests,
   acrobatDiPathToWindowsPath,
   flushPendingReopens,
+  getMostRecentPendingReopen,
   windowsPathToAcrobatDiPath,
   withAcrobatReloadLock,
 } from './system/acrobatCom.js';
@@ -60,6 +61,7 @@ test('/api/pdf/* routes strictly reject cross-origin and cross-site requests', a
   const routes: Array<[string, 'GET' | 'POST']> = [
     ['/api/pdf/status', 'GET'],
     ['/api/pdf/active', 'GET'],
+    ['/api/pdf/context-hint', 'POST'],
     ['/api/pdf/navigate', 'POST'],
     ['/api/pdf/outline', 'POST'],
     ['/api/pdf/read-pages', 'POST'],
@@ -2091,4 +2093,602 @@ d.close()
   assert.equal(biTexts.length, 6);
   assert.ok(biTexts[2]!.includes('PAGE 2'));
   assert.match(biTexts[3]!, /待补译|Translation Pending/);
+});
+
+test('Review 9855477 PDF fixes: Issues 01-04, 06-08, 15-17, 23-24 end-to-end verification', async (t) => {
+  const probe = await probePdfEngine();
+  if (!probe.ok) {
+    t.skip(`PyMuPDF not available: ${probe.error}`);
+    return;
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-pdf-review-9855477-'));
+  const pythonExe = process.platform === 'win32' ? 'python' : 'python3';
+  const sha256 = (p: string) => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+
+  t.after(() => {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup
+    }
+  });
+
+  const basePdf = path.join(tmpDir, 'base.pdf');
+  execFileSync(
+    pythonExe,
+    [
+      '-c',
+      `
+import fitz
+doc = fitz.open()
+p1 = doc.new_page(width=595, height=842)
+p1.insert_text((50, 80), "landing alpha landing beta landing gamma", fontname="helv", fontsize=12)
+p1.insert_text((50, 120), "SecretToken123 should be redacted cleanly.", fontname="helv", fontsize=12)
+p1.insert_text((50, 160), "KeepThisText intact forever.", fontname="helv", fontsize=12)
+p2 = doc.new_page(width=595, height=842)
+p2.insert_text((50, 80), "Second page body content.", fontname="helv", fontsize=12)
+p3 = doc.new_page(width=595, height=842)
+p3.insert_text((50, 80), "Third page appendix.", fontname="helv", fontsize=12)
+doc.set_toc([[1, "Section 1", 1], [2, "Subsection 1.1", 1], [1, "Section 2", 2], [1, "Appendix", 3]])
+doc.save(r"${basePdf.replace(/\\/g, '\\\\')}")
+doc.close()
+`,
+    ],
+    { windowsHide: true },
+  );
+
+  const app = createApp();
+
+  // Issue 01: Blank/empty/mixed annotIds or unauthorized page-only delete must NOT delete page annotations
+  {
+    const p = path.join(tmpDir, 'issue01.pdf');
+    fs.copyFileSync(basePdf, p);
+    const addRes = await runPdfWorker<{ ok: boolean; addedIds: string[] }>({
+      command: 'add_annotations',
+      filePath: p,
+      annotations: [
+        { kind: 'highlight', page: 1, searchText: 'alpha', comment: 'c1' },
+        { kind: 'highlight', page: 1, searchText: 'beta', comment: 'c2' },
+      ],
+    });
+    assert.equal(addRes.ok, true);
+    const hashBefore = sha256(p);
+
+    for (const badPayload of [
+      { filePath: p, annotIds: ['   '], page: 1 },
+      { filePath: p, annotIds: [''], page: 1 },
+      { filePath: p, annotIds: [], page: 1 },
+      { filePath: p, annotIds: [addRes.addedIds[0], '   '], page: 1 },
+      { filePath: p, page: 1 },
+    ]) {
+      const httpRes = await app.request('/api/pdf/annotations/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(badPayload),
+      });
+      assert.equal(httpRes.status, 400, `Expected 400 for ${JSON.stringify(badPayload)}`);
+      const wRes = await runPdfWorker<{ ok: boolean; deletedCount: number }>({
+        command: 'delete_annotations',
+        ...badPayload,
+      });
+      assert.equal(wRes.ok, false, `Worker must reject ${JSON.stringify(badPayload)}`);
+    }
+    assert.equal(sha256(p), hashBefore);
+
+    // Valid single ID deletes 1
+    const del1 = await runPdfWorker<{ ok: boolean; deletedCount: number }>({
+      command: 'delete_annotations',
+      filePath: p,
+      annotIds: [addRes.addedIds[0]],
+    });
+    assert.equal(del1.ok, true);
+    assert.equal(del1.deletedCount, 1);
+
+    // Add back one more, then explicit scope='page' deletes all 2
+    await runPdfWorker({
+      command: 'add_annotations',
+      filePath: p,
+      annotations: [{ kind: 'highlight', page: 1, searchText: 'gamma', comment: 'c3' }],
+    });
+    const delPage = await runPdfWorker<{ ok: boolean; deletedCount: number }>({
+      command: 'delete_annotations',
+      filePath: p,
+      page: 1,
+      scope: 'page',
+    });
+    assert.equal(delPage.ok, true);
+    assert.equal(delPage.deletedCount, 2);
+  }
+
+  // Issue 02 & Issue 03 & Issue 23 & Issue 24: invalid page/occurrence, missing newText, string "false", unknown op, off-page rect
+  {
+    const p = path.join(tmpDir, 'issue02_03_23_24.pdf');
+    fs.copyFileSync(basePdf, p);
+    const hashBefore = sha256(p);
+
+    const badEdits = [
+      [{ page: 0, operation: 'delete', searchText: 'landing' }],
+      [{ page: 999, operation: 'delete', searchText: 'landing' }],
+      [{ page: 1.9, operation: 'delete', searchText: 'landing' }],
+      [{ page: 1, operation: 'delete', searchText: 'landing', occurrence: -1 }],
+      [{ page: 1, operation: 'delete', searchText: 'landing', occurrence: 3 }],
+      [{ page: 1, operation: 'delete', searchText: 'landing', occurrence: 999 }],
+      [{ page: 1, operation: 'replace', searchText: 'landing' }],
+      [{ page: 1, operation: 'replace', searchText: 'landing', newText: '   ' }],
+      [{ page: 1, operation: 'insert', searchText: 'landing' }],
+      [{ page: 1, operation: 'remove', searchText: 'landing' }],
+      [{ page: 1, operation: 'delete', searchText: 'landing', allOccurrences: 'false' }],
+      [{ page: 1, operation: 'delete', rect: [2000, 2000, 2100, 2100] }],
+      [{ page: 1, operation: 'delete', rect: [200, 200, 100, 100] }],
+      [{ page: 1, operation: 'delete', rect: [40, 600, 120, 640], searchText: 'landing' }],
+    ];
+    for (const edits of badEdits) {
+      const httpRes = await app.request('/api/pdf/edit-body-text', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filePath: p, edits }),
+      });
+      assert.equal(httpRes.status, 400, `HTTP must reject ${JSON.stringify(edits)}`);
+      const wRes = await runPdfWorker<{ ok: boolean }>({
+        command: 'edit_body_text',
+        filePath: p,
+        edits,
+      });
+      assert.equal(wRes.ok, false, `Worker must reject ${JSON.stringify(edits)}`);
+    }
+    assert.equal(sha256(p), hashBefore, 'No invalid edit may mutate file hash');
+
+    // Valid last occurrence (index 2 of 3) replacement succeeds and verifies visibility
+    const okReplace = await runPdfWorker<{
+      ok: boolean;
+      appliedCount: number;
+      results: Array<{ visibilityVerified?: boolean }>;
+    }>({
+      command: 'edit_body_text',
+      filePath: p,
+      edits: [{ page: 1, operation: 'replace', searchText: 'landing', occurrence: 2, newText: 'TOUCHDOWN' }],
+    });
+    assert.equal(okReplace.ok, true);
+    assert.equal(okReplace.appliedCount, 1);
+    assert.equal(okReplace.results[0]?.visibilityVerified, true);
+    const afterRead = await runPdfWorker<{ ok: boolean; pages: Array<{ text: string }> }>({
+      command: 'read_pages',
+      filePath: p,
+      startPage: 1,
+      endPage: 1,
+    });
+    assert.ok(afterRead.pages[0]!.text.includes('TOUCHDOWN'));
+  }
+
+  // Issue 04: stamp rejects pages=[] and mixed out-of-range [1, 999]; valid [1] only stamps page 1
+  {
+    const p = path.join(tmpDir, 'issue04.pdf');
+    fs.copyFileSync(basePdf, p);
+    const hashBefore = sha256(p);
+
+    for (const badPages of [[], [1, 999], [0], [1.5]]) {
+      const opRes = await runPdfOp('stamp', {
+        filePath: p,
+        kind: 'footer',
+        text: 'SHOULD_NOT_WRITE',
+        pages: badPages,
+      });
+      assert.equal(opRes.ok, false, `stamp must reject pages=${JSON.stringify(badPages)}`);
+    }
+    assert.equal(sha256(p), hashBefore);
+
+    const okStamp = await runPdfOp('stamp', {
+      filePath: p,
+      kind: 'footer',
+      text: 'ONLY_PAGE_ONE_MARK',
+      pages: [1],
+    });
+    assert.equal(okStamp.ok, true);
+    const r = await runPdfWorker<{ ok: boolean; pages: Array<{ text: string }> }>({
+      command: 'read_pages',
+      filePath: p,
+      startPage: 1,
+      endPage: 3,
+    });
+    assert.ok(r.pages[0]!.text.includes('ONLY_PAGE_ONE_MARK'));
+    assert.ok(!r.pages[1]!.text.includes('ONLY_PAGE_ONE_MARK'));
+    assert.ok(!r.pages[2]!.text.includes('ONLY_PAGE_ONE_MARK'));
+  }
+
+  // Issue 06: same-icon Comment sticky notes on page 1 & page 2 have unique interchangeable IDs; reply hits page 2; "Comment" rejected
+  {
+    const p = path.join(tmpDir, 'issue06.pdf');
+    fs.copyFileSync(basePdf, p);
+    execFileSync(
+      pythonExe,
+      [
+        '-c',
+        `
+import fitz
+doc = fitz.open(r"${p.replace(/\\/g, '\\\\')}")
+a1 = doc[0].add_text_annot((100, 100), "Note on Page 1", icon="Comment")
+a1.update()
+a2 = doc[1].add_text_annot((100, 100), "Note on Page 2", icon="Comment")
+a2.update()
+doc.saveIncr()
+doc.close()
+`,
+      ],
+      { windowsHide: true },
+    );
+    const readA = await runPdfWorker<{ ok: boolean; annotations: Array<{ id: string; xrefId: string; page: number }> }>({
+      command: 'read_annotations',
+      filePath: p,
+    });
+    const sumA = await runPdfOp('review', { filePath: p, action: 'summary' });
+    assert.equal(readA.ok, true);
+    assert.equal(sumA.ok, true);
+    const sumRows = sumA.rows as Array<{ id: string; xrefId: string; page: number }>;
+    assert.equal(sumRows.length, 2);
+    assert.deepEqual(
+      sumRows.map((r) => r.id),
+      readA.annotations.map((a) => a.id),
+      'review summary IDs must match read_annotations IDs identically',
+    );
+    assert.notEqual(sumRows[0]!.id, sumRows[1]!.id);
+
+    // Ambiguous icon name "Comment" must be rejected
+    const ambReply = await runPdfOp('review', {
+      filePath: p,
+      action: 'reply',
+      annotId: 'Comment',
+      text: 'Ambiguous reply',
+    });
+    assert.equal(ambReply.ok, false);
+    assert.equal(ambReply.ambiguous, true);
+
+    // Exact second row ID replies on page 2 and links to page 2 parent!
+    const rep2 = await runPdfOp('review', {
+      filePath: p,
+      action: 'reply',
+      annotId: sumRows[1]!.id,
+      text: 'Reply specifically to page 2',
+    });
+    assert.equal(rep2.ok, true, JSON.stringify(rep2));
+    assert.equal(rep2.page, 2);
+    assert.equal(rep2.parentId, sumRows[1]!.id);
+
+    // set_status on second row ID also targets page 2 cleanly
+    const st2 = await runPdfOp('review', {
+      filePath: p,
+      action: 'set_status',
+      annotId: sumRows[1]!.xrefId,
+      status: 'Accepted',
+    });
+    assert.equal(st2.ok, true, JSON.stringify(st2));
+    assert.equal(st2.page, 2);
+    const sumAfter = await runPdfOp('review', { filePath: p, action: 'summary' });
+    const rowsAfter = sumAfter.rows as Array<{ id: string; page: number; status: string; isReply: boolean; parentId: string }>;
+    const replyRow = rowsAfter.find((r) => r.isReply);
+    assert.equal(replyRow?.page, 2);
+    assert.equal(replyRow?.parentId, sumRows[1]!.id);
+    assert.equal(rowsAfter.find((r) => r.id === sumRows[1]!.id)?.status, 'Accepted');
+  }
+
+  // Issue 07: conflicting overlapping replacements abort cleanly; identical repeats dedup idempotently; adjacent succeed
+  {
+    const p = path.join(tmpDir, 'issue07.pdf');
+    fs.copyFileSync(basePdf, p);
+    const hashBefore = sha256(p);
+
+    const conflict = await runPdfWorker<{ ok: boolean; conflict?: boolean }>({
+      command: 'edit_body_text',
+      filePath: p,
+      edits: [
+        { page: 1, operation: 'replace', searchText: 'landing', occurrence: 0, newText: 'ABC' },
+        { page: 1, operation: 'replace', searchText: 'landing', occurrence: 0, newText: 'XYZ' },
+      ],
+    });
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.conflict, true);
+    assert.equal(sha256(p), hashBefore);
+
+    // Identical duplicate is deduplicated idempotently; adjacent occurrence 1 also succeeds
+    const idemp = await runPdfWorker<{ ok: boolean; appliedCount: number }>({
+      command: 'edit_body_text',
+      filePath: p,
+      edits: [
+        { page: 1, operation: 'replace', searchText: 'landing', occurrence: 0, newText: 'FIRST' },
+        { page: 1, operation: 'replace', searchText: 'landing', occurrence: 0, newText: 'FIRST' },
+        { page: 1, operation: 'replace', searchText: 'landing', occurrence: 1, newText: 'SECOND' },
+      ],
+    });
+    assert.equal(idemp.ok, true);
+    assert.equal(idemp.appliedCount, 2);
+  }
+
+  // Issue 08: redact rejects out-of-range targets and aborts on zero-match unless allowPartial=true, with output verification
+  {
+    const p = path.join(tmpDir, 'issue08.pdf');
+    const out1 = path.join(tmpDir, 'issue08_out1.pdf');
+    const out2 = path.join(tmpDir, 'issue08_out2.pdf');
+    fs.copyFileSync(basePdf, p);
+
+    const invRed = await runPdfOp('redact', {
+      filePath: p,
+      dryRun: false,
+      outputPath: out1,
+      targets: [
+        { page: 1, searchText: 'SecretToken123' },
+        { page: 999, searchText: 'SecretToken123' },
+      ],
+    });
+    assert.equal(invRed.ok, false);
+    assert.equal((invRed.invalidTargets as unknown[]).length, 1);
+    assert.equal(fs.existsSync(out1), false);
+
+    // Valid range + zero-match target aborts by default
+    const zeroRed = await runPdfOp('redact', {
+      filePath: p,
+      dryRun: false,
+      outputPath: out1,
+      targets: [
+        { page: 1, searchText: 'SecretToken123' },
+        { page: 1, searchText: 'NonExistentSecret999' },
+      ],
+    });
+    assert.equal(zeroRed.ok, false);
+    assert.equal(zeroRed.partialUnmatched, true);
+    assert.equal((zeroRed.unmatchedTargets as unknown[]).length, 1);
+    assert.equal(fs.existsSync(out1), false);
+
+    // Explicit allowPartial=true executes valid redaction and verifies output
+    const partialOk = await runPdfOp('redact', {
+      filePath: p,
+      dryRun: false,
+      allowPartial: true,
+      outputPath: out2,
+      targets: [
+        { page: 1, searchText: 'SecretToken123' },
+        { page: 1, searchText: 'NonExistentSecret999' },
+      ],
+    });
+    assert.equal(partialOk.ok, true);
+    assert.equal(partialOk.partial, true);
+    assert.equal((partialOk.verification as { verified: boolean }).verified, true);
+    assert.equal(fs.existsSync(out2), true);
+  }
+
+  // Issue 15: deleting replace suggestion by exact xrefId removes paired Caret too
+  {
+    const p = path.join(tmpDir, 'issue15.pdf');
+    fs.copyFileSync(basePdf, p);
+    const addRep = await runPdfWorker<{ ok: boolean; addedIds: string[] }>({
+      command: 'add_annotations',
+      filePath: p,
+      annotations: [
+        { kind: 'replace', page: 1, searchText: 'alpha', replacementText: 'ALPHA2' },
+        { kind: 'note', page: 1, searchText: 'KeepThisText', comment: 'Unrelated note' },
+      ],
+    });
+    assert.equal(addRep.ok, true);
+    const before = await runPdfWorker<{ ok: boolean; annotations: Array<{ type: string; xrefId: string; id: string }> }>({
+      command: 'read_annotations',
+      filePath: p,
+    });
+    const strike = before.annotations.find((a) => a.type === 'StrikeOut');
+    assert.ok(strike);
+    const delByXref = await runPdfWorker<{ ok: boolean; deletedCount: number; pairedDeletedIds?: string[] }>({
+      command: 'delete_annotations',
+      filePath: p,
+      annotIds: [strike!.xrefId],
+    });
+    assert.equal(delByXref.ok, true);
+    assert.equal(delByXref.deletedCount, 2);
+    assert.equal(delByXref.pairedDeletedIds?.length, 1);
+
+    const after = await runPdfWorker<{ ok: boolean; annotations: Array<{ type: string; content: string }> }>({
+      command: 'read_annotations',
+      filePath: p,
+    });
+    assert.equal(after.annotations.length, 1);
+    assert.equal(after.annotations[0]!.type, 'Text');
+    assert.equal(after.annotations[0]!.content, 'Unrelated note');
+  }
+
+  // Issue 16: extract_pages preserves bookmarks (full extraction & subset remapping)
+  {
+    const fullExt = path.join(tmpDir, 'issue16_full.pdf');
+    const resFull = await runPdfWorker<{ ok: boolean; bookmarksPreserved: number; bookmarksDropped: number }>({
+      command: 'manage_pages',
+      filePath: basePdf,
+      action: 'extract_pages',
+      pages: [1, 2, 3],
+      outputPath: fullExt,
+    });
+    assert.equal(resFull.ok, true);
+    assert.equal(resFull.bookmarksPreserved, 4);
+    assert.equal(resFull.bookmarksDropped, 0);
+    const outOutline = await runPdfWorker<{ ok: boolean; toc: Array<{ level: number; title: string; page: number }> }>({
+      command: 'outline',
+      filePath: fullExt,
+    });
+    assert.equal(outOutline.toc.length, 4);
+    assert.deepEqual(
+      outOutline.toc.map((t) => [t.level, t.title, t.page]),
+      [[1, 'Section 1', 1], [2, 'Subsection 1.1', 1], [1, 'Section 2', 2], [1, 'Appendix', 3]],
+    );
+
+    // Subset extraction [2, 3] remaps pages to [1, 2] and drops page-1 bookmarks
+    const subExt = path.join(tmpDir, 'issue16_sub.pdf');
+    const resSub = await runPdfWorker<{ ok: boolean; bookmarksPreserved: number; bookmarksDropped: number }>({
+      command: 'manage_pages',
+      filePath: basePdf,
+      action: 'extract_pages',
+      pages: [2, 3],
+      outputPath: subExt,
+    });
+    assert.equal(resSub.ok, true);
+    assert.equal(resSub.bookmarksPreserved, 2);
+    assert.equal(resSub.bookmarksDropped, 2);
+    const subOutline = await runPdfWorker<{ ok: boolean; toc: Array<{ level: number; title: string; page: number }> }>({
+      command: 'outline',
+      filePath: subExt,
+    });
+    assert.deepEqual(
+      subOutline.toc.map((t) => [t.level, t.title, t.page]),
+      [[1, 'Section 2', 1], [1, 'Appendix', 2]],
+    );
+  }
+
+  // Issue 17: out-of-bounds read_pages fails cleanly; 301 annotations paginate completely with true total & hasMore
+  {
+    const oobRead = await runPdfWorker<{ ok: boolean; outOfRange?: boolean }>({
+      command: 'read_pages',
+      filePath: basePdf,
+      startPage: 4,
+      endPage: 4,
+    });
+    assert.equal(oobRead.ok, false);
+    assert.equal(oobRead.outOfRange, true);
+
+    const manyNotesPdf = path.join(tmpDir, 'issue17_301.pdf');
+    fs.copyFileSync(basePdf, manyNotesPdf);
+    execFileSync(
+      pythonExe,
+      [
+        '-c',
+        `
+import fitz
+doc = fitz.open(r"${manyNotesPdf.replace(/\\/g, '\\\\')}")
+p1 = doc[0]
+for i in range(301):
+    a = p1.add_text_annot((20 + (i % 25) * 20, 20 + (i // 25) * 25), f"Note #{i}", icon="Note")
+    a.set_name(f"n_{i}")
+    a.update()
+doc.saveIncr()
+doc.close()
+`,
+      ],
+      { windowsHide: true },
+    );
+
+    const pg1 = await runPdfWorker<{
+      ok: boolean;
+      total: number;
+      returned: number;
+      truncated: boolean;
+      hasMore: boolean;
+      nextOffset: number | null;
+      annotations: Array<{ id: string }>;
+    }>({ command: 'read_annotations', filePath: manyNotesPdf, offset: 0, limit: 300 });
+    assert.equal(pg1.ok, true);
+    assert.equal(pg1.total, 301);
+    assert.equal(pg1.returned, 300);
+    assert.equal(pg1.truncated, true);
+    assert.equal(pg1.hasMore, true);
+    assert.equal(pg1.nextOffset, 300);
+
+    const pg2 = await runPdfWorker<{
+      ok: boolean;
+      total: number;
+      returned: number;
+      hasMore: boolean;
+      nextOffset: number | null;
+      annotations: Array<{ id: string }>;
+    }>({ command: 'read_annotations', filePath: manyNotesPdf, offset: 300, limit: 300 });
+    assert.equal(pg2.ok, true);
+    assert.equal(pg2.total, 301);
+    assert.equal(pg2.returned, 1);
+    assert.equal(pg2.hasMore, false);
+    assert.equal(pg2.nextOffset, null);
+
+    const allIds = new Set([...pg1.annotations.map((a) => a.id), ...pg2.annotations.map((a) => a.id)]);
+    assert.equal(allIds.size, 301);
+  }
+});
+
+test('/api/pdf/context-hint pushes pdf_context_changed SSE only to PDF clients', async () => {
+  const app = createApp();
+
+  const pdfAbort = new AbortController();
+  const pdfRes = await app.request('/api/bubble/events?host=pdf&clientId=pdf_hint_client', {
+    signal: pdfAbort.signal,
+  });
+  assert.equal(pdfRes.status, 200);
+  const pdfReader = pdfRes.body!.getReader();
+  const decoder = new TextDecoder();
+  await pdfReader.read(); // drain ready
+
+  const wordAbort = new AbortController();
+  const wordRes = await app.request('/api/bubble/events?host=word&clientId=word_hint_client', {
+    signal: wordAbort.signal,
+  });
+  assert.equal(wordRes.status, 200);
+  const wordReader = wordRes.body!.getReader();
+  await wordReader.read(); // drain ready
+
+  const hintRes = await app.request('/api/pdf/context-hint', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      reason: 'acrobat_doc_changed',
+      windowTitle: 'NewPaper.pdf - Adobe Acrobat Pro',
+    }),
+  });
+  assert.equal(hintRes.status, 200);
+  const hintJson = (await hintRes.json()) as { ok: boolean; deliveredCount: number };
+  assert.equal(hintJson.ok, true);
+  assert.equal(hintJson.deliveredCount, 1);
+
+  let pdfChunk = '';
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline && !pdfChunk.includes('NewPaper.pdf')) {
+    const res = await pdfReader.read();
+    if (res.done) break;
+    pdfChunk += decoder.decode(res.value, { stream: true });
+  }
+  await pdfReader.cancel().catch(() => {});
+  await wordReader.cancel().catch(() => {});
+  pdfAbort.abort();
+  wordAbort.abort();
+
+  assert.ok(pdfChunk.includes('event: pdf_context_changed'));
+  assert.ok(pdfChunk.includes('acrobat_doc_changed'));
+  assert.ok(pdfChunk.includes('NewPaper.pdf'));
+});
+
+test('withAcrobatReloadLock exposes active in-flight reload via getMostRecentPendingReopen during mutateFn', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-reload-inflight-'));
+  const dummyPdf = path.join(tmpDir, 'reloading.pdf');
+  fs.writeFileSync(dummyPdf, '%PDF-1.4\n%%EOF\n', 'utf8');
+
+  let seenDuringMutate: string | null = null;
+  __setAcrobatReloadHooksForTests({
+    saveAndClose: async (fp) => ({
+      ok: true,
+      wasOpen: true,
+      savedPage: 2,
+      filePath: fp,
+    }),
+    reopen: async () => ({ ok: true, page: 3 }),
+  });
+
+  try {
+    await withAcrobatReloadLock(
+      dummyPdf,
+      async () => {
+        const pending = getMostRecentPendingReopen();
+        seenDuringMutate = pending?.filePath ?? null;
+        return { ok: true };
+      },
+      { immediateReopen: true },
+    );
+    assert.equal(seenDuringMutate, dummyPdf);
+    assert.equal(getMostRecentPendingReopen(), null);
+  } finally {
+    __setAcrobatReloadHooksForTests(null);
+    await flushPendingReopens().catch(() => {});
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
 });

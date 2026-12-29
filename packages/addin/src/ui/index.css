@@ -111,24 +111,56 @@
   padding: 0;
   font-size: 13px;
 }
+.md-content .md-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin: 0.5rem 0;
+}
 .md-content table {
   width: 100%;
   border-collapse: collapse;
   font-size: 13.5px;
-  margin: 0.5rem 0;
-  display: block;
-  overflow-x: auto;
   color: #000000;
 }
 .md-content th,
 .md-content td {
   border: 1px solid #cbd5e1;
-  padding: 0.3rem 0.5rem;
+  padding: 0.35rem 0.55rem;
   text-align: left;
+  vertical-align: top;
+  word-break: normal;
+  overflow-wrap: break-word;
 }
 .md-content th {
   background: #f1f5f9;
   font-weight: 600;
+  white-space: nowrap;
+}
+.md-content td .md-cite-chip,
+.md-content th .md-cite-chip {
+  white-space: nowrap;
+}
+.md-content .katex {
+  font-size: 1.05em;
+  word-break: normal;
+}
+.md-content .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  margin: 0.5rem 0;
+  padding: 0.25rem 0.1rem;
+}
+.md-content .katex-display > .katex {
+  white-space: nowrap;
+}
+.md-content .katex-error {
+  color: #b91c1c;
+  background: #fef2f2;
+  padding: 0.05rem 0.25rem;
+  border-radius: 4px;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12.5px;
 }
 .md-content blockquote {
   border-left: 3px solid #60a5fa;

@@ -3,6 +3,7 @@ import ReactDOM from 'react-dom/client';
 import type { OfficeHostType } from '@gemini-office/shared';
 import { createHostAdapter, resolveHostType } from './hosts/registry';
 import { App } from './ui/App';
+import 'katex/dist/katex.min.css';
 import './ui/index.css';
 
 let root: ReactDOM.Root | null = null;

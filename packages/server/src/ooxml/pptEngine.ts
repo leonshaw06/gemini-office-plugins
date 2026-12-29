@@ -740,6 +740,10 @@ export interface ExtractedShapeImage {
   mimeType: string;
   dataBase64: string;
   fileName: string;
+  sheetName?: string;
+  shapeId?: string;
+  shapeName?: string;
+  matchedBy?: 'id' | 'name' | 'inlineIndex';
   crop?: {
     left: number;
     top: number;
@@ -930,9 +934,28 @@ export async function extractShapeImageFromPptx(
   const wantId = req.shapeId ? String(req.shapeId).trim() : '';
   const wantName = req.shapeName ? String(req.shapeName).trim() : '';
 
-  const matched =
-    (wantId ? candidates.find((c) => c.id === wantId) : undefined) ||
-    (wantName ? candidates.find((c) => c.name.trim() === wantName) : undefined);
+  let matched: CandidateBlip | undefined;
+  let matchedBy: 'id' | 'name' | undefined;
+
+  if (wantId) {
+    // Explicit shapeId must never silently degrade to name-based lookup when the ID is stale or missing
+    matched = candidates.find((c) => c.id === wantId);
+    if (!matched) return null;
+    matchedBy = 'id';
+  } else if (wantName) {
+    const byName = candidates.filter((c) => c.name.trim() === wantName);
+    if (byName.length === 0) return null;
+    if (byName.length > 1) {
+      throw new Error(
+        `第 ${slideIdx} 页存在 ${byName.length} 个同名图片形状「${wantName}」（shapeId: ${byName.map((b) => b.id).join(', ')}），请指定精确 shapeId 以免取错对象`,
+      );
+    }
+    matched = byName[0];
+    matchedBy = 'name';
+  } else {
+    return null;
+  }
+
   if (!matched) return null;
 
   const rawMediaTarget = slideRels.get(matched.embedId);
@@ -948,6 +971,9 @@ export async function extractShapeImageFromPptx(
     mimeType,
     dataBase64: mediaBytes,
     fileName: mediaBaseName,
+    shapeId: matched.id || undefined,
+    shapeName: matched.name || undefined,
+    matchedBy,
     crop: matched.crop,
   };
 }

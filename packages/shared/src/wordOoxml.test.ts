@@ -310,4 +310,100 @@ describe('parseWordSingleParagraphOoxml', () => {
     assert.equal(range.deletedText, '旧配置段落\n');
     assert.equal(range.insertedText, '新配置段落\n');
   });
+
+  it('Issue 09: structurally linearizes OMML fractions, scripts, radicals, nested formulas, and preserves raw XML', () => {
+    const xml = wrapFlatOpc(`
+      <w:p>
+        <w:r><w:t>逆深度（</w:t></w:r>
+        <m:oMath>
+          <m:f>
+            <m:num><m:r><m:t>1</m:t></m:r></m:num>
+            <m:den><m:r><m:t>z</m:t></m:r></m:den>
+          </m:f>
+        </m:oMath>
+        <w:r><w:t>）及更新 </w:t></w:r>
+        <m:oMath>
+          <m:sSub><m:e><m:r><m:t>t</m:t></m:r></m:e><m:sub><m:r><m:t>k+1</m:t></m:r></m:sub></m:sSub>
+          <m:r><m:t>=</m:t></m:r>
+          <m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f>
+          <m:sSub><m:e><m:r><m:t>t</m:t></m:r></m:e><m:sub><m:r><m:t>k</m:t></m:r></m:sub></m:sSub>
+          <m:r><m:t>+</m:t></m:r>
+          <m:rad><m:e><m:f><m:num><m:r><m:t>a+b</m:t></m:r></m:num><m:den><m:r><m:t>c+d</m:t></m:r></m:den></m:f></m:e></m:rad>
+        </m:oMath>
+        <w:ins w:id="1"><w:r><w:t>（已验证）</w:t></w:r></w:ins>
+      </w:p>
+    `);
+
+    const parsed = parseWordSingleParagraphOoxml(xml);
+    assert.ok(parsed);
+    assert.equal(parsed.hasMath, true);
+    assert.equal(parsed.mathObjects?.length, 2);
+    assert.equal(parsed.mathObjects![0]!.linearizedText, '1/z');
+    assert.equal(parsed.mathObjects![0]!.reliable, true);
+    assert.ok(parsed.mathObjects![0]!.rawOmmlXml.includes('<m:f>'));
+    assert.ok(parsed.currentText.includes('1/z'), `Expected 1/z in ${parsed.currentText}`);
+    assert.ok(!parsed.currentText.includes('1z'), `Must not flatten 1/z into 1z: ${parsed.currentText}`);
+    assert.ok(parsed.currentText.includes('1/2'), `Expected 1/2 in ${parsed.currentText}`);
+    assert.ok(!parsed.currentText.includes('12'), `Must not flatten 1/2 into 12: ${parsed.currentText}`);
+    assert.ok(parsed.currentText.includes('t_{k+1}'));
+    assert.ok(parsed.currentText.includes('sqrt((a+b)/(c+d))'));
+    assert.equal(parsed.revisionStatus, 'modified');
+  });
+
+  it('Issue 09: emits explicit placeholder and preserves raw XML for unlinearizable OMML constructs', () => {
+    const xml = wrapFlatOpc(`
+      <w:p>
+        <w:r><w:t>公式：</w:t></w:r>
+        <m:oMath><m:eqArr><m:e><m:r><m:t>x=1</m:t></m:r></m:e><m:e><m:r><m:t>y=2</m:t></m:r></m:e></m:eqArr></m:oMath>
+      </w:p>
+    `);
+    const parsed = parseWordSingleParagraphOoxml(xml);
+    assert.ok(parsed);
+    assert.equal(parsed.hasMath, true);
+    assert.equal(parsed.mathObjects?.length, 1);
+    assert.equal(parsed.mathObjects![0]!.reliable, false);
+    assert.equal(parsed.mathObjects![0]!.linearizedText, '[OMML_FORMULA:#0]');
+    assert.ok(parsed.mathObjects![0]!.rawOmmlXml.includes('<m:eqArr>'));
+    assert.equal(parsed.currentText, '公式：[OMML_FORMULA:#0]');
+  });
+
+  it('Issue 21: supports arbitrary valid OOXML namespace prefix aliases (e.g. wx:, math:, p:)', () => {
+    const aliasedXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:package xmlns:p="http://schemas.microsoft.com/office/2006/xmlPackage">
+  <p:part p:name="/word/document.xml" p:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml">
+    <p:xmlData>
+      <wx:document xmlns:wx="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                   xmlns:math="http://schemas.openxmlformats.org/officeDocument/2006/math"
+                   xmlns:alt="http://schemas.openxmlformats.org/markup-compatibility/2006">
+        <wx:body>
+          <wx:p>
+            <wx:r><wx:t>别名段落 </wx:t></wx:r>
+            <wx:del wx:id="1"><wx:r><wx:delText>旧词</wx:delText></wx:r></wx:del>
+            <wx:ins wx:id="2"><wx:r><wx:t>新词</wx:t></wx:r></wx:ins>
+            <math:oMath>
+              <math:f>
+                <math:num><math:r><math:t>1</math:t></math:r></math:num>
+                <math:den><math:r><math:t>2</math:t></math:r></math:den>
+              </math:f>
+            </math:oMath>
+            <alt:AlternateContent>
+              <alt:Fallback><wx:r><wx:t>IGNORED_FALLBACK</wx:t></wx:r></alt:Fallback>
+            </alt:AlternateContent>
+          </wx:p>
+          <wx:p><wx:r><wx:t>第二段正文</wx:t></wx:r></wx:p>
+        </wx:body>
+      </wx:document>
+    </p:xmlData>
+  </p:part>
+</p:package>`;
+
+    const paras = parseWordOoxmlParagraphs(aliasedXml);
+    assert.equal(paras.length, 2);
+    assert.equal(paras[0]!.revisionStatus, 'modified');
+    assert.equal(paras[0]!.currentText, '别名段落 新词1/2');
+    assert.equal(paras[0]!.deletedText, '旧词');
+    assert.equal(paras[0]!.insertedText, '新词');
+    assert.equal(paras[0]!.hasMath, true);
+    assert.equal(paras[1]!.currentText, '第二段正文');
+  });
 });

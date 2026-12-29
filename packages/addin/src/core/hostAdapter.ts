@@ -124,7 +124,13 @@ export interface HostContextSnapshot {
     hasDoc: boolean;
     pinned: boolean;
     filePath?: string;
+    docKey?: string;
+    displayName?: string;
     needsPassword?: boolean;
+    reopening?: boolean;
+    openDocCount?: number;
+    openFileNames?: string[];
+    statusOk?: boolean;
   };
 }
 

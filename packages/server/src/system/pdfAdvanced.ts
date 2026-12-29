@@ -591,6 +591,11 @@ registerPdfOp('redact', {
   label: () => 'PDF 隐私脱敏',
   timeoutMs: 45_000,
   run: async ({ filePath, args }) => {
+    for (const boolKey of ['dryRun', 'inPlace', 'scrubMetadata', 'allowPartial'] as const) {
+      if (args[boolKey] !== undefined && typeof args[boolKey] !== 'boolean') {
+        return { ok: false, error: `参数 ${boolKey} 必须为布尔值 true/false` };
+      }
+    }
     const outputPath =
       typeof args.outputPath === 'string' && args.outputPath.trim()
         ? validatePdfFilePath(args.outputPath.trim(), false)
@@ -600,10 +605,11 @@ registerPdfOp('redact', {
         command: 'redact',
         filePath,
         targets: Array.isArray(args.targets) ? args.targets : [],
-        dryRun: args.dryRun === undefined ? true : Boolean(args.dryRun),
-        inPlace: Boolean(args.inPlace),
+        dryRun: args.dryRun === undefined ? true : args.dryRun,
+        inPlace: args.inPlace === undefined ? false : args.inPlace,
+        allowPartial: args.allowPartial === undefined ? false : args.allowPartial,
         outputPath,
-        scrubMetadata: Boolean(args.scrubMetadata),
+        scrubMetadata: args.scrubMetadata === undefined ? false : args.scrubMetadata,
       },
       45_000,
     );
@@ -948,18 +954,34 @@ registerPdfOp('translate', {
   },
 });
 
+function validateOptionalStrictPages(raw: unknown, fieldName = 'pages'): string | null {
+  if (raw === undefined) return null;
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return `参数 ${fieldName} 必须为非空正整数页码数组（不会自动扩展到全文）`;
+  }
+  const bad = raw.filter((p) => typeof p !== 'number' || !Number.isSafeInteger(p) || p < 1);
+  if (bad.length > 0) {
+    return `参数 ${fieldName} 包含无效页码：${JSON.stringify(bad)}（必须为 >= 1 的整数），已中止操作`;
+  }
+  return null;
+}
+
 registerPdfOp('stamp', {
   mutates: () => true,
   label: (args) => `PDF 加盖内容 (${String(args.kind || 'stamp')})`,
   timeoutMs: 45_000,
-  run: async ({ filePath, args }) =>
-    runPdfWorker(
+  run: async ({ filePath, args }) => {
+    const pagesErr = validateOptionalStrictPages(args.pages, 'pages');
+    if (pagesErr) {
+      return { ok: false, stampedPages: [], error: pagesErr };
+    }
+    return runPdfWorker(
       {
         command: 'stamp',
         filePath,
         kind: args.kind,
         text: args.text,
-        pages: Array.isArray(args.pages) ? args.pages.map(Number) : undefined,
+        pages: args.pages,
         position: args.position,
         fontSize: args.fontSize,
         color: args.color,
@@ -971,7 +993,8 @@ registerPdfOp('stamp', {
         batesDigits: args.batesDigits,
       },
       45_000,
-    ),
+    );
+  },
 });
 
 registerPdfOp('structure', {
@@ -1018,12 +1041,16 @@ registerPdfOp('export', {
         validatedOut = resolvedOut;
       }
     }
+    const pagesErr = validateOptionalStrictPages(args.pages, 'pages');
+    if (pagesErr) {
+      return { ok: false, error: pagesErr };
+    }
     return runPdfWorker(
       {
         command: 'export',
         filePath,
         action,
-        pages: Array.isArray(args.pages) ? args.pages.map(Number) : undefined,
+        pages: args.pages,
         minSize: args.minSize,
         outputDir: typeof args.outputDir === 'string' ? args.outputDir : undefined,
         outputPath: validatedOut,
@@ -1046,6 +1073,9 @@ registerPdfOp('review', {
         filePath,
         action: args.action || 'summary',
         annotId: args.annotId,
+        page: args.page,
+        offset: args.offset,
+        limit: args.limit,
         text: args.text,
         status: args.status,
         author: getCurrentPdfAuthorName(),
