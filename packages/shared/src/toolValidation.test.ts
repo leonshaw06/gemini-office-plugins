@@ -74,4 +74,26 @@ test('validateToolCallArgs rejects _raw, missing required fields, bad enums, and
     }).ok,
     true,
   );
+  // Strips undeclared extra keys when properties are declared, and rejects them when additionalProperties is false
+  const stripped = validateToolCallArgs(wordResolveTool, {
+    action: 'reject',
+    containsText: 'clause',
+    applyToAll: true,
+  });
+  assert.equal(stripped.ok, true);
+  if (stripped.ok) {
+    assert.equal('applyToAll' in stripped.args, false);
+  }
+  const strictTool: ToolDefinition = {
+    ...wordResolveTool,
+    parameters: { ...wordResolveTool.parameters, additionalProperties: false },
+  };
+  assert.equal(
+    validateToolCallArgs(strictTool, {
+      action: 'accept',
+      scope: 'filtered',
+      applyToAll: true,
+    }).ok,
+    false,
+  );
 });

@@ -1411,7 +1411,9 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
     const modelUsed = config.activeModel || activeProvider.defaultModel;
     let finalAssistantMsg = assistantMsg;
 
-    setMessages([...nextHistory, assistantMsg]);
+    const initialTurnMessages = [...nextHistory, assistantMsg];
+    turnManagerRef.current.registerConversationMessages(convId, initialTurnMessages);
+    setMessages(initialTurnMessages);
     setShowSkillsMenu(false);
     isStreamingRef.current = true;
     setIsStreaming(true);
@@ -1427,6 +1429,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
         ),
       );
       const snapshot = finalAssistantMsg;
+      turnManagerRef.current.patchConversationMessage(convId, snapshot, initialTurnMessages);
       setMessages((prev) =>
         prev.map((m) => (m.id === assistantId ? snapshot : m)),
       );
@@ -1443,7 +1446,11 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       turnHandle.requestApproval(record.request.id);
 
     const turnStartDepth = adapter.getUndoDepth ? adapter.getUndoDepth() : 0;
-    const turnStartSeq = adapter.getMutationSequence ? adapter.getMutationSequence() : undefined;
+    const turnStartSeq = adapter.beginTurn
+      ? adapter.beginTurn(turnHandle.token)
+      : adapter.getMutationSequence
+        ? adapter.getMutationSequence()
+        : undefined;
 
     let turnAppliedMutation = false;
     try {
@@ -1463,6 +1470,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
         workspaceArtifacts,
         history: nextHistory,
         signal: turnHandle.signal,
+        turnId: turnHandle.token,
         onAssistantUpdate: updateAssistant,
         requestApproval,
         onWorkspaceChanged: () => void refreshWorkspace(),
@@ -1480,8 +1488,13 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       turnHandle.signal.removeEventListener('abort', onAbortNotify);
       const endDepth = adapter.getUndoDepth ? adapter.getUndoDepth() : 0;
       const endSeq = adapter.getMutationSequence ? adapter.getMutationSequence() : undefined;
-      const recordedCount =
-        turnStartSeq !== undefined && endSeq !== undefined
+      const turnSummary =
+        turnStartSeq !== undefined && adapter.getTurnUndoSummary
+          ? adapter.getTurnUndoSummary(turnStartSeq, turnHandle.token)
+          : null;
+      const recordedCount = turnSummary
+        ? turnSummary.count
+        : turnStartSeq !== undefined && endSeq !== undefined
           ? Math.max(0, endSeq - turnStartSeq)
           : Math.max(0, endDepth - turnStartDepth);
       if (recordedCount > 0) {
@@ -1509,10 +1522,17 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       if (turnAppliedMutation || adapter.host === 'pdf') {
         void refreshContext();
       }
+      const patched = turnManagerRef.current.patchConversationMessage(
+        convId,
+        finalAssistantMsg,
+        initialTurnMessages,
+      );
       void saveConversation(convId, {
         host: adapter.host,
         model: modelUsed,
-        messages: [...nextHistory, finalAssistantMsg],
+        messages: patched.messages,
+        baseVersion: patched.version,
+        ...(wasStillActive ? {} : { patchMessageId: assistantId }),
       })
         .then(() => refreshHistory())
         .catch(() => {
@@ -2167,7 +2187,9 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
       )}
 
       {/* Conditional Undo Bar */}
-      {(undoState.canUndo || (latestTurnCheckpoint && latestTurnCheckpoint.remaining > 0)) && (
+      {(undoState.canUndo ||
+        Boolean(undoState.blockedReason) ||
+        (latestTurnCheckpoint && latestTurnCheckpoint.remaining > 0)) && (
         <div className="shrink-0 bg-white border-b border-slate-200 pl-3 pr-6 py-1.5 flex items-center justify-end gap-1.5">
           {latestTurnCheckpoint &&
             latestTurnCheckpoint.remaining >= 2 &&
@@ -2192,7 +2214,7 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
                 回滚本轮 ({latestTurnCheckpoint.remaining})
               </button>
             )}
-          {undoState.canUndo && (
+          {undoState.canUndo ? (
             <button
               type="button"
               disabled={undoBusy}
@@ -2207,7 +2229,14 @@ export const App: React.FC<AppProps> = ({ adapter }) => {
               <RotateCcw className="w-3 h-3" />
               撤销
             </button>
-          )}
+          ) : undoState.blockedReason ? (
+            <span
+              title={undoState.label || undoState.blockedReason}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 text-[12px]"
+            >
+              栈顶不可自动撤销（请用原生 Ctrl+Z）
+            </span>
+          ) : null}
         </div>
       )}
 

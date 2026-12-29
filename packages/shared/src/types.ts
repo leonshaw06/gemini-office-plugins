@@ -383,6 +383,8 @@ export interface BubbleActionEvent {
 export type ToolStatus = 'pending_approval' | 'running' | 'completed' | 'rejected' | 'error';
 
 export interface UIMessageToolRecord {
+  /** Unique per-invocation record ID so duplicate model call IDs can never overwrite another record's state */
+  recordId?: string;
   request: ToolCallRequest;
   category: 'read' | 'write';
   status: ToolStatus;
@@ -427,6 +429,7 @@ export interface ConversationSummary {
   host: OfficeHostType;
   messageCount: number;
   model?: string;
+  version?: number;
   createdAt: number;
   updatedAt: number;
 }

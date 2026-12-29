@@ -13,7 +13,7 @@ export interface PdfBackupSnapshot {
   sizeBytes: number;
 }
 
-const MAX_SNAPSHOTS_PER_FILE = 30;
+export const MAX_SNAPSHOTS_PER_FILE = 30;
 const DEFAULT_MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024;
 const DEFAULT_MAX_AGE_MS = 30 * 86_400_000;
 const GLOBAL_PRUNE_INTERVAL_MS = 10 * 60_000;
@@ -42,22 +42,26 @@ export function isValidSnapshotId(snapshotId: string): boolean {
   return SNAPSHOT_ID_PATTERN.test(snapshotId);
 }
 
-function pruneOldSnapshots(bucketDir: string): void {
+function pruneOldSnapshots(bucketDir: string, keepIds: string[] = []): void {
   try {
+    const keepSet = new Set(keepIds);
     const entries = fs
       .readdirSync(bucketDir)
       .filter((f) => f.endsWith('.json') && f.startsWith('pdfsnap_'))
       .map((f) => {
         const metaPath = path.join(bucketDir, f);
+        const snapshotId = path.basename(f, '.json');
         try {
           const raw = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as Partial<PdfBackupSnapshot>;
           return {
+            snapshotId,
             metaPath,
             pdfPath: metaPath.replace(/\.json$/, '.pdf'),
             createdAt: Number(raw.createdAt || 0),
           };
         } catch {
           return {
+            snapshotId,
             metaPath,
             pdfPath: metaPath.replace(/\.json$/, '.pdf'),
             createdAt: 0,
@@ -66,7 +70,15 @@ function pruneOldSnapshots(bucketDir: string): void {
       })
       .sort((a, b) => b.createdAt - a.createdAt);
 
-    for (const stale of entries.slice(MAX_SNAPSHOTS_PER_FILE)) {
+    const excess = Math.max(0, entries.length - MAX_SNAPSHOTS_PER_FILE);
+    if (excess === 0) return;
+
+    // Never evict protected snapshots (e.g. both the newly created backup AND the restore target)
+    const expendableOldestFirst = entries
+      .filter((e) => !keepSet.has(e.snapshotId))
+      .reverse();
+
+    for (const stale of expendableOldestFirst.slice(0, excess)) {
       try {
         if (fs.existsSync(stale.metaPath)) fs.unlinkSync(stale.metaPath);
       } catch {
@@ -86,6 +98,7 @@ function pruneOldSnapshots(bucketDir: string): void {
 export function createPdfBackupSnapshot(
   filePath: string,
   description: string,
+  protectIds: string[] = [],
 ): PdfBackupSnapshot {
   const resolved = path.resolve(filePath);
   if (!fs.existsSync(resolved)) {
@@ -111,8 +124,9 @@ export function createPdfBackupSnapshot(
     sizeBytes: stat.size,
   };
   fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), 'utf8');
-  pruneOldSnapshots(bucketDir);
-  pruneGlobalSnapshots({ keepIds: [snapshotId] });
+  const keepIds = [snapshotId, ...protectIds];
+  pruneOldSnapshots(bucketDir, keepIds);
+  pruneGlobalSnapshots({ keepIds });
   return meta;
 }
 

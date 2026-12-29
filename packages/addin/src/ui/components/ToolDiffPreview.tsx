@@ -207,21 +207,27 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
   }
 
   if (request.name === 'excel_write_range' && Array.isArray(a.data)) {
-    const matrix = (a.data as unknown[][]).slice(0, 8).map((row) =>
+    const rawRows = a.data as unknown[][];
+    const rowLengths = rawRows.map((row) => (Array.isArray(row) ? row.length : 1));
+    const totalRows = rawRows.length;
+    const totalCols = rowLengths.length > 0 ? Math.max(...rowLengths) : 0;
+    const hasJaggedRows = rowLengths.some((len) => len !== totalCols);
+    const matrix = rawRows.slice(0, 8).map((row) =>
       Array.isArray(row) ? row.slice(0, 6) : [row],
     );
-    const totalRows = a.data.length;
-    const totalCols = Array.isArray(a.data[0]) ? a.data[0].length : 0;
+    const startCellStr = String(a.startCell || 'A1');
+    const targetBadge =
+      a.sheetName && !startCellStr.includes('!')
+        ? `${String(a.sheetName)}!${startCellStr}`
+        : startCellStr;
     return (
       <div className="space-y-1 text-[11.5px]">
         <div className="flex flex-wrap items-center gap-1">
-          <Badge tone="blue">
-            {a.sheetName ? `${String(a.sheetName)}!` : ''}
-            {String(a.startCell || 'A1')}
-          </Badge>
+          <Badge tone="blue">{targetBadge}</Badge>
           <Badge tone="slate">
             {totalRows}×{totalCols}
           </Badge>
+          {hasJaggedRows && <Badge tone="rose">行长不一致（将被拦截）</Badge>}
           {typeof a.numberFormat === 'string' && a.numberFormat && (
             <Badge tone="slate">{a.numberFormat}</Badge>
           )}
@@ -534,7 +540,10 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
   }
 
   if (request.name === 'pdf_manage_pages') {
-    const pages = Array.isArray(a.pages) ? a.pages.join(', ') : '';
+    const hasPages = Array.isArray(a.pages);
+    const pages = hasPages ? (a.pages as unknown[]).join(', ') : '';
+    const hasSrcPages = Array.isArray(a.sourcePages);
+    const srcPages = hasSrcPages ? (a.sourcePages as unknown[]).join(', ') : '';
     const newOrder = Array.isArray(a.newOrder) ? a.newOrder.join(', ') : '';
     const ranges = Array.isArray(a.ranges)
       ? (a.ranges as unknown[]).map((r) => (Array.isArray(r) ? r.join('-') : String(r))).join(', ')
@@ -549,10 +558,15 @@ export const ToolDiffPreview: React.FC<ToolDiffPreviewProps> = ({ request }) => 
         <div className="flex flex-wrap items-center gap-1">
           <Badge tone="blue">PDF 页面管理</Badge>
           <Badge tone="amber">{String(a.action || '')}</Badge>
-          {pages && <Badge tone="slate">页码：{pages}</Badge>}
-          {typeof a.angle === 'number' && <Badge tone="slate">{a.angle}°</Badge>}
+          {hasPages && <Badge tone={pages ? 'slate' : 'rose'}>页码：{pages || '（空）'}</Badge>}
+          {hasSrcPages && <Badge tone={srcPages ? 'slate' : 'rose'}>来源页：{srcPages || '（空）'}</Badge>}
+          {typeof a.angle === 'number' && (
+            <Badge tone={a.angle === 0 ? 'rose' : 'slate'}>{a.angle}°</Badge>
+          )}
           {typeof a.afterPage === 'number' && <Badge tone="slate">位置：第 {a.afterPage} 页后</Badge>}
-          {typeof a.count === 'number' && <Badge tone="emerald">数量：{a.count}</Badge>}
+          {typeof a.count === 'number' && (
+            <Badge tone={a.count <= 0 ? 'rose' : 'emerald'}>数量：{a.count}</Badge>
+          )}
           {labels > 0 && <Badge tone="blue">标签：{labels} 条</Badge>}
           {ranges && <Badge tone="slate">拆分：{ranges}</Badge>}
         </div>

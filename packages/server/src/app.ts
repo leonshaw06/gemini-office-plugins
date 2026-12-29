@@ -485,6 +485,11 @@ let lastPdfExtract: {
         host: body.host || 'browser',
         model: body.model,
         messages: body.messages,
+        baseVersion: typeof body.baseVersion === 'number' ? body.baseVersion : undefined,
+        patchMessageId:
+          typeof body.patchMessageId === 'string' && body.patchMessageId.trim()
+            ? body.patchMessageId.trim()
+            : undefined,
       });
       return c.json({ ok: true, conversation: saved });
     } catch (err) {
@@ -893,15 +898,29 @@ let lastPdfExtract: {
     let pdfAnchor: SelectionStateSnapshot['pdfAnchor'] | undefined;
     if (host === 'pdf' && hasSelection && textVal && lastPdfExtract) {
       if (Date.now() - lastPdfExtract.at <= 15_000) {
-        const norm = (s: string) => s.replace(/\s+/g, '');
-        const a = norm(textVal);
-        const b = norm(lastPdfExtract.text);
-        if (a && b && (a === b || a.includes(b) || b.includes(a))) {
-          pdfAnchor = {
-            filePath: lastPdfExtract.filePath,
-            page: lastPdfExtract.page,
-            rect: lastPdfExtract.rect,
-          };
+        const normPath = (p: string) => p.trim().replace(/\//g, '\\').toLowerCase();
+        const extractFp = lastPdfExtract.filePath ? normPath(lastPdfExtract.filePath) : '';
+        const docIdMatchesExtract = (() => {
+          if (!docId || !extractFp) return true;
+          const normDoc = normPath(docId);
+          if (normDoc === extractFp) return true;
+          // If docId is just a basename without separators, compare basenames
+          if (!normDoc.includes('\\')) {
+            return path.basename(extractFp) === normDoc;
+          }
+          return false;
+        })();
+        if (docIdMatchesExtract) {
+          const norm = (s: string) => s.replace(/\s+/g, '');
+          const a = norm(textVal);
+          const b = norm(lastPdfExtract.text);
+          if (a && b && (a === b || a.includes(b) || b.includes(a))) {
+            pdfAnchor = {
+              filePath: lastPdfExtract.filePath,
+              page: lastPdfExtract.page,
+              rect: lastPdfExtract.rect,
+            };
+          }
         }
       }
     }
@@ -2288,6 +2307,27 @@ let lastPdfExtract: {
           ? body.filePath
           : null;
     const res = setPinnedPdf(raw);
+    if (res.ok) {
+      const nextNorm = res.filePath ? res.filePath.trim().replace(/\//g, '\\').toLowerCase() : '';
+      if (lastPdfExtract?.filePath) {
+        const prevNorm = lastPdfExtract.filePath.trim().replace(/\//g, '\\').toLowerCase();
+        if (!nextNorm || prevNorm !== nextNorm) {
+          lastPdfExtract = null;
+        }
+      }
+      if (currentSelection?.host === 'pdf') {
+        const selPath = currentSelection.pdfAnchor?.filePath || currentSelection.docId || '';
+        const selNorm = selPath.trim().replace(/\//g, '\\').toLowerCase();
+        if (!selNorm || !nextNorm || selNorm !== nextNorm) {
+          currentSelection = {
+            host: 'pdf',
+            hasSelection: false,
+            updatedAt: nextMonotonicTimestamp(),
+          };
+          broadcastSelection(currentSelection);
+        }
+      }
+    }
     return c.json(res, res.ok ? 200 : 400);
   });
 
@@ -2338,6 +2378,7 @@ let lastPdfExtract: {
       args?: Record<string, unknown>;
       providerId?: string;
       model?: string;
+      expectedDocVersion?: string;
     };
     if (!body.op || typeof body.op !== 'string' || !body.op.trim()) {
       return c.json({ ok: false, error: 'op 不能为空' }, 400);
@@ -2346,6 +2387,8 @@ let lastPdfExtract: {
       const res = await runPdfOp(body.op, body.args, {
         providerId: typeof body.providerId === 'string' ? body.providerId : undefined,
         model: typeof body.model === 'string' ? body.model : undefined,
+        expectedDocVersion:
+          typeof body.expectedDocVersion === 'string' ? body.expectedDocVersion : undefined,
       });
       if (res.unknownOp) {
         return c.json(res, 400);
@@ -2511,6 +2554,7 @@ let lastPdfExtract: {
       filePath?: string;
       annotations?: PdfAnnotationInput[];
       author?: string;
+      expectedDocVersion?: string;
     };
     if (!Array.isArray(body.annotations) || body.annotations.length === 0) {
       return c.json({ ok: false, error: 'annotations 必须是非空数组' }, 400);
@@ -2520,6 +2564,8 @@ let lastPdfExtract: {
         filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
         annotations: body.annotations,
         author: typeof body.author === 'string' ? body.author : undefined,
+        expectedDocVersion:
+          typeof body.expectedDocVersion === 'string' ? body.expectedDocVersion : undefined,
       });
       return c.json(res, res.ok ? 200 : 400);
     } catch (err) {
@@ -2536,6 +2582,7 @@ let lastPdfExtract: {
       annotIds?: string[];
       page?: number;
       author?: string;
+      expectedDocVersion?: string;
     };
     try {
       const res = await deletePdfAnnotations({
@@ -2543,6 +2590,8 @@ let lastPdfExtract: {
         annotIds: Array.isArray(body.annotIds) ? body.annotIds.map(String) : undefined,
         page: typeof body.page === 'number' ? body.page : undefined,
         author: typeof body.author === 'string' ? body.author : undefined,
+        expectedDocVersion:
+          typeof body.expectedDocVersion === 'string' ? body.expectedDocVersion : undefined,
       });
       return c.json(res, res.ok ? 200 : 400);
     } catch (err) {
@@ -2557,6 +2606,7 @@ let lastPdfExtract: {
     const body = (await c.req.json().catch(() => ({}))) as {
       filePath?: string;
       edits?: PdfBodyTextEditInput[];
+      expectedDocVersion?: string;
     };
     if (!Array.isArray(body.edits) || body.edits.length === 0) {
       return c.json({ ok: false, error: 'edits 必须是非空数组' }, 400);
@@ -2565,6 +2615,8 @@ let lastPdfExtract: {
       const res = await editPdfBodyText({
         filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
         edits: body.edits,
+        expectedDocVersion:
+          typeof body.expectedDocVersion === 'string' ? body.expectedDocVersion : undefined,
       });
       return c.json(res, res.ok ? 200 : 400);
     } catch (err) {
@@ -2619,6 +2671,7 @@ let lastPdfExtract: {
       imageBase64?: string;
       mimeType?: string;
       rect?: [number, number, number, number];
+      expectedDocVersion?: string;
     };
     if (!body.imageBase64 || typeof body.imageBase64 !== 'string') {
       return c.json({ ok: false, error: '缺少 imageBase64 图片数据' }, 400);
@@ -2631,6 +2684,8 @@ let lastPdfExtract: {
         imageBase64: body.imageBase64,
         mimeType: typeof body.mimeType === 'string' ? body.mimeType : undefined,
         rect: Array.isArray(body.rect) && body.rect.length === 4 ? body.rect : undefined,
+        expectedDocVersion:
+          typeof body.expectedDocVersion === 'string' ? body.expectedDocVersion : undefined,
       });
       return c.json(res, res.ok ? 200 : 400);
     } catch (err) {
@@ -2657,6 +2712,7 @@ let lastPdfExtract: {
       outputDir?: string;
       margins?: { top?: number; right?: number; bottom?: number; left?: number };
       labels?: Array<{ startpage: number; prefix?: string; style?: string; firstpagenum?: number }>;
+      expectedDocVersion?: string;
     };
     const validActions = new Set<string>([
       'rotate',
@@ -2696,6 +2752,8 @@ let lastPdfExtract: {
         outputDir: typeof body.outputDir === 'string' ? body.outputDir : undefined,
         margins: body.margins && typeof body.margins === 'object' ? body.margins : undefined,
         labels: Array.isArray(body.labels) ? body.labels : undefined,
+        expectedDocVersion:
+          typeof body.expectedDocVersion === 'string' ? body.expectedDocVersion : undefined,
       });
       return c.json(res, res.ok ? 200 : 400);
     } catch (err) {
@@ -2744,6 +2802,7 @@ let lastPdfExtract: {
     const body = (await c.req.json().catch(() => ({}))) as {
       snapshotId?: string;
       backupCurrent?: boolean;
+      expectedFilePath?: string;
     };
     if (!body.snapshotId || typeof body.snapshotId !== 'string') {
       return c.json({ ok: false, error: '缺少 snapshotId' }, 400);
@@ -2751,6 +2810,8 @@ let lastPdfExtract: {
     try {
       const res = await restorePdfSnapshot(body.snapshotId.trim(), {
         backupCurrent: Boolean(body.backupCurrent),
+        expectedFilePath:
+          typeof body.expectedFilePath === 'string' ? body.expectedFilePath : undefined,
       });
       return c.json(res, res.ok ? 200 : 400);
     } catch (err) {

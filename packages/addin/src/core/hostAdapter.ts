@@ -131,11 +131,14 @@ export interface HostContextSnapshot {
 export interface UndoCapability {
   canUndo: boolean;
   label?: string;
+  blockedReason?: string;
 }
 
 export interface ToolExecutionContext {
   providerId: string;
   model: string;
+  turnId?: string;
+  targetLock?: HostTargetLock;
   resolveImage: (imageId?: string) => GeneratedImageItem | undefined;
   getUninsertedTurnImage: () => GeneratedImageItem | undefined;
   markImageInserted: (imageId: string) => void;
@@ -144,8 +147,13 @@ export interface ToolExecutionContext {
 
 export interface HostTargetLock {
   targetId: string;
+  filePath?: string;
   version?: string;
   label?: string;
+  /** Frozen arguments bound at preview/lock time so execution targets the exact approved object */
+  frozenArgs?: Record<string, unknown>;
+  /** Adapter-specific binding metadata (e.g. sheetId, slideId, revision fingerprints) */
+  meta?: Record<string, unknown>;
 }
 
 export interface HostTurnUndoSummary {
@@ -170,7 +178,7 @@ export interface HostAdapter {
   ):
     | { ok: true; normalizedCall?: ToolCallRequest; preview?: string }
     | { ok: false; error: string };
-  prepareActionPreview?(call: ToolCallRequest): Promise<string | null>;
+  prepareActionPreview?(call: ToolCallRequest, targetLock?: HostTargetLock | null): Promise<string | null>;
   captureTargetLock?(call?: ToolCallRequest): Promise<HostTargetLock | null>;
   verifyTargetLock?(
     lock: HostTargetLock,
@@ -179,10 +187,12 @@ export interface HostAdapter {
   describeActionPreview(call: ToolCallRequest): string;
   executeTool(call: ToolCallRequest, execContext?: ToolExecutionContext): Promise<ToolCallResult>;
   navigateToCitation(target: CitationTarget): Promise<void>;
+  beginTurn?(turnId: string): number;
+  bindCallToTurn?(callId: string, turnId: string): void;
   getUndoState?(): UndoCapability;
   getUndoDepth?(): number;
   getMutationSequence?(): number;
-  getTurnUndoSummary?(sinceSequence: number): HostTurnUndoSummary;
+  getTurnUndoSummary?(sinceSequence: number, turnId?: string): HostTurnUndoSummary;
   undoLastMutation?(): Promise<{ ok: boolean; message: string }>;
   undoToDepth?(targetDepth: number): Promise<{
     ok: boolean;
@@ -191,7 +201,7 @@ export interface HostAdapter {
     restoredItems?: string[];
     unrestoredItems?: string[];
   }>;
-  undoSinceSequence?(sinceSequence: number): Promise<{
+  undoSinceSequence?(sinceSequence: number, turnId?: string): Promise<{
     ok: boolean;
     undoneCount: number;
     message: string;

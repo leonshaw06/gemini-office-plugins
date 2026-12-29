@@ -187,6 +187,7 @@ function toSummary(record: ConversationRecord): ConversationSummary {
     host: record.host,
     messageCount: record.messageCount,
     model: record.model,
+    version: record.version,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
   };
@@ -220,6 +221,7 @@ function ensureSummaryCache(dir: string): Map<string, ConversationSummary> {
           messageCount:
             typeof parsed.messageCount === 'number' ? parsed.messageCount : parsed.messages.length,
           model: typeof parsed.model === 'string' ? parsed.model : undefined,
+          version: typeof parsed.version === 'number' ? parsed.version : 1,
           createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : Date.now(),
           updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
         });
@@ -290,6 +292,7 @@ export function getConversation(id: string, overrideDir?: string): ConversationR
       messageCount:
         typeof parsed.messageCount === 'number' ? parsed.messageCount : parsed.messages.length,
       model: typeof parsed.model === 'string' ? parsed.model : undefined,
+      version: typeof parsed.version === 'number' ? parsed.version : 1,
       createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : Date.now(),
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
       messages: hydrateMessagesMedia(dir, parsed.messages as UIMessage[]),
@@ -305,6 +308,48 @@ export interface SaveConversationInput {
   host: OfficeHostType;
   model?: string;
   messages: UIMessage[];
+  /** Optional client-observed conversation version to prevent out-of-order stale overwrites */
+  baseVersion?: number;
+  /** When set (e.g., a late-settling stopped turn), patch only this message ID into existing disk history */
+  patchMessageId?: string;
+}
+
+function mergeStaleConversationMessages(
+  diskMessages: UIMessage[],
+  incomingMessages: UIMessage[],
+  patchMessageId?: string,
+): UIMessage[] {
+  if (patchMessageId) {
+    const patchTarget = incomingMessages.find((m) => m.id === patchMessageId);
+    if (!patchTarget) return diskMessages;
+    let found = false;
+    const patched = diskMessages.map((m) => {
+      if (m.id === patchMessageId) {
+        found = true;
+        return patchTarget;
+      }
+      return m;
+    });
+    if (found) return patched;
+    // If patch target wasn't on disk yet, merge preserving order
+    const diskIds = new Set(diskMessages.map((m) => m.id));
+    const extras = incomingMessages.filter((m) => !diskIds.has(m.id));
+    return [...diskMessages, ...extras];
+  }
+  const incomingById = new Map(incomingMessages.map((m) => [m.id, m]));
+  const seen = new Set<string>();
+  const merged: UIMessage[] = [];
+  for (const m of diskMessages) {
+    merged.push(incomingById.get(m.id) ?? m);
+    seen.add(m.id);
+  }
+  for (const m of incomingMessages) {
+    if (!seen.has(m.id)) {
+      merged.push(m);
+      seen.add(m.id);
+    }
+  }
+  return merged;
 }
 
 export function saveConversation(
@@ -322,26 +367,63 @@ export function saveConversation(
   const existing = cache.get(id);
   const now = Date.now();
 
-  const { messages: storedMessages } = offloadMessagesMedia(dir, input.messages);
+  let effectiveMessages = input.messages;
+  const filePath = getConversationFilePath(dir, id);
+  const currentDiskVersion = existing?.version ?? 0;
+  const shouldInspectDisk =
+    Boolean(input.patchMessageId) ||
+    (typeof input.baseVersion === 'number' && input.baseVersion < currentDiskVersion) ||
+    (existing !== undefined && input.messages.length < existing.messageCount);
+
+  if (shouldInspectDisk && fs.existsSync(filePath)) {
+    const diskRecord = getConversation(id, dir);
+    if (diskRecord && diskRecord.messages.length > 0) {
+      if (input.patchMessageId) {
+        effectiveMessages = mergeStaleConversationMessages(
+          diskRecord.messages,
+          input.messages,
+          input.patchMessageId,
+        );
+      } else if (
+        typeof input.baseVersion === 'number' &&
+        input.baseVersion < (diskRecord.version ?? 1)
+      ) {
+        effectiveMessages = mergeStaleConversationMessages(diskRecord.messages, input.messages);
+      } else if (
+        input.messages.length > 0 &&
+        input.messages.length < diskRecord.messages.length
+      ) {
+        // Guard against stale late-settling turn sending an older prefix over a longer conversation
+        const diskIds = new Set(diskRecord.messages.map((m) => m.id));
+        const allIncomingAlreadyOnDisk = input.messages.every((m) => diskIds.has(m.id));
+        if (allIncomingAlreadyOnDisk) {
+          effectiveMessages = mergeStaleConversationMessages(diskRecord.messages, input.messages);
+        }
+      }
+    }
+  }
+
+  const nextVersion = Math.max(currentDiskVersion, 0) + 1;
+  const { messages: storedMessages } = offloadMessagesMedia(dir, effectiveMessages);
   const recordForDisk: ConversationRecord = {
     id,
-    title: input.title?.trim() || existing?.title || deriveConversationTitle(input.messages),
+    title: input.title?.trim() || existing?.title || deriveConversationTitle(effectiveMessages),
     host: input.host || existing?.host || 'browser',
-    messageCount: input.messages.length,
+    messageCount: effectiveMessages.length,
     model: input.model ?? existing?.model,
-    createdAt: existing?.createdAt ?? (input.messages[0]?.createdAt || now),
+    version: nextVersion,
+    createdAt: existing?.createdAt ?? (effectiveMessages[0]?.createdAt || now),
     updatedAt: now,
     messages: storedMessages,
   };
 
-  const filePath = getConversationFilePath(dir, id);
   const tmpPath = `${filePath}.${crypto.randomUUID().slice(0, 6)}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(recordForDisk, null, 2), 'utf8');
   fs.renameSync(tmpPath, filePath);
 
   const publicRecord: ConversationRecord = {
     ...recordForDisk,
-    messages: input.messages,
+    messages: effectiveMessages,
   };
   cache.set(id, toSummary(publicRecord));
   return publicRecord;

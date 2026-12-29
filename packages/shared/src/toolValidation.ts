@@ -186,7 +186,19 @@ export function validateToolCallArgs(
   }
 
   const mixedFields = MIXED_CELL_ARRAY_FIELDS[def.name];
-  if (schema.properties) {
+  const declaredProps = schema.properties ? Object.keys(schema.properties) : [];
+  if (schema.properties && declaredProps.length > 0) {
+    const unknownKeys = Object.keys(rawArgs).filter(
+      (k) => !Object.prototype.hasOwnProperty.call(schema.properties, k),
+    );
+    if (unknownKeys.length > 0 && schema.additionalProperties === false) {
+      return {
+        ok: false,
+        error: `工具 ${def.name} 包含未声明参数：${unknownKeys.join(', ')}`,
+      };
+    }
+
+    const sanitizedArgs: Record<string, unknown> = {};
     for (const [key, propSchema] of Object.entries(schema.properties)) {
       if (rawArgs[key] === undefined) continue;
       const err = validateValueAgainstProperty(
@@ -198,7 +210,9 @@ export function validateToolCallArgs(
       if (err) {
         return { ok: false, error: `工具 ${def.name} 参数校验失败：${err}` };
       }
+      sanitizedArgs[key] = rawArgs[key];
     }
+    return { ok: true, args: sanitizedArgs };
   }
 
   return { ok: true, args: { ...rawArgs } };

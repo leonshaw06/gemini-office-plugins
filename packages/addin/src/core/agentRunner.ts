@@ -1,6 +1,7 @@
 import {
   formatBrandRulesForHost,
   getCitationInstructionForHost,
+  isTruncatedOrAbnormalFinishReason,
   isValidToolCallFinishReason,
   validateToolCallArgs,
   type BrandRuleItem,
@@ -43,6 +44,7 @@ export interface AgentRunOptions {
   workspaceArtifacts: WorkspaceArtifact[];
   history: UIMessage[];
   signal: AbortSignal;
+  turnId?: string;
   onAssistantUpdate: (updater: (prev: UIMessage) => UIMessage) => void;
   requestApproval: (record: UIMessageToolRecord) => Promise<ApprovalDecision>;
   onWorkspaceChanged?: () => void;
@@ -319,6 +321,8 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
 
   const wireMessages = buildInitialWireMessages(opts.history);
   let approveAllRemaining = opts.permissionMode === 'auto';
+  const seenCallIds = new Set<string>();
+  let recordSeq = 0;
 
   // Accumulate token usage across all LLM requests in this user turn:
   // within a single streaming request take the final reported value; across requests sum them.
@@ -475,10 +479,15 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
 
     if (opts.signal.aborted) return;
 
-    // No tool calls -> final answer complete
+    // No tool calls -> final answer complete only if stream ended cleanly without truncation
     if (turnToolCalls.length === 0) {
-      if (!seenDone && !turnText.trim() && turnImageIds.length === 0) {
-        throw new Error('模型响应流未完整结束（incomplete stream），请重试。');
+      if (!seenDone) {
+        throw new Error('模型响应流意外中断（未收到结束事件，incomplete stream），已保留已输出文本，请重试或继续生成。');
+      }
+      if (isTruncatedOrAbnormalFinishReason(finishReason)) {
+        throw new Error(
+          `模型回复被截断或未正常完成（finishReason=${finishReason}），已保留已输出文本，可要求继续生成。`,
+        );
       }
       return;
     }
@@ -491,6 +500,26 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
       throw new Error(
         `模型响应未正常完成（finishReason=${finishReason || 'missing'}，可能达到输出上限 MAX_TOKENS 或内容被截断），已中止工具执行以防误写。`,
       );
+    }
+
+    // Guard against duplicate tool call IDs within the same batch or repeated across turns
+    const batchCallIds = new Set<string>();
+    const duplicateIds: string[] = [];
+    for (const c of turnToolCalls) {
+      const cid = String(c.id || '').trim();
+      if (!cid || batchCallIds.has(cid) || seenCallIds.has(cid)) {
+        duplicateIds.push(cid || '(empty)');
+      } else {
+        batchCallIds.add(cid);
+      }
+    }
+    if (duplicateIds.length > 0) {
+      throw new Error(
+        `本批次检测到重复或无效的工具调用编号（${Array.from(new Set(duplicateIds)).join(', ')}），为防止重复执行或状态覆盖已中止执行。`,
+      );
+    }
+    for (const cid of batchCallIds) {
+      seenCallIds.add(cid);
     }
 
     // Record assistant tool-call turn in wire history
@@ -506,9 +535,10 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
       opts.onAssistantUpdate((prev) => ({ ...prev, text: `${prev.text}\n\n` }));
     }
 
-    const execContext: ToolExecutionContext = {
+    const baseExecContext: ToolExecutionContext = {
       providerId: opts.providerId,
       model: opts.model,
+      turnId: opts.turnId,
       resolveImage: (imageId?: string) => {
         if (imageId) return imageRegistry.get(imageId);
         const latestId = orderedImageIds[orderedImageIds.length - 1];
@@ -664,7 +694,61 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
         continue;
       }
 
-      // 6. Build preview & capture target lock for host write tools before approval
+      // 6. Capture target lock FIRST, freeze target args, then build preview for host write tools
+      let targetLock: HostTargetLock | null = null;
+      const isHostTool = !isCommonTool(effectiveCall.name) && !effectiveCall.name.startsWith('mcp__');
+      if (isHostTool && category === 'write') {
+        if (opts.adapter.captureTargetLock) {
+          let lockCaptureErr: string | null = null;
+          try {
+            targetLock = await opts.adapter.captureTargetLock(effectiveCall);
+          } catch (err) {
+            lockCaptureErr = err instanceof Error ? err.message : String(err);
+            targetLock = null;
+          }
+          if (opts.signal.aborted) return;
+          if (!targetLock) {
+            approveAllRemaining = false;
+            const noTargetResult: ToolCallResult = {
+              callId: effectiveCall.id,
+              name: effectiveCall.name,
+              ok: false,
+              error: lockCaptureErr
+                ? `无法确定写入目标（${lockCaptureErr}），为防止误写已暂停执行。`
+                : '无法确定写入目标文档或对象，为防止误写已暂停执行。',
+              summary: '写入目标不确定，已暂停',
+            };
+            const recId = `rec_${++recordSeq}_${effectiveCall.id}`;
+            opts.onAssistantUpdate((prev) => ({
+              ...prev,
+              toolCalls: [
+                ...(prev.toolCalls || []),
+                {
+                  recordId: recId,
+                  request: effectiveCall,
+                  category,
+                  status: 'error',
+                  preview: opts.adapter.describeActionPreview(effectiveCall),
+                  result: noTargetResult,
+                },
+              ],
+            }));
+            return;
+          }
+          if (targetLock.frozenArgs && Object.keys(targetLock.frozenArgs).length > 0) {
+            effectiveCall = {
+              ...effectiveCall,
+              args: { ...effectiveCall.args, ...targetLock.frozenArgs },
+            };
+          } else if (targetLock.filePath && !effectiveCall.args.filePath) {
+            effectiveCall = {
+              ...effectiveCall,
+              args: { ...effectiveCall.args, filePath: targetLock.filePath },
+            };
+          }
+        }
+      }
+
       let preview = validatedPreview
         ? validatedPreview
         : isCommonTool(effectiveCall.name)
@@ -673,30 +757,22 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
             ? `调用外部 MCP 工具：${effectiveCall.name}`
             : opts.adapter.describeActionPreview(effectiveCall);
 
-      let targetLock: HostTargetLock | null = null;
-      const isHostTool = !isCommonTool(effectiveCall.name) && !effectiveCall.name.startsWith('mcp__');
-      if (isHostTool && category === 'write') {
-        if (opts.adapter.prepareActionPreview) {
-          try {
-            const enriched = await opts.adapter.prepareActionPreview(effectiveCall);
-            if (enriched) preview = enriched;
-          } catch {
-            // keep base preview
-          }
+      if (isHostTool && category === 'write' && opts.adapter.prepareActionPreview) {
+        try {
+          const enriched = await opts.adapter.prepareActionPreview(effectiveCall, targetLock);
+          if (enriched) preview = enriched;
+        } catch {
+          // keep base preview
         }
-        if (opts.adapter.captureTargetLock) {
-          try {
-            targetLock = await opts.adapter.captureTargetLock(effectiveCall);
-          } catch {
-            targetLock = null;
-          }
-        }
+        if (opts.signal.aborted) return;
       }
 
       const initialStatus: ToolStatus =
         category === 'write' && !approveAllRemaining ? 'pending_approval' : 'running';
 
+      const recordId = `rec_${++recordSeq}_${effectiveCall.id}`;
       const record: UIMessageToolRecord = {
+        recordId,
         request: effectiveCall,
         category,
         status: initialStatus,
@@ -712,7 +788,7 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
         opts.onAssistantUpdate((prev) => ({
           ...prev,
           toolCalls: (prev.toolCalls || []).map((tc) =>
-            tc.request.id === effectiveCall.id ? { ...tc, ...patch } : tc,
+            (tc.recordId ? tc.recordId === recordId : tc === record) ? { ...tc, ...patch } : tc,
           ),
         }));
       };
@@ -735,28 +811,58 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
         if (decision === 'approve_all') {
           approveAllRemaining = true;
         }
-        // Re-verify target document & version after approval before writing
-        if (isHostTool && targetLock && opts.adapter.verifyTargetLock) {
-          try {
-            const check = await opts.adapter.verifyTargetLock(targetLock, effectiveCall);
-            if (!check.ok) {
-              const driftResult: ToolCallResult = {
-                callId: effectiveCall.id,
-                name: effectiveCall.name,
-                ok: false,
-                error: `${check.reason}。为防止误写目标文档，已暂停本次写入，请重新确认后再执行。`,
-                summary: '目标文档变化，已暂停写入',
-              };
-              updateRecord({ status: 'error', result: driftResult });
-              toolResults.push(driftResult);
-              continue;
-            }
-          } catch {
-            // proceed if lock verification unavailable
-          }
-        }
-        updateRecord({ status: 'running' });
       }
+
+      // Re-verify target lock before EVERY host write (review, approve_all, and auto modes)
+      if (isHostTool && category === 'write' && targetLock && opts.adapter.verifyTargetLock) {
+        try {
+          const check = await opts.adapter.verifyTargetLock(targetLock, effectiveCall);
+          if (opts.signal.aborted) {
+            updateRecord({ status: 'rejected' });
+            return;
+          }
+          if (!check.ok) {
+            approveAllRemaining = false;
+            const driftResult: ToolCallResult = {
+              callId: effectiveCall.id,
+              name: effectiveCall.name,
+              ok: false,
+              error: `${check.reason}。为防止误写目标文档，已暂停本次及后续写入，请重新确认后再执行。`,
+              summary: '目标文档变化，已暂停写入',
+            };
+            updateRecord({ status: 'error', result: driftResult });
+            return;
+          }
+        } catch (err) {
+          if (opts.signal.aborted) {
+            updateRecord({ status: 'rejected' });
+            return;
+          }
+          approveAllRemaining = false;
+          const verifyErrMsg = err instanceof Error ? err.message : String(err);
+          const verifyFailedResult: ToolCallResult = {
+            callId: effectiveCall.id,
+            name: effectiveCall.name,
+            ok: false,
+            error: `目标文档复核失败（${verifyErrMsg}），为防止误写已暂停本次及后续写入。`,
+            summary: '目标复核失败，已暂停写入',
+          };
+          updateRecord({ status: 'error', result: verifyFailedResult });
+          return;
+        }
+      }
+
+      if (opts.signal.aborted) {
+        updateRecord({ status: 'rejected' });
+        return;
+      }
+
+      updateRecord({ status: 'running' });
+
+      const execContext: ToolExecutionContext = {
+        ...baseExecContext,
+        targetLock: targetLock ?? undefined,
+      };
 
       let result: ToolCallResult;
       if (isCommonTool(effectiveCall.name)) {
@@ -781,8 +887,17 @@ export async function runAgentConversationTurn(opts: AgentRunOptions): Promise<v
           error: mcpRes.error,
         };
       } else {
+        if (opts.turnId && opts.adapter.bindCallToTurn) {
+          opts.adapter.bindCallToTurn(effectiveCall.id, opts.turnId);
+        }
         result = await opts.adapter.executeTool(effectiveCall, execContext);
-        if (result.ok && category === 'write') {
+        const committedFlag =
+          Boolean(
+            result.output &&
+              typeof result.output === 'object' &&
+              (result.output as Record<string, unknown>).mutationCommitted === true,
+          );
+        if ((result.ok || committedFlag) && category === 'write') {
           opts.onMutationApplied?.();
         }
       }

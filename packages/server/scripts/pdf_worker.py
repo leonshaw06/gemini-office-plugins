@@ -419,6 +419,94 @@ def extract_annot_highlighted_text(page: fitz.Page, annot: fitz.Annot) -> str:
     return re.sub(r"\s+", " ", (page.get_text("text", clip=annot.rect) or "").replace("\u00a0", " ")).strip()
 
 
+_GENERIC_ANNOT_ICON_NAMES = {
+    "note",
+    "comment",
+    "key",
+    "help",
+    "newparagraph",
+    "paragraph",
+    "insert",
+    "check",
+    "circle",
+    "cross",
+    "star",
+    "approved",
+    "experimental",
+    "notapproved",
+    "asIs",
+    "expired",
+    "notforpublicrelease",
+    "confidential",
+    "final",
+    "sold",
+    "departmental",
+    "forcomment",
+    "topsecret",
+    "draft",
+    "forpublicrelease",
+}
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _validate_page_list(
+    raw_pages: Any,
+    total: int,
+    field_name: str = "pages",
+) -> Tuple[Optional[List[int]], Optional[str]]:
+    if not isinstance(raw_pages, list) or len(raw_pages) == 0:
+        return None, f"参数 {field_name} 必须为非空页码数组（有效范围 1–{total}）"
+    bad: List[Any] = []
+    valid: List[int] = []
+    for item in raw_pages:
+        if not _is_strict_int(item) or item < 1 or item > total:
+            bad.append(item)
+        else:
+            valid.append(item)
+    if bad:
+        return (
+            None,
+            f"参数 {field_name} 包含无效或越界页码：{bad}（文档共 {total} 页，有效范围 1–{total}），已中止操作。",
+        )
+    return sorted(set(valid)), None
+
+
+def _build_doc_annot_id_counts(doc: fitz.Document) -> Tuple[Dict[str, int], Dict[str, int]]:
+    name_counts: Dict[str, int] = {}
+    nm_counts: Dict[str, int] = {}
+    for pno1 in range(1, len(doc) + 1):
+        for annot in doc[pno1 - 1].annots() or []:
+            info = annot.info or {}
+            raw_name = str(info.get("name") or "").strip()
+            raw_nm = str(info.get("id") or "").strip()
+            if raw_name:
+                name_counts[raw_name] = name_counts.get(raw_name, 0) + 1
+            if raw_nm:
+                nm_counts[raw_nm] = nm_counts.get(raw_nm, 0) + 1
+    return name_counts, nm_counts
+
+
+def _resolve_verifiable_annot_id(
+    pno1: int,
+    annot: fitz.Annot,
+    atype: str,
+    name_counts: Dict[str, int],
+    nm_counts: Dict[str, int],
+) -> str:
+    info = annot.info or {}
+    raw_name = str(info.get("name") or "").strip()
+    raw_nm = str(info.get("id") or "").strip()
+    is_generic_icon = atype in ("Text", "Stamp") and raw_name.lower() in _GENERIC_ANNOT_ICON_NAMES
+    if raw_name and not is_generic_icon and name_counts.get(raw_name, 0) == 1:
+        return raw_name
+    if raw_nm and nm_counts.get(raw_nm, 0) == 1:
+        return raw_nm
+    return f"xref:{pno1}:{annot.xref}"
+
+
 def cmd_read_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
     file_path = str(req.get("filePath") or "")
     author_filter = str(req.get("author") or "").strip().lower()
@@ -429,6 +517,7 @@ def cmd_read_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
         ep = max(sp, min(total, int(req.get("endPage") or total)))
         annots_out: List[Dict[str, Any]] = []
         markup_types = {"Highlight", "Underline", "StrikeOut", "Squiggly"}
+        name_counts, nm_counts = _build_doc_annot_id_counts(doc)
 
         for pno1 in range(sp, ep + 1):
             page = doc[pno1 - 1]
@@ -442,10 +531,14 @@ def cmd_read_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
                 stroke = colors.get("stroke") or colors.get("fill")
                 color_hex = rgb_to_hex(tuple(stroke[:3])) if stroke and len(stroke) >= 3 else None
                 highlighted = extract_annot_highlighted_text(page, annot) if atype in markup_types else ""
-                annot_id = str(info.get("name") or info.get("id") or "")
+                annot_id = _resolve_verifiable_annot_id(pno1, annot, atype, name_counts, nm_counts)
                 annots_out.append(
                     {
                         "id": annot_id,
+                        "xref": annot.xref,
+                        "xrefId": f"xref:{pno1}:{annot.xref}",
+                        "nm": str(info.get("id") or ""),
+                        "iconName": str(info.get("name") or ""),
                         "page": pno1,
                         "type": atype,
                         "author": author,
@@ -839,40 +932,132 @@ def cmd_delete_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
     target_page = req.get("page")
     author_filter = str(req.get("author") or "").strip().lower()
 
-    id_set = set()
+    requested_ids: List[str] = []
     if isinstance(annot_ids, list):
         for aid in annot_ids:
             s = str(aid or "").strip()
-            if s:
-                id_set.add(s)
-                if not s.endswith("_caret"):
-                    id_set.add(f"{s}_caret")
+            if s and s not in requested_ids:
+                requested_ids.append(s)
 
-    if not id_set and not author_filter and target_page is None:
+    if not requested_ids and not author_filter and target_page is None:
         return {"ok": False, "error": "请至少指定 annotIds、page 或 author 中的一项删除条件"}
 
     doc = open_pdf_or_raise(file_path)
     deleted_ids: List[str] = []
+    paired_deleted_ids: List[str] = []
     try:
-        pages_range = [int(target_page)] if target_page is not None else list(range(1, len(doc) + 1))
+        total = len(doc)
+        if target_page is not None:
+            if not _is_strict_int(target_page) or target_page < 1 or target_page > total:
+                return {"ok": False, "error": f"无效的页码 page={target_page}（文档共 {total} 页）"}
+            pages_range = [int(target_page)]
+        else:
+            pages_range = list(range(1, total + 1))
+
+        # Pass 1: resolve full match set BEFORE deleting anything so ambiguous IDs delete zero annotations
+        all_candidates: List[Dict[str, Any]] = []
         for pno1 in pages_range:
-            if pno1 < 1 or pno1 > len(doc):
-                continue
             page = doc[pno1 - 1]
-            to_delete: List[Tuple[fitz.Annot, str]] = []
             for annot in page.annots() or []:
                 info = annot.info or {}
-                aid = str(info.get("name") or info.get("id") or "")
-                raw_id = str(info.get("id") or "")
-                author = str(info.get("title") or "").lower()
-                match_id = bool(id_set and (aid in id_set or (raw_id and raw_id in id_set)))
-                match_author = bool(author_filter and author_filter in author)
-                match_page_only = bool(target_page is not None and not id_set and not author_filter)
-                if match_id or (not id_set and (match_author or match_page_only)):
-                    to_delete.append((annot, aid))
-            for annot, aid in to_delete:
-                page.delete_annot(annot)
-                deleted_ids.append(aid or f"page{pno1}_annot")
+                atype = annot.type[1] if annot.type and len(annot.type) > 1 else "Unknown"
+                all_candidates.append(
+                    {
+                        "page": pno1,
+                        "pageObj": page,
+                        "annot": annot,
+                        "xref": annot.xref,
+                        "xrefId": f"xref:{pno1}:{annot.xref}",
+                        "name": str(info.get("name") or "").strip(),
+                        "nm": str(info.get("id") or "").strip(),
+                        "type": atype,
+                        "author": str(info.get("title") or ""),
+                        "content": str(info.get("content") or ""),
+                        "rect": rect_to_list(annot.rect),
+                    }
+                )
+
+        selected_by_xref: Dict[Tuple[int, int], Dict[str, Any]] = {}
+        paired_xrefs: set = set()
+
+        if requested_ids:
+            ambiguous_details: List[Dict[str, Any]] = []
+            for req_id in requested_ids:
+                xref_match = re.match(r"^xref:(\d+):(\d+)$", req_id)
+                if xref_match:
+                    want_pno = int(xref_match.group(1))
+                    want_xref = int(xref_match.group(2))
+                    direct = [
+                        c for c in all_candidates
+                        if c["page"] == want_pno and c["xref"] == want_xref
+                    ]
+                    for c in direct:
+                        selected_by_xref[(c["page"], c["xref"])] = c
+                    continue
+
+                direct = [
+                    c for c in all_candidates
+                    if (c["name"] and c["name"] == req_id) or (c["nm"] and c["nm"] == req_id)
+                ]
+                if len(direct) > 1:
+                    ambiguous_details.append(
+                        {
+                            "requestedId": req_id,
+                            "matchCount": len(direct),
+                            "candidates": [
+                                {
+                                    "id": c["xrefId"],
+                                    "page": c["page"],
+                                    "type": c["type"],
+                                    "author": c["author"],
+                                    "content": c["content"][:120],
+                                    "rect": c["rect"],
+                                }
+                                for c in direct
+                            ],
+                        }
+                    )
+                    continue
+
+                if len(direct) == 1:
+                    primary = direct[0]
+                    selected_by_xref[(primary["page"], primary["xref"])] = primary
+                    # Also locate paired caret for replace annotations (explicitly tracked)
+                    if not req_id.endswith("_caret"):
+                        caret_name = f"{req_id}_caret"
+                        for c in all_candidates:
+                            if c["page"] == primary["page"] and (c["name"] == caret_name or c["nm"] == caret_name):
+                                key = (c["page"], c["xref"])
+                                selected_by_xref[key] = c
+                                paired_xrefs.add(key)
+
+            if ambiguous_details:
+                first_amb = ambiguous_details[0]
+                return {
+                    "ok": False,
+                    "ambiguous": True,
+                    "deletedCount": 0,
+                    "deletedIds": [],
+                    "ambiguousMatches": ambiguous_details,
+                    "error": (
+                        f"批注 ID「{first_amb['requestedId']}」在文档中命中了 {first_amb['matchCount']} 条不同批注，"
+                        "为防止误删已中止（0 条被删除）。请改用候选列表中的精确 ID（xref:页码:对象号）或指定 page 后重试。"
+                    ),
+                }
+        else:
+            for c in all_candidates:
+                match_author = bool(author_filter and author_filter in c["author"].lower())
+                match_page_only = bool(target_page is not None and not author_filter)
+                if match_author or match_page_only:
+                    selected_by_xref[(c["page"], c["xref"])] = c
+
+        # Pass 2: execute deletions for the verified target set
+        for key, c in selected_by_xref.items():
+            c["pageObj"].delete_annot(c["annot"])
+            label_id = c["name"] or c["nm"] or c["xrefId"]
+            deleted_ids.append(label_id)
+            if key in paired_xrefs:
+                paired_deleted_ids.append(label_id)
 
         if deleted_ids:
             tmp_path = save_doc_atomic(doc, file_path)
@@ -885,6 +1070,7 @@ def cmd_delete_annotations(req: Dict[str, Any]) -> Dict[str, Any]:
             "ok": True,
             "deletedCount": len(deleted_ids),
             "deletedIds": deleted_ids,
+            **({"pairedDeletedIds": paired_deleted_ids} if paired_deleted_ids else {}),
         }
     except Exception:
         try:
@@ -1675,20 +1861,25 @@ def cmd_insert_image(req: Dict[str, Any]) -> Dict[str, Any]:
 def cmd_manage_pages(req: Dict[str, Any]) -> Dict[str, Any]:
     file_path = str(req.get("filePath") or "")
     action = str(req.get("action") or "").strip().lower()
-    raw_pages = req.get("pages") or []
+    has_pages_arg = "pages" in req and req.get("pages") is not None
+    raw_pages = req.get("pages")
     output_path = str(req.get("outputPath") or "").strip()
 
     doc = open_pdf_or_raise(file_path)
     try:
         total = len(doc)
-        valid_pages = sorted(set(int(p) for p in raw_pages if 1 <= int(p) <= total))
 
         if action == "rotate":
-            if not valid_pages:
-                return {"ok": False, "error": "请指定要旋转的有效页码列表 pages"}
-            angle = int(req.get("angle") or 90)
-            if angle % 90 != 0:
-                return {"ok": False, "error": "angle 必须是 90 的整数倍（如 90 / 180 / 270）"}
+            valid_pages, pages_err = _validate_page_list(raw_pages, total, "pages")
+            if pages_err or not valid_pages:
+                return {"ok": False, "error": pages_err or "请指定要旋转的有效页码列表 pages"}
+            raw_angle = 90 if ("angle" not in req or req.get("angle") is None) else req.get("angle")
+            if not _is_strict_int(raw_angle) or raw_angle not in (90, 180, 270, -90, -180, -270):
+                return {
+                    "ok": False,
+                    "error": f"无效的旋转角度 angle={raw_angle}，必须为 ±90 / ±180 / ±270（不能为 0）",
+                }
+            angle = int(raw_angle)
             for pno1 in valid_pages:
                 page = doc[pno1 - 1]
                 page.set_rotation((int(page.rotation or 0) + angle) % 360)
@@ -1698,8 +1889,9 @@ def cmd_manage_pages(req: Dict[str, Any]) -> Dict[str, Any]:
             return {"ok": True, "action": "rotate", "affectedPages": valid_pages, "angle": angle, "pageCount": total}
 
         if action == "delete_pages":
-            if not valid_pages:
-                return {"ok": False, "error": "请指定要删除的有效页码列表 pages"}
+            valid_pages, pages_err = _validate_page_list(raw_pages, total, "pages")
+            if pages_err or not valid_pages:
+                return {"ok": False, "error": pages_err or "请指定要删除的有效页码列表 pages"}
             if len(valid_pages) >= total:
                 return {"ok": False, "error": "不能删除 PDF 中的全部页面"}
             for pno1 in reversed(valid_pages):
@@ -1711,8 +1903,9 @@ def cmd_manage_pages(req: Dict[str, Any]) -> Dict[str, Any]:
             return {"ok": True, "action": "delete_pages", "deletedPages": valid_pages, "pageCount": new_count}
 
         if action == "extract_pages":
-            if not valid_pages:
-                return {"ok": False, "error": "请指定要提取的有效页码列表 pages"}
+            valid_pages, pages_err = _validate_page_list(raw_pages, total, "pages")
+            if pages_err or not valid_pages:
+                return {"ok": False, "error": pages_err or "请指定要提取的有效页码列表 pages"}
             if not output_path:
                 stem, ext = os.path.splitext(file_path)
                 output_path = f"{stem}_extracted_{int(time.time())}{ext or '.pdf'}"
@@ -1740,9 +1933,14 @@ def cmd_manage_pages(req: Dict[str, Any]) -> Dict[str, Any]:
             return {"ok": True, "action": "save_copy", "outputPath": final_out, "pageCount": total}
 
         if action == "insert_blank":
-            after_page = int(req.get("afterPage") if req.get("afterPage") is not None else total)
-            after_page = max(0, min(total, after_page))
-            count = max(1, min(50, int(req.get("count") or 1)))
+            raw_after = total if ("afterPage" not in req or req.get("afterPage") is None) else req.get("afterPage")
+            if not _is_strict_int(raw_after) or raw_after < 0 or raw_after > total:
+                return {"ok": False, "error": f"无效的插入位置 afterPage={raw_after}（有效范围 0–{total}）"}
+            after_page = int(raw_after)
+            raw_count = 1 if ("count" not in req or req.get("count") is None) else req.get("count")
+            if not _is_strict_int(raw_count) or raw_count < 1 or raw_count > 50:
+                return {"ok": False, "error": f"插页数 count={raw_count} 无效，必须为 1 到 50 之间的整数"}
+            count = int(raw_count)
             ref_idx = min(total - 1, max(0, after_page - 1)) if total > 0 else -1
             if ref_idx >= 0:
                 ref_rect = doc[ref_idx].rect
@@ -1759,8 +1957,12 @@ def cmd_manage_pages(req: Dict[str, Any]) -> Dict[str, Any]:
 
         if action == "reorder":
             new_order = req.get("newOrder")
-            if not isinstance(new_order, list) or len(new_order) != total:
-                return {"ok": False, "error": f"newOrder 必须是 1–{total} 的完整排列"}
+            if (
+                not isinstance(new_order, list)
+                or len(new_order) != total
+                or any(not _is_strict_int(p) for p in new_order)
+            ):
+                return {"ok": False, "error": f"newOrder 必须是 1–{total} 的完整整数排列"}
             order_ints = [int(p) for p in new_order]
             if sorted(order_ints) != list(range(1, total + 1)):
                 return {"ok": False, "error": f"newOrder 必须是 1–{total} 的完整排列（不可重复或缺失）"}
@@ -1774,25 +1976,40 @@ def cmd_manage_pages(req: Dict[str, Any]) -> Dict[str, Any]:
             source_path = str(req.get("sourcePath") or "").strip()
             if not source_path or not os.path.isfile(source_path):
                 return {"ok": False, "error": f"找不到待合并 PDF：{source_path}"}
-            after_page = int(req.get("afterPage") if req.get("afterPage") is not None else total)
-            after_page = max(0, min(total, after_page))
+            raw_after = total if ("afterPage" not in req or req.get("afterPage") is None) else req.get("afterPage")
+            if not _is_strict_int(raw_after) or raw_after < 0 or raw_after > total:
+                return {"ok": False, "error": f"无效的合并位置 afterPage={raw_after}（有效范围 0–{total}）"}
+            after_page = int(raw_after)
             src_doc = open_pdf_or_raise(source_path)
             try:
+                src_total = len(src_doc)
+                has_src_pages = "sourcePages" in req and req.get("sourcePages") is not None
                 raw_src_pages = req.get("sourcePages")
-                if isinstance(raw_src_pages, list) and len(raw_src_pages) > 0:
+                if has_src_pages:
+                    if not isinstance(raw_src_pages, list) or len(raw_src_pages) == 0:
+                        return {"ok": False, "error": f"sourcePages 必须为非空页码数组（源文档共 {src_total} 页）"}
+                    bad_src = [sp for sp in raw_src_pages if not _is_strict_int(sp) or sp < 1 or sp > src_total]
+                    if bad_src:
+                        return {
+                            "ok": False,
+                            "error": f"sourcePages 包含无效或越界页码：{bad_src}（源文档共 {src_total} 页），已中止合并。",
+                        }
                     insert_at = after_page
                     merged_count = 0
                     for sp in raw_src_pages:
                         spn = int(sp)
-                        if 1 <= spn <= len(src_doc):
-                            doc.insert_pdf(src_doc, from_page=spn - 1, to_page=spn - 1, start_at=insert_at)
-                            insert_at += 1
-                            merged_count += 1
+                        doc.insert_pdf(src_doc, from_page=spn - 1, to_page=spn - 1, start_at=insert_at)
+                        insert_at += 1
+                        merged_count += 1
                 else:
-                    merged_count = len(src_doc)
+                    if src_total == 0:
+                        return {"ok": False, "error": "源 PDF 文档没有可合并的页面"}
+                    merged_count = src_total
                     doc.insert_pdf(src_doc, start_at=after_page)
             finally:
                 src_doc.close()
+            if merged_count <= 0:
+                return {"ok": False, "error": "未合并任何有效页面，已中止写入"}
             new_count = len(doc)
             tmp_path = save_doc_atomic(doc, file_path)
             doc.close()
@@ -1806,13 +2023,22 @@ def cmd_manage_pages(req: Dict[str, Any]) -> Dict[str, Any]:
                 return {"ok": False, "error": "split 需要提供已存在的绝对目录路径 outputDir"}
             if not isinstance(ranges, list) or len(ranges) == 0:
                 return {"ok": False, "error": "split 需要提供非空 ranges 数组，如 [[1,2],[3,4]]"}
+            validated_ranges: List[Tuple[int, int]] = []
+            for r in ranges:
+                if (
+                    not isinstance(r, (list, tuple))
+                    or len(r) < 2
+                    or not _is_strict_int(r[0])
+                    or not _is_strict_int(r[1])
+                    or r[0] < 1
+                    or r[1] > total
+                    or r[0] > r[1]
+                ):
+                    return {"ok": False, "error": f"split 包含无效页码区间：{r}（文档共 {total} 页）"}
+                validated_ranges.append((int(r[0]), int(r[1])))
             stem = os.path.splitext(os.path.basename(file_path))[0]
             outputs: List[Dict[str, Any]] = []
-            for idx, r in enumerate(ranges):
-                if not isinstance(r, (list, tuple)) or len(r) < 2:
-                    continue
-                s = max(1, min(total, int(r[0])))
-                e = max(s, min(total, int(r[1])))
+            for idx, (s, e) in enumerate(validated_ranges):
                 dest = ensure_unique_output_path(os.path.join(output_dir, f"{stem}_part{idx + 1}.pdf"), file_path)
                 part_doc = fitz.open()
                 try:
@@ -1825,14 +2051,21 @@ def cmd_manage_pages(req: Dict[str, Any]) -> Dict[str, Any]:
             return {"ok": len(outputs) > 0, "action": "split", "outputs": outputs}
 
         if action == "crop":
-            margins = req.get("margins") or {}
+            margins = req.get("margins")
             if not isinstance(margins, dict):
                 return {"ok": False, "error": "crop 需要提供 margins 对象 {top,right,bottom,left}"}
             m_top = float(margins.get("top") or 0)
             m_right = float(margins.get("right") or 0)
             m_bottom = float(margins.get("bottom") or 0)
             m_left = float(margins.get("left") or 0)
-            target_pages = valid_pages if valid_pages else list(range(1, total + 1))
+            if min(m_top, m_right, m_bottom, m_left) < 0:
+                return {"ok": False, "error": "crop 边距不能为负数"}
+            if has_pages_arg:
+                target_pages, pages_err = _validate_page_list(raw_pages, total, "pages")
+                if pages_err or not target_pages:
+                    return {"ok": False, "error": pages_err or "crop 的 pages 参数无效，已拒绝扩展到全文"}
+            else:
+                target_pages = list(range(1, total + 1))
             for pno1 in target_pages:
                 page = doc[pno1 - 1]
                 mb = page.mediabox

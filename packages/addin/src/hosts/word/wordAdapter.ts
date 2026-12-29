@@ -44,6 +44,7 @@ import {
   subscribeOfficeSelectionChanged,
   type HostAdapter,
   type HostContextSnapshot,
+  type HostTargetLock,
   type SelectionQuote,
   type ToolExecutionContext,
   type UndoCapability,
@@ -339,6 +340,7 @@ const WORD_TOOLS: ToolDefinition[] = [
         },
       },
       required: ['action'],
+      additionalProperties: false,
     },
   },
   {
@@ -1605,9 +1607,28 @@ export function parseResolveTrackedChangesArgs(
     }
     containsText = rawArgs.containsText;
   }
+  const rawScope = rawArgs.scope;
+  if (rawScope !== undefined && rawScope !== null && rawScope !== 'all' && rawScope !== 'filtered') {
+    return {
+      ok: false,
+      error: `word_resolve_tracked_changes 的 scope 无效（仅支持 "all" 或 "filtered"，收到 ${JSON.stringify(rawScope)}）`,
+    };
+  }
   const hasFilter = paragraphIndex !== undefined || containsText.trim().length > 0;
+  if (rawScope === 'all' && hasFilter) {
+    return {
+      ok: false,
+      error: '参数 scope="all" 与筛选条件（paragraphIndex / containsText）冲突，请只选择其一。',
+    };
+  }
+  if (rawScope === 'filtered' && !hasFilter) {
+    return {
+      ok: false,
+      error: '参数 scope="filtered" 必须同时指定 paragraphIndex 或 containsText 筛选条件，已阻止扩大到全文。',
+    };
+  }
   if (!hasFilter) {
-    const explicitAll = rawArgs.scope === 'all' || rawArgs.applyToAll === true;
+    const explicitAll = rawScope === 'all';
     if (!explicitAll) {
       return {
         ok: false,
@@ -1659,6 +1680,7 @@ export class WordHostAdapter implements HostAdapter {
     totalParas: number;
     totalTables: number;
     totalTrackedChanges: number | null;
+    rawHeadingSignature: string;
     headings: Array<{
       idx: number;
       text: string;
@@ -2202,12 +2224,39 @@ export class WordHostAdapter implements HostAdapter {
       const docKey = getOfficeDocumentFileName() || '';
       const now = Date.now();
       const cache = this.structureCache;
-      const canReuseCache = Boolean(
+
+      // Always verify candidate heading paragraphs' text (<= 25 headings only, NEVER full-body items/text)
+      // so manual edits to headings are reflected immediately without stale 15s cache.
+      const headingProxies: Array<{ idx: number; para: Word.Paragraph; style: string }> = [];
+      for (let idx = 0; idx < paragraphs.items.length && headingProxies.length < 25; idx++) {
+        const p = paragraphs.items[idx]!;
+        if (/heading|标题|title/i.test(p.style || '')) {
+          headingProxies.push({ idx, para: p, style: p.style });
+        }
+      }
+
+      if (headingProxies.length > 0) {
+        for (const h of headingProxies) {
+          h.para.load('text');
+        }
+        await context.sync();
+      }
+
+      const rawHeadingCandidates = headingProxies
+        .map((h) => ({ idx: h.idx, para: h.para, text: (h.para.text || '').trim(), style: h.style }))
+        .filter((h) => h.text.length > 0);
+
+      const rawHeadingSignature = rawHeadingCandidates
+        .map((h) => `${h.idx}|${h.style}|${h.text}`)
+        .join('\u001e');
+
+      const canReuseOoxmlCache = Boolean(
         cache &&
           cache.docKey === docKey &&
           cache.totalParas === totalParas &&
           cache.totalTables === totalTables &&
           cache.totalTrackedChanges === totalTrackedChanges &&
+          cache.rawHeadingSignature === rawHeadingSignature &&
           now - cache.capturedAt < 15_000,
       );
 
@@ -2218,29 +2267,9 @@ export class WordHostAdapter implements HostAdapter {
         revisionStatus?: WordRevisionStatus;
       }>;
 
-      if (canReuseCache && cache) {
+      if (canReuseOoxmlCache && cache) {
         headings = cache.headings;
       } else {
-        // Filter heading paragraphs by style FIRST, then load text ONLY for those <= 25 headings
-        const headingProxies: Array<{ idx: number; para: Word.Paragraph; style: string }> = [];
-        for (let idx = 0; idx < paragraphs.items.length && headingProxies.length < 25; idx++) {
-          const p = paragraphs.items[idx]!;
-          if (/heading|标题|title/i.test(p.style || '')) {
-            headingProxies.push({ idx, para: p, style: p.style });
-          }
-        }
-
-        if (headingProxies.length > 0) {
-          for (const h of headingProxies) {
-            h.para.load('text');
-          }
-          await context.sync();
-        }
-
-        const rawHeadingCandidates = headingProxies
-          .map((h) => ({ idx: h.idx, para: h.para, text: (h.para.text || '').trim(), style: h.style }))
-          .filter((h) => h.text.length > 0);
-
         if (rawHeadingCandidates.length > 0 && bodyHasTrackedChanges !== false) {
           const headingViews = await inspectParagraphsRevisions(
             context,
@@ -2270,6 +2299,7 @@ export class WordHostAdapter implements HostAdapter {
           totalParas,
           totalTables,
           totalTrackedChanges,
+          rawHeadingSignature,
           headings,
           capturedAt: now,
         };
@@ -2383,43 +2413,201 @@ export class WordHostAdapter implements HostAdapter {
     return { ok: true };
   }
 
-  async prepareActionPreview(call: ToolCallRequest): Promise<string | null> {
+  private async collectMatchingTrackedChanges(
+    context: Word.RequestContext,
+    parsed: Extract<ParsedResolveTrackedChanges, { ok: true }>,
+  ): Promise<{
+    totalInScope: number;
+    matched: Array<{
+      index: number;
+      tc: Word.TrackedChange;
+      type: string;
+      author: string;
+      text: string;
+      fingerprint: string;
+    }>;
+  }> {
+    const body = context.document.body;
+    let scope: Word.Body | Word.Paragraph = body;
+    if (parsed.paragraphIndex !== undefined) {
+      if (!Number.isFinite(parsed.paragraphIndex) || parsed.paragraphIndex < 0) {
+        throw new Error('paragraphIndex 必须是 >= 0 的整数');
+      }
+      const paras = body.paragraphs;
+      paras.load('items');
+      await context.sync();
+      const targetPara = paras.items[parsed.paragraphIndex];
+      if (!targetPara) {
+        throw new Error(`段落索引 ${parsed.paragraphIndex} 越界（共 ${paras.items.length} 段）`);
+      }
+      scope = targetPara;
+    }
+
+    const changes = scope.getTrackedChanges();
+    changes.load('items/text,items/type,items/author');
+    await context.sync();
+
+    // Always recover empty Deleted TrackedChange.text via OOXML (#5188) so preview, lock fingerprint,
+    // and execution share the EXACT same matched revision set.
+    const resolvedTexts = new Map<number, string>();
+    const emptyDelIndices: number[] = [];
+    changes.items.forEach((tc, idx) => {
+      if (!tc.text && String(tc.type) === 'Deleted') {
+        emptyDelIndices.push(idx);
+      }
+    });
+    for (let s = 0; s < emptyDelIndices.length; s += OOXML_REVISION_BATCH_SIZE) {
+      const chunk = emptyDelIndices.slice(s, s + OOXML_REVISION_BATCH_SIZE);
+      try {
+        const batch = chunk.map((idx) => ({
+          idx,
+          res: changes.items[idx]!.getRange().getOoxml(),
+        }));
+        await context.sync();
+        for (const { idx, res } of batch) {
+          const parsedXml = parseWordRangeOoxml(res.value || '');
+          if (parsedXml) {
+            resolvedTexts.set(
+              idx,
+              parsedXml.deletedText || parsedXml.originalText || parsedXml.currentText,
+            );
+          }
+        }
+      } catch {
+        // Best-effort OOXML recovery
+      }
+    }
+
+    const matched: Array<{
+      index: number;
+      tc: Word.TrackedChange;
+      type: string;
+      author: string;
+      text: string;
+      fingerprint: string;
+    }> = [];
+    changes.items.forEach((tc, idx) => {
+      const effectiveText = tc.text || resolvedTexts.get(idx) || '';
+      if (parsed.containsText && !effectiveText.includes(parsed.containsText)) return;
+      const typeStr = String(tc.type || '');
+      const authorStr = String((tc as { author?: unknown }).author || '');
+      matched.push({
+        index: idx,
+        tc,
+        type: typeStr,
+        author: authorStr,
+        text: effectiveText,
+        fingerprint: `${idx}|${typeStr}|${authorStr}|${effectiveText}`,
+      });
+    });
+
+    return {
+      totalInScope: changes.items.length,
+      matched,
+    };
+  }
+
+  async captureTargetLock(call?: ToolCallRequest): Promise<HostTargetLock | null> {
+    const docKey = getOfficeDocumentFileName() || 'document';
+    if (call?.name === 'word_resolve_tracked_changes') {
+      const parsed = parseResolveTrackedChangesArgs(call.args);
+      if (!parsed.ok) return null;
+      if (!supportsWordApi('1.6') || typeof Word === 'undefined' || !Word?.run) {
+        return {
+          targetId: `${docKey}::tracked_changes`,
+          label: docKey,
+          meta: { kind: 'doc_only', docKey },
+        };
+      }
+      const snapshot = await Word.run((context) =>
+        this.collectMatchingTrackedChanges(context, parsed),
+      );
+      const fingerprints = snapshot.matched.map((m) => m.fingerprint);
+      return {
+        targetId: `${docKey}::tracked_changes`,
+        version: `${snapshot.totalInScope}::${fingerprints.join('\u001e')}`,
+        label: `${docKey}（${snapshot.matched.length} 条修订）`,
+        meta: {
+          kind: 'tracked_changes',
+          docKey,
+          matchedCount: snapshot.matched.length,
+          totalInScope: snapshot.totalInScope,
+          fingerprints,
+        },
+      };
+    }
+
+    return {
+      targetId: docKey,
+      label: docKey,
+      meta: { kind: 'doc_only', docKey },
+    };
+  }
+
+  async verifyTargetLock(
+    lock: HostTargetLock,
+    call?: ToolCallRequest,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const meta = lock.meta || {};
+    const expectedDocKey = typeof meta.docKey === 'string' ? meta.docKey : '';
+    const currentDocKey = getOfficeDocumentFileName() || 'document';
+    if (expectedDocKey && currentDocKey !== expectedDocKey) {
+      return {
+        ok: false,
+        reason: `审批期间目标 Word 文档已从「${expectedDocKey}」切换为「${currentDocKey}」`,
+      };
+    }
+    if (meta.kind === 'tracked_changes' && call?.name === 'word_resolve_tracked_changes') {
+      const parsed = parseResolveTrackedChangesArgs(call.args);
+      if (!parsed.ok) {
+        return { ok: false, reason: parsed.error };
+      }
+      if (!supportsWordApi('1.6') || typeof Word === 'undefined' || !Word?.run) {
+        return { ok: false, reason: 'Word 修订接口当前不可用' };
+      }
+      const current = await Word.run((context) =>
+        this.collectMatchingTrackedChanges(context, parsed),
+      );
+      const expectedFingerprints = Array.isArray(meta.fingerprints)
+        ? (meta.fingerprints as string[])
+        : [];
+      const currentFingerprints = current.matched.map((m) => m.fingerprint);
+      if (
+        expectedFingerprints.length !== currentFingerprints.length ||
+        expectedFingerprints.some((fp, idx) => fp !== currentFingerprints[idx])
+      ) {
+        return {
+          ok: false,
+          reason:
+            '审批期间待处理的修订记录内容或集合已发生变化（即使数量相同，内容也已不同），已暂停执行以防误操作',
+        };
+      }
+    }
+    return { ok: true };
+  }
+
+  async prepareActionPreview(
+    call: ToolCallRequest,
+    targetLock?: HostTargetLock | null,
+  ): Promise<string | null> {
     if (call.name !== 'word_resolve_tracked_changes') return null;
     const parsed = parseResolveTrackedChangesArgs(call.args);
     if (!parsed.ok) return `参数无效（已阻止）：${parsed.error}`;
     const base = formatResolveTrackedChangesPreview(parsed);
+    if (
+      targetLock?.meta?.kind === 'tracked_changes' &&
+      typeof targetLock.meta.matchedCount === 'number'
+    ) {
+      return `${base}（预计影响 ${targetLock.meta.matchedCount} 条修订）`;
+    }
     if (!supportsWordApi('1.6') || typeof Word === 'undefined' || !Word?.run) {
       return base;
     }
     try {
-      const matchCount = await Word.run(async (context) => {
-        const body = context.document.body;
-        let scope: Word.Body | Word.Paragraph = body;
-        if (parsed.paragraphIndex !== undefined) {
-          const paras = body.paragraphs;
-          paras.load('items');
-          await context.sync();
-          const targetPara = paras.items[parsed.paragraphIndex];
-          if (!targetPara) return null;
-          scope = targetPara;
-        }
-        const changes = scope.getTrackedChanges();
-        changes.load('items/text,items/type');
-        await context.sync();
-        if (!parsed.containsText) {
-          return changes.items.length;
-        }
-        let matched = 0;
-        for (const tc of changes.items) {
-          if (tc.text && tc.text.includes(parsed.containsText)) {
-            matched += 1;
-          }
-        }
-        return matched;
-      });
-      if (typeof matchCount === 'number') {
-        return `${base}（预计影响 ${matchCount} 条修订）`;
-      }
+      const snapshot = await Word.run((context) =>
+        this.collectMatchingTrackedChanges(context, parsed),
+      );
+      return `${base}（预计影响 ${snapshot.matched.length} 条修订）`;
     } catch {
       // Fall back to base preview if Word is transiently busy or mocked minimally
     }
@@ -4177,71 +4365,19 @@ export class WordHostAdapter implements HostAdapter {
         error: parsed.error,
       };
     }
-    const { action, containsText, paragraphIndex } = parsed;
+    const { action, paragraphIndex } = parsed;
 
     const count = await Word.run(async (context) => {
-      const body = context.document.body;
-      let scope: Word.Body | Word.Paragraph = body;
-      if (paragraphIndex !== undefined) {
-        if (!Number.isFinite(paragraphIndex) || paragraphIndex < 0) {
-          throw new Error('paragraphIndex 必须是 >= 0 的整数');
-        }
-        const paras = body.paragraphs;
-        paras.load('items');
-        await context.sync();
-        const targetPara = paras.items[paragraphIndex];
-        if (!targetPara) {
-          throw new Error(`段落索引 ${paragraphIndex} 越界（共 ${paras.items.length} 段）`);
-        }
-        scope = targetPara;
-      }
-
-      const changes = scope.getTrackedChanges();
-      changes.load('items/text,items/type');
-      await context.sync();
-
-      // If filtering by containsText, recover empty Deleted TrackedChange.text via OOXML (#5188)
-      const resolvedTexts = new Map<number, string>();
-      if (containsText) {
-        const emptyDelIndices: number[] = [];
-        changes.items.forEach((tc, idx) => {
-          if (!tc.text && String(tc.type) === 'Deleted') {
-            emptyDelIndices.push(idx);
-          }
-        });
-        for (let s = 0; s < emptyDelIndices.length; s += OOXML_REVISION_BATCH_SIZE) {
-          const chunk = emptyDelIndices.slice(s, s + OOXML_REVISION_BATCH_SIZE);
-          try {
-            const batch = chunk.map((idx) => ({
-              idx,
-              res: changes.items[idx]!.getRange().getOoxml(),
-            }));
-            await context.sync();
-            for (const { idx, res } of batch) {
-              const parsed = parseWordRangeOoxml(res.value || '');
-              if (parsed) {
-                resolvedTexts.set(idx, parsed.deletedText || parsed.originalText || parsed.currentText);
-              }
-            }
-          } catch {
-            // Best-effort recovery
-          }
-        }
-      }
-
-      let handled = 0;
-      changes.items.forEach((tc, idx) => {
-        const effectiveText = tc.text || resolvedTexts.get(idx) || '';
-        if (containsText && !effectiveText.includes(containsText)) return;
+      const { matched } = await this.collectMatchingTrackedChanges(context, parsed);
+      for (const item of matched) {
         if (action === 'accept') {
-          tc.accept();
+          item.tc.accept();
         } else {
-          tc.reject();
+          item.tc.reject();
         }
-        handled++;
-      });
+      }
       await context.sync();
-      return handled;
+      return matched.length;
     });
 
     const scopeLabel = paragraphIndex !== undefined ? `第 ${paragraphIndex + 1} 段内 ` : '';

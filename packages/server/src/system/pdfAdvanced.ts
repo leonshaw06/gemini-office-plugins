@@ -10,7 +10,9 @@ import {
 } from './pdfBackupStore.js';
 import {
   addPdfAnnotations,
+  checkExpectedPdfVersion,
   getCurrentPdfAuthorName,
+  getPdfFileVersion,
   resolveActiveOrExplicitPdfPath,
   runPdfWorker,
   validatePdfFilePath,
@@ -114,7 +116,7 @@ export function listPdfOps(): string[] {
 export async function runPdfOp(
   opName: string,
   rawArgs: Record<string, unknown> | undefined,
-  opts?: { providerId?: string; model?: string },
+  opts?: { providerId?: string; model?: string; expectedDocVersion?: string },
 ): Promise<Record<string, unknown>> {
   const name = String(opName || '').trim();
   const def = PDF_OPS.get(name);
@@ -140,6 +142,10 @@ export async function runPdfOp(
   if (def.mutates(args)) {
     let snapshotId: string | undefined;
     const res = await withAcrobatReloadLock(resolved.filePath, async () => {
+      const verCheck = checkExpectedPdfVersion(resolved.filePath, opts?.expectedDocVersion);
+      if (!verCheck.ok) {
+        return { ok: false, versionMismatch: true, error: verCheck.error };
+      }
       const snap = createPdfBackupSnapshot(resolved.filePath, `${def.label(args)}前备份`);
       snapshotId = snap.snapshotId;
       try {
@@ -174,6 +180,7 @@ export async function runPdfOp(
       ...res,
       snapshotId,
       filePath: resolved.filePath,
+      docVersion: getPdfFileVersion(resolved.filePath),
     };
   }
 
@@ -280,19 +287,58 @@ registerPdfOp('ocr', {
       const language = typeof args.language === 'string' ? args.language : 'auto';
       const ocrRes = await ocrImagesWindows(files, language);
       if (!ocrRes.ok) {
-        return { ok: false, error: ocrRes.error || 'Windows OCR 失败' };
+        return {
+          ok: false,
+          textLayerWritten: false,
+          error: ocrRes.error || 'Windows OCR 失败',
+          failedPages: rendered.map((r) => ({
+            page: r.page,
+            error: ocrRes.error || 'Windows OCR 失败',
+          })),
+        };
       }
 
       const byFile = new Map((ocrRes.pages || []).map((p) => [path.resolve(p.file).toLowerCase(), p]));
-      const applyItems = rendered.map((r) => {
+      const applyItems: Array<{
+        page: number;
+        zoom: number;
+        rotation: number;
+        lines: Array<{ text: string; x: number; y: number; w: number; h: number }>;
+      }> = [];
+      const failedOcrPages: Array<{ page: number; error: string; errorCode?: string }> = [];
+
+      for (const r of rendered) {
         const hit = byFile.get(path.resolve(r.file).toLowerCase());
-        return {
+        if (!hit) {
+          failedOcrPages.push({ page: r.page, error: 'OCR 未返回该页识别结果' });
+          continue;
+        }
+        if (hit.error) {
+          failedOcrPages.push({
+            page: r.page,
+            error: hit.error,
+            ...(hit.errorCode ? { errorCode: hit.errorCode } : {}),
+          });
+          continue;
+        }
+        applyItems.push({
           page: r.page,
           zoom: r.zoom,
           rotation: r.rotation,
-          lines: hit?.lines || [],
+          lines: hit.lines || [],
+        });
+      }
+
+      if (applyItems.length === 0 && failedOcrPages.length > 0) {
+        const firstErr = failedOcrPages[0]!;
+        return {
+          ok: false,
+          textLayerWritten: false,
+          error: `OCR 全部 ${failedOcrPages.length} 页识别失败：第 ${firstErr.page} 页 ${firstErr.error}${firstErr.errorCode ? ` (${firstErr.errorCode})` : ''}`,
+          failedPages: failedOcrPages,
+          skippedPages: renderRes.skippedPages || [],
         };
-      });
+      }
 
       const applied = await runPdfWorker<Record<string, unknown>>(
         {
@@ -308,6 +354,16 @@ registerPdfOp('ocr', {
         ...applied,
         language: ocrRes.language,
         skippedPages: renderRes.skippedPages || [],
+        ...(failedOcrPages.length > 0
+          ? {
+              partialFailure: true,
+              failedPages: failedOcrPages,
+              warning: `部分页面 OCR 失败（第 ${failedOcrPages.map((f) => f.page).join(', ')} 页）：${failedOcrPages
+                .map((f) => `第${f.page}页 ${f.error}`)
+                .slice(0, 3)
+                .join('；')}`,
+            }
+          : {}),
       };
     } finally {
       try {
@@ -661,11 +717,18 @@ function parseJsonArrayLoose(raw: string): Array<{ id: string; text: string }> |
     if (!Array.isArray(parsed)) return null;
     const out: Array<{ id: string; text: string }> = [];
     for (const item of parsed) {
-      if (item && typeof item === 'object' && 'id' in item && 'text' in item) {
-        out.push({
-          id: String((item as { id: unknown }).id),
-          text: String((item as { text: unknown }).text),
-        });
+      if (
+        item &&
+        typeof item === 'object' &&
+        !Array.isArray(item) &&
+        typeof (item as Record<string, unknown>).id === 'string' &&
+        typeof (item as Record<string, unknown>).text === 'string'
+      ) {
+        const id = ((item as Record<string, unknown>).id as string).trim();
+        const text = (item as Record<string, unknown>).text as string;
+        if (id && text.trim().length > 0) {
+          out.push({ id, text });
+        }
       }
     }
     return out;
@@ -745,11 +808,13 @@ registerPdfOp('translate', {
 
     await mapWithConcurrency(batches, 4, async (batch) => {
       const expectedById = new Map(batch.map((b) => [b.id, b]));
-      const inputJson = JSON.stringify(batch.map((b) => ({ id: b.id, text: b.text })));
-      let validById = new Map<string, string>();
+      const validById = new Map<string, string>();
       let lastError = '';
 
       for (let attempt = 0; attempt < 2; attempt++) {
+        const missingBatch = batch.filter((b) => !validById.has(b.id));
+        if (missingBatch.length === 0) break;
+        const inputJson = JSON.stringify(missingBatch.map((b) => ({ id: b.id, text: b.text })));
         usageRequests += 1;
         try {
           const outRes = await completeTextWithUsage({
@@ -765,23 +830,27 @@ registerPdfOp('translate', {
           }
           const parsed = parseJsonArrayLoose(outRes.text);
           if (parsed && parsed.length > 0) {
-            const matched = new Map<string, string>();
+            let newlyAccepted = 0;
             for (const item of parsed) {
-              if (expectedById.has(item.id) && item.text.trim().length > 0) {
-                matched.set(item.id, item.text);
+              if (
+                expectedById.has(item.id) &&
+                !validById.has(item.id) &&
+                item.text.trim().length > 0
+              ) {
+                validById.set(item.id, item.text);
+                newlyAccepted += 1;
               }
             }
-            if (matched.size > 0) {
-              validById = matched;
-              if (matched.size === batch.length) {
-                break;
-              }
-              lastError = `模型返回译文缺失 ${batch.length - matched.size} 个文本块`;
+            if (validById.size === batch.length) {
+              break;
+            }
+            if (newlyAccepted > 0) {
+              lastError = `模型返回译文缺失 ${batch.length - validById.size} 个文本块`;
             } else {
-              lastError = '模型返回 JSON 中无匹配的有效文本块 ID';
+              lastError = '模型返回 JSON 中无匹配的有效文本块（非空字符串）';
             }
           } else {
-            lastError = '模型未返回有效的翻译 JSON 数组';
+            lastError = '模型未返回有效的翻译 JSON 数组（含非空字符串 text）';
           }
         } catch (err) {
           lastError = err instanceof Error ? err.message : String(err);
@@ -840,6 +909,7 @@ registerPdfOp('translate', {
         filePath,
         outputPath,
         mode,
+        pages,
         blocks,
         translations,
       },

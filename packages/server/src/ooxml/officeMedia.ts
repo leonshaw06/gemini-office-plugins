@@ -7,6 +7,55 @@ function asArray<T>(val: T | T[] | undefined | null): T[] {
   return Array.isArray(val) ? val : [val];
 }
 
+function getChildByLocalName(
+  obj: Record<string, unknown> | undefined,
+  localName: string,
+): Record<string, unknown> | undefined {
+  if (!obj) return undefined;
+  const direct = obj[localName];
+  if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
+    return direct as Record<string, unknown>;
+  }
+  const suffix = `:${localName}`;
+  for (const [key, value] of Object.entries(obj)) {
+    if (!key.startsWith('@_') && key.endsWith(suffix) && value && typeof value === 'object' && !Array.isArray(value)) {
+      return value as Record<string, unknown>;
+    }
+  }
+  return undefined;
+}
+
+function getChildrenByLocalName(
+  obj: Record<string, unknown> | undefined,
+  localName: string,
+): Record<string, unknown>[] {
+  if (!obj) return [];
+  const out: Record<string, unknown>[] = [];
+  const suffix = `:${localName}`;
+  for (const [key, value] of Object.entries(obj)) {
+    if (key.startsWith('@_')) continue;
+    if (key === localName || key.endsWith(suffix)) {
+      for (const item of asArray(value as Record<string, unknown> | Record<string, unknown>[] | undefined)) {
+        if (item && typeof item === 'object') out.push(item);
+      }
+    }
+  }
+  return out;
+}
+
+function getRelAttr(obj: Record<string, unknown> | undefined, localName: 'id' | 'embed'): string {
+  if (!obj) return '';
+  const direct = obj[`@_r:${localName}`];
+  if (typeof direct === 'string' && direct) return direct;
+  const suffix = `:${localName}`;
+  for (const [key, value] of Object.entries(obj)) {
+    if (key.startsWith('@_') && key.endsWith(suffix) && typeof value === 'string' && value) {
+      return value;
+    }
+  }
+  return '';
+}
+
 function resolveZipPath(baseDir: string, target: string): string {
   const cleaned = target.replace(/\\/g, '/').trim();
   if (cleaned.startsWith('/')) {
@@ -52,7 +101,7 @@ function parseRels(parser: XMLParser, xmlText: string): Map<string, string> {
 }
 
 function parseCrop(blipFill: Record<string, unknown> | undefined): ExtractedShapeImage['crop'] {
-  const rect = blipFill?.['a:srcRect'] as Record<string, unknown> | undefined;
+  const rect = getChildByLocalName(blipFill, 'srcRect');
   if (!rect) return undefined;
   const toFrac = (v: unknown) => {
     const n = Number(v);
@@ -80,12 +129,10 @@ function findBlipDeep(
     return null;
   }
   const obj = node as Record<string, unknown>;
-  const blipFill = (obj['pic:blipFill'] ||
-    obj['a:blipFill'] ||
-    obj['p:blipFill']) as Record<string, unknown> | undefined;
-  if (blipFill && typeof blipFill === 'object') {
-    const blip = blipFill['a:blip'] as Record<string, unknown> | undefined;
-    const embedId = typeof blip?.['@_r:embed'] === 'string' ? blip['@_r:embed'] : '';
+  const blipFill = getChildByLocalName(obj, 'blipFill');
+  if (blipFill) {
+    const blip = getChildByLocalName(blipFill, 'blip');
+    const embedId = getRelAttr(blip, 'embed');
     if (embedId) {
       return { embedId, crop: parseCrop(blipFill) };
     }
@@ -205,39 +252,50 @@ function collectExcelDrawingBlips(node: unknown, out: ExcelBlipCandidate[]): voi
   }
   const obj = node as Record<string, unknown>;
 
-  for (const pic of asArray(obj['xdr:pic'] as Record<string, unknown> | Record<string, unknown>[] | undefined)) {
-    const nv = pic['xdr:nvPicPr'] as Record<string, unknown> | undefined;
-    const cNvPr = nv?.['xdr:cNvPr'] as Record<string, unknown> | undefined;
+  for (const pic of getChildrenByLocalName(obj, 'pic')) {
+    const nv = getChildByLocalName(pic, 'nvPicPr');
+    const cNvPr = getChildByLocalName(nv, 'cNvPr');
     const id = cNvPr?.['@_id'] !== undefined ? String(cNvPr['@_id']) : '';
     const name = typeof cNvPr?.['@_name'] === 'string' ? cNvPr['@_name'] : '';
-    const blipFill = pic['xdr:blipFill'] as Record<string, unknown> | undefined;
-    const blip = blipFill?.['a:blip'] as Record<string, unknown> | undefined;
-    const embedId = typeof blip?.['@_r:embed'] === 'string' ? blip['@_r:embed'] : '';
+    const blipFill = getChildByLocalName(pic, 'blipFill');
+    const blip = getChildByLocalName(blipFill, 'blip');
+    const embedId = getRelAttr(blip, 'embed');
     if (embedId) {
       out.push({ id, name, embedId, crop: parseCrop(blipFill) });
     }
   }
 
-  for (const sp of asArray(obj['xdr:sp'] as Record<string, unknown> | Record<string, unknown>[] | undefined)) {
-    const nv = sp['xdr:nvSpPr'] as Record<string, unknown> | undefined;
-    const cNvPr = nv?.['xdr:cNvPr'] as Record<string, unknown> | undefined;
+  for (const sp of getChildrenByLocalName(obj, 'sp')) {
+    const nv = getChildByLocalName(sp, 'nvSpPr');
+    const cNvPr = getChildByLocalName(nv, 'cNvPr');
     const id = cNvPr?.['@_id'] !== undefined ? String(cNvPr['@_id']) : '';
     const name = typeof cNvPr?.['@_name'] === 'string' ? cNvPr['@_name'] : '';
-    const spPr = sp['xdr:spPr'] as Record<string, unknown> | undefined;
-    const blipFill = spPr?.['a:blipFill'] as Record<string, unknown> | undefined;
-    const blip = blipFill?.['a:blip'] as Record<string, unknown> | undefined;
-    const embedId = typeof blip?.['@_r:embed'] === 'string' ? blip['@_r:embed'] : '';
+    const spPr = getChildByLocalName(sp, 'spPr');
+    const blipFill = getChildByLocalName(spPr, 'blipFill');
+    const blip = getChildByLocalName(blipFill, 'blip');
+    const embedId = getRelAttr(blip, 'embed');
     if (embedId) {
       out.push({ id, name, embedId, crop: parseCrop(blipFill) });
     }
   }
 
-  for (const grp of asArray(obj['xdr:grpSp'] as Record<string, unknown> | Record<string, unknown>[] | undefined)) {
+  for (const grp of getChildrenByLocalName(obj, 'grpSp')) {
     collectExcelDrawingBlips(grp, out);
   }
-  for (const anchorKey of ['xdr:twoCellAnchor', 'xdr:oneCellAnchor', 'xdr:absoluteAnchor'] as const) {
-    for (const anchor of asArray(obj[anchorKey] as Record<string, unknown> | Record<string, unknown>[] | undefined)) {
+  for (const anchorLocal of ['twoCellAnchor', 'oneCellAnchor', 'absoluteAnchor'] as const) {
+    for (const anchor of getChildrenByLocalName(obj, anchorLocal)) {
       collectExcelDrawingBlips(anchor, out);
+    }
+  }
+  for (const alt of getChildrenByLocalName(obj, 'AlternateContent')) {
+    const before = out.length;
+    for (const choice of getChildrenByLocalName(alt, 'Choice')) {
+      collectExcelDrawingBlips(choice, out);
+    }
+    if (out.length === before) {
+      for (const fallback of getChildrenByLocalName(alt, 'Fallback')) {
+        collectExcelDrawingBlips(fallback, out);
+      }
     }
   }
 }
@@ -258,11 +316,9 @@ export async function extractExcelShapeImageFromXlsx(
 
   const wbDoc = parser.parse(await wbFile.async('string')) as Record<string, unknown>;
   const wbRels = parseRels(parser, await wbRelsFile.async('string'));
-  const wbRoot = wbDoc['workbook'] as Record<string, unknown> | undefined;
-  const sheetsRoot = wbRoot?.['sheets'] as Record<string, unknown> | undefined;
-  const sheets = asArray(
-    sheetsRoot?.['sheet'] as Record<string, unknown> | Record<string, unknown>[] | undefined,
-  );
+  const wbRoot = getChildByLocalName(wbDoc, 'workbook');
+  const sheetsRoot = getChildByLocalName(wbRoot, 'sheets');
+  const sheets = getChildrenByLocalName(sheetsRoot, 'sheet');
   if (sheets.length === 0) return null;
 
   const targetSheets = req.sheetName
@@ -274,7 +330,7 @@ export async function extractExcelShapeImageFromXlsx(
   const wantName = req.shapeName ? String(req.shapeName).trim() : '';
 
   for (const s of sheetsToCheck) {
-    const rId = typeof s['@_r:id'] === 'string' ? s['@_r:id'] : '';
+    const rId = getRelAttr(s, 'id');
     const relTarget = rId ? wbRels.get(rId) : undefined;
     if (!relTarget) continue;
     const sheetPath = resolveZipPath('xl', relTarget);
@@ -288,42 +344,44 @@ export async function extractExcelShapeImageFromXlsx(
     const sheetRels = parseRels(parser, await sheetRelsFile.async('string'));
 
     const sheetDoc = parser.parse(await sheetFile.async('string')) as Record<string, unknown>;
-    const ws = sheetDoc['worksheet'] as Record<string, unknown> | undefined;
-    const drawingNode = ws?.['drawing'] as Record<string, unknown> | undefined;
-    const drawRid = typeof drawingNode?.['@_r:id'] === 'string' ? drawingNode['@_r:id'] : '';
-    const drawTarget = drawRid ? sheetRels.get(drawRid) : undefined;
-    if (!drawTarget) continue;
+    const ws = getChildByLocalName(sheetDoc, 'worksheet');
+    const drawingNodes = getChildrenByLocalName(ws, 'drawing');
+    for (const drawingNode of drawingNodes) {
+      const drawRid = getRelAttr(drawingNode, 'id');
+      const drawTarget = drawRid ? sheetRels.get(drawRid) : undefined;
+      if (!drawTarget) continue;
 
-    const drawingPath = resolveZipPath(sheetDir, drawTarget);
-    const drawingFile = zip.file(drawingPath);
-    const drawDir = drawingPath.slice(0, drawingPath.lastIndexOf('/'));
-    const drawBase = drawingPath.slice(drawingPath.lastIndexOf('/') + 1);
-    const drawRelsFile = zip.file(`${drawDir}/_rels/${drawBase}.rels`);
-    if (!drawingFile || !drawRelsFile) continue;
+      const drawingPath = resolveZipPath(sheetDir, drawTarget);
+      const drawingFile = zip.file(drawingPath);
+      const drawDir = drawingPath.slice(0, drawingPath.lastIndexOf('/'));
+      const drawBase = drawingPath.slice(drawingPath.lastIndexOf('/') + 1);
+      const drawRelsFile = zip.file(`${drawDir}/_rels/${drawBase}.rels`);
+      if (!drawingFile || !drawRelsFile) continue;
 
-    const drawRels = parseRels(parser, await drawRelsFile.async('string'));
-    const drawDoc = parser.parse(await drawingFile.async('string')) as Record<string, unknown>;
-    const wsDr = drawDoc['xdr:wsDr'] as Record<string, unknown> | undefined;
-    const candidates: ExcelBlipCandidate[] = [];
-    collectExcelDrawingBlips(wsDr, candidates);
+      const drawRels = parseRels(parser, await drawRelsFile.async('string'));
+      const drawDoc = parser.parse(await drawingFile.async('string')) as Record<string, unknown>;
+      const wsDr = getChildByLocalName(drawDoc, 'wsDr');
+      const candidates: ExcelBlipCandidate[] = [];
+      collectExcelDrawingBlips(wsDr, candidates);
 
-    const matched =
-      (wantId ? candidates.find((c) => c.id === wantId) : undefined) ||
-      (wantName ? candidates.find((c) => c.name.trim() === wantName) : undefined);
-    if (!matched) continue;
+      const matched =
+        (wantId ? candidates.find((c) => c.id === wantId) : undefined) ||
+        (wantName ? candidates.find((c) => c.name.trim() === wantName) : undefined);
+      if (!matched) continue;
 
-    const mediaTarget = drawRels.get(matched.embedId);
-    if (!mediaTarget) continue;
-    const mediaPath = resolveZipPath(drawDir, mediaTarget);
-    const mediaFile = zip.file(mediaPath);
-    if (!mediaFile) continue;
+      const mediaTarget = drawRels.get(matched.embedId);
+      if (!mediaTarget) continue;
+      const mediaPath = resolveZipPath(drawDir, mediaTarget);
+      const mediaFile = zip.file(mediaPath);
+      if (!mediaFile) continue;
 
-    return {
-      mimeType: mimeFromExt(mediaPath),
-      dataBase64: await mediaFile.async('base64'),
-      fileName: mediaPath.split('/').pop() || 'excel-image.png',
-      crop: matched.crop,
-    };
+      return {
+        mimeType: mimeFromExt(mediaPath),
+        dataBase64: await mediaFile.async('base64'),
+        fileName: mediaPath.split('/').pop() || 'excel-image.png',
+        crop: matched.crop,
+      };
+    }
   }
 
   return null;

@@ -167,6 +167,8 @@ export async function saveConversation(
     model?: string;
     title?: string;
     messages: UIMessage[];
+    baseVersion?: number;
+    patchMessageId?: string;
   },
 ): Promise<ConversationRecord> {
   const res = await fetch(`/api/conversations/${encodeURIComponent(id)}`, {
@@ -1224,6 +1226,7 @@ export const readPdfAnnotationsApi = (payload: {
 export const addPdfAnnotationsApi = (payload: {
   filePath?: string;
   annotations: PdfAnnotationInput[];
+  expectedDocVersion?: string;
 }): Promise<
   Record<string, unknown> & {
     ok?: boolean;
@@ -1233,6 +1236,7 @@ export const addPdfAnnotationsApi = (payload: {
     addedCount?: number;
     snapshotId?: string;
     filePath?: string;
+    docVersion?: string;
     warning?: string;
     error?: string;
   }
@@ -1243,11 +1247,13 @@ export const deletePdfAnnotationsApi = (payload: {
   annotIds?: string[];
   page?: number;
   author?: string;
+  expectedDocVersion?: string;
 }) => postPdfJson('/api/pdf/annotations/delete', payload);
 
 export const editPdfBodyTextApi = (payload: {
   filePath?: string;
   edits: PdfBodyTextEditInput[];
+  expectedDocVersion?: string;
 }) => postPdfJson('/api/pdf/edit-body-text', payload);
 
 export const renderPdfPageApi = (payload: {
@@ -1271,6 +1277,7 @@ export const insertPdfImageApi = (payload: {
   imageBase64: string;
   mimeType?: string;
   rect?: [number, number, number, number];
+  expectedDocVersion?: string;
 }) => postPdfJson('/api/pdf/insert-image', payload);
 
 export type PdfManagePagesAction =
@@ -1300,18 +1307,20 @@ export const managePdfPagesApi = (payload: {
   outputDir?: string;
   margins?: { top?: number; right?: number; bottom?: number; left?: number };
   labels?: Array<{ startpage: number; prefix?: string; style?: string; firstpagenum?: number }>;
+  expectedDocVersion?: string;
 }) => postPdfJson('/api/pdf/manage-pages', payload);
 
 export const runPdfOpApi = (
   op: string,
   args: Record<string, unknown>,
-  opts?: { providerId?: string; model?: string },
+  opts?: { providerId?: string; model?: string; expectedDocVersion?: string },
 ): Promise<Record<string, unknown>> =>
   postPdfJson('/api/pdf/op', {
     op,
     args,
     providerId: opts?.providerId,
     model: opts?.model,
+    expectedDocVersion: opts?.expectedDocVersion,
   });
 
 export const unlockPdfApi = async (payload: {
@@ -1375,12 +1384,14 @@ export const listPdfSnapshotsApi = async (
 export async function undoPdfAnnotationsApi(payload: {
   snapshotId: string;
   annotIds: string[];
+  filePath?: string;
 }): Promise<{
   ok: boolean;
   live?: boolean;
   reloaded?: boolean;
   removedCount?: number;
   saved?: boolean;
+  backupSnapshotId?: string;
   error?: string;
 }> {
   const res = await fetch('/api/pdf/annotations/undo', {
@@ -1394,6 +1405,7 @@ export async function undoPdfAnnotationsApi(payload: {
     reloaded?: boolean;
     removedCount?: number;
     saved?: boolean;
+    backupSnapshotId?: string;
     error?: string;
   };
 }
@@ -1401,6 +1413,7 @@ export async function undoPdfAnnotationsApi(payload: {
 export async function restorePdfSnapshotApi(
   snapshotId: string,
   backupCurrent = false,
+  expectedFilePath?: string,
 ): Promise<{
   ok: boolean;
   backupSnapshotId?: string;
@@ -1413,7 +1426,7 @@ export async function restorePdfSnapshotApi(
   const res = await fetch('/api/pdf/restore-snapshot', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ snapshotId, backupCurrent }),
+    body: JSON.stringify({ snapshotId, backupCurrent, expectedFilePath }),
   });
   return (await res.json()) as {
     ok: boolean;

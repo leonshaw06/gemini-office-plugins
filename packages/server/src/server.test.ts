@@ -992,6 +992,35 @@ test('POST /api/office/extract-visual-image extracts images from DOCX and XLSX p
   assert.equal(xlPic.image?.dataBase64, png1x1);
   assert.equal(xlPic.image?.crop?.top, 0.1);
   assert.equal(xlPic.image?.crop?.bottom, 0.1);
+
+  // Also verify default-namespace spreadsheetDrawing XML (as produced by openpyxl / LibreOffice)
+  xlsx.file(
+    'xl/drawings/drawing1.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<wsDr xmlns="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing">
+  <oneCellAnchor>
+    <pic>
+      <nvPicPr><cNvPr id="1" name="Image 1"/><cNvPicPr/></nvPicPr>
+      <blipFill><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="rIdXlImg"/></blipFill>
+    </pic>
+  </oneCellAnchor>
+</wsDr>`,
+  );
+  const base64OpenpyxlXlsx = await xlsx.generateAsync({ type: 'base64' });
+  const xlDefaultNsPic = (await (
+    await app.request('/api/office/extract-visual-image', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        host: 'excel',
+        base64File: base64OpenpyxlXlsx,
+        sheetName: 'Sheet1',
+        shapeName: 'Image 1',
+      }),
+    })
+  ).json()) as { ok: boolean; image: { dataBase64: string } | null };
+  assert.equal(xlDefaultNsPic.ok, true);
+  assert.equal(xlDefaultNsPic.image?.dataBase64, png1x1);
 });
 
 test('POST /api/office COM routes enforce same-origin and validate host/crop parameters', async () => {

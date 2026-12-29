@@ -941,11 +941,53 @@ def cmd_translate_apply(req: Dict[str, Any]) -> Dict[str, Any]:
 
         page_map: Dict[int, int] = {}
         if mode == "bilingual":
-            target_pages = sorted(blocks_by_page.keys())
+            raw_req_pages = req.get("pages")
+            if isinstance(raw_req_pages, list) and len(raw_req_pages) > 0:
+                target_pages: List[int] = []
+                seen_p = set()
+                for p in raw_req_pages:
+                    if isinstance(p, int) and not isinstance(p, bool) and 1 <= p <= total and p not in seen_p:
+                        seen_p.add(p)
+                        target_pages.append(p)
+            else:
+                all_block_pages = {
+                    int(blk.get("page") or 0)
+                    for blk in blocks
+                    if isinstance(blk, dict) and 1 <= int(blk.get("page") or 0) <= total
+                }
+                target_pages = sorted(all_block_pages | set(blocks_by_page.keys()))
+
             for pno1 in target_pages:
+                # Always keep the original page in order
                 out_doc.insert_pdf(src_doc, from_page=pno1 - 1, to_page=pno1 - 1)
-                out_doc.insert_pdf(src_doc, from_page=pno1 - 1, to_page=pno1 - 1)
-                page_map[pno1] = len(out_doc) - 1
+                if pno1 in blocks_by_page:
+                    out_doc.insert_pdf(src_doc, from_page=pno1 - 1, to_page=pno1 - 1)
+                    page_map[pno1] = len(out_doc) - 1
+                elif pno1 in untranslated_pages_set:
+                    # Preserve alignment with an explicit pending-translation placeholder page
+                    orig_rect = src_doc[pno1 - 1].rect
+                    placeholder = out_doc.new_page(width=orig_rect.width, height=orig_rect.height)
+                    notice = f"[第 {pno1} 页待补译 / Translation Pending - Page {pno1}]"
+                    notice_box = fitz.Rect(
+                        36.0,
+                        max(36.0, orig_rect.height * 0.4),
+                        max(120.0, orig_rect.width - 36.0),
+                        max(96.0, orig_rect.height * 0.6),
+                    )
+                    font_path, _ = pick_font_file(notice)
+                    insert_htmlbox_with_font(
+                        placeholder,
+                        notice_box,
+                        notice,
+                        font_path=font_path,
+                        font_size=13.0,
+                        color_rgb=(0.65, 0.15, 0.15),
+                        align="center",
+                        line_height=1.4,
+                    )
+                else:
+                    # Pure image / blank / formula page with no translatable text blocks: keep paired copy
+                    out_doc.insert_pdf(src_doc, from_page=pno1 - 1, to_page=pno1 - 1)
         else:
             out_doc.insert_pdf(src_doc)
             for pno1 in range(1, total + 1):

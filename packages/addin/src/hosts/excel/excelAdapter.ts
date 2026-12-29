@@ -25,7 +25,9 @@ import {
   subscribeOfficeSelectionChanged,
   type HostAdapter,
   type HostContextSnapshot,
+  type HostTargetLock,
   type SelectionQuote,
+  type ToolExecutionContext,
   type UndoCapability,
 } from '../../core/hostAdapter';
 
@@ -100,19 +102,85 @@ function formatMatrixAsMarkdown(values: unknown[][], maxRows = 30, maxCols = 15)
   ].join('\n');
 }
 
-function parseSheetAndRange(address: string): { sheetName?: string; rangeAddress: string } {
-  const bangIdx = address.lastIndexOf('!');
-  if (bangIdx < 0) {
-    return { rangeAddress: address.trim() };
+const EXCEL_MAX_ROW = 1_048_576;
+const EXCEL_MAX_COL = 16_384; // XFD
+
+function letterToColOneBased(letters: string): number {
+  let acc = 0;
+  for (const ch of letters.toUpperCase()) {
+    acc = acc * 26 + (ch.charCodeAt(0) - 64);
   }
-  let sheetPart = address.slice(0, bangIdx).trim();
-  if (sheetPart.startsWith("'") && sheetPart.endsWith("'")) {
+  return acc;
+}
+
+function parseA1CellCoords(cellToken: string): { col: number; row: number } | null {
+  const m = /^\$?([A-Za-z]{1,3})\$?([1-9][0-9]*)$/.exec(cellToken.trim());
+  if (!m) return null;
+  const col = letterToColOneBased(m[1]!);
+  const row = Number(m[2]!);
+  if (!Number.isSafeInteger(col) || col < 1 || col > EXCEL_MAX_COL) return null;
+  if (!Number.isSafeInteger(row) || row < 1 || row > EXCEL_MAX_ROW) return null;
+  return { col, row };
+}
+
+function normalizeExcelCellValue(val: unknown): string {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'number' || typeof val === 'boolean') return `${typeof val}:${String(val)}`;
+  return `string:${String(val)}`;
+}
+
+function matricesEqualForUndo(expected: unknown[][], actual: unknown[][]): {
+  equal: boolean;
+  mismatchDetail?: string;
+} {
+  if (!Array.isArray(actual) || actual.length !== expected.length) {
+    return { equal: false, mismatchDetail: '区域行数发生变化' };
+  }
+  for (let r = 0; r < expected.length; r += 1) {
+    const expRow = expected[r] || [];
+    const actRow = actual[r] || [];
+    if (!Array.isArray(actRow) || actRow.length !== expRow.length) {
+      return { equal: false, mismatchDetail: `第 ${r + 1} 行列数发生变化` };
+    }
+    for (let c = 0; c < expRow.length; c += 1) {
+      if (normalizeExcelCellValue(expRow[c]) !== normalizeExcelCellValue(actRow[c])) {
+        return {
+          equal: false,
+          mismatchDetail: `第 ${r + 1} 行第 ${c + 1} 列期望「${String(expRow[c] ?? '')}」，当前为「${String(actRow[c] ?? '')}」`,
+        };
+      }
+    }
+  }
+  return { equal: true };
+}
+
+function parseSheetAndRange(address: string): { sheetName?: string; rangeAddress: string } {
+  const trimmed = String(address || '').trim();
+  const bangIdx = trimmed.lastIndexOf('!');
+  if (bangIdx < 0) {
+    return { rangeAddress: trimmed };
+  }
+  let sheetPart = trimmed.slice(0, bangIdx).trim();
+  if (sheetPart.startsWith("'") && sheetPart.endsWith("'") && sheetPart.length >= 2) {
     sheetPart = sheetPart.slice(1, -1).replace(/''/g, "'");
   }
   return {
     sheetName: sheetPart || undefined,
-    rangeAddress: address.slice(bangIdx + 1).trim(),
+    rangeAddress: trimmed.slice(bangIdx + 1).trim(),
   };
+}
+
+function checkSheetNameConflict(
+  explicitSheetName: string | undefined,
+  address: string | undefined,
+): string | null {
+  const sheetArg = explicitSheetName?.trim();
+  if (!sheetArg || !address) return null;
+  const parsed = parseSheetAndRange(address);
+  if (parsed.sheetName && parsed.sheetName !== sheetArg) {
+    return `参数 sheetName（${sheetArg}）与地址中指定的工作表（${parsed.sheetName}）冲突，已阻止执行`;
+  }
+  return null;
 }
 
 function getWorksheet(context: Excel.RequestContext, sheetName?: string): Excel.Worksheet {
@@ -121,12 +189,35 @@ function getWorksheet(context: Excel.RequestContext, sheetName?: string): Excel.
     : context.workbook.worksheets.getActiveWorksheet();
 }
 
+async function resolveWorksheetForUndo(
+  context: Excel.RequestContext,
+  sheetId: string | undefined,
+  sheetName: string,
+): Promise<Excel.Worksheet> {
+  if (sheetId) {
+    const sheets = context.workbook.worksheets;
+    sheets.load('items/id,items/name');
+    await context.sync();
+    const byId = sheets.items.find((s) => typeof s.id === 'string' && s.id === sheetId);
+    if (byId) return byId;
+    throw new Error(`原工作表「${sheetName}」（ID: ${sheetId}）已被删除，无法自动回退`);
+  }
+  return context.workbook.worksheets.getItem(sheetName);
+}
+
+interface ExcelVisibilitySegment {
+  address: string;
+  hidden: boolean;
+}
+
 type ExcelUndoSnapshot = (
   | {
       kind?: 'range';
       sheetName: string;
+      sheetId?: string;
       address: string;
       previousFormulas: unknown[][];
+      writtenFormulas?: unknown[][];
       previousNumberFormat?: string[][];
       previousColumnWidths?: Array<{ colIndex: number; width: number }>;
       label: string;
@@ -134,9 +225,12 @@ type ExcelUndoSnapshot = (
   | {
       kind: 'visibility';
       sheetName: string;
+      sheetId?: string;
       address: string;
       target: 'row' | 'column';
-      previousHidden: boolean;
+      previousSegments: ExcelVisibilitySegment[];
+      appliedHidden: boolean;
+      mixedUnknown?: boolean;
       label: string;
     }
   | {
@@ -148,7 +242,13 @@ type ExcelUndoSnapshot = (
       previousCrop: PptComCropState;
       label: string;
     }
-) & { seq: number; docId?: string };
+  | {
+      kind: 'non-restorable';
+      opName: string;
+      label: string;
+      reason: string;
+    }
+) & { seq: number; docId?: string; turnId?: string; turnOrder?: number };
 
 const EXCEL_TOOLS: ToolDefinition[] = [
   {
@@ -627,21 +727,82 @@ export class ExcelHostAdapter implements HostAdapter {
   readonly displayName = 'Excel';
 
   private undoStack: ExcelUndoSnapshot[] = [];
+  private evictedMutations: Array<{
+    seq: number;
+    label: string;
+    turnId?: string;
+    turnOrder?: number;
+  }> = [];
   private nextMutationSeq = 0;
+  private turnSeqCounter = 0;
+  private turnOrderMap = new Map<string, number>();
+  private turnCheckpointMap = new Map<number, string>();
+  private callTurnMap = new Map<string, string>();
+  private writeQueue: Promise<unknown> = Promise.resolve();
+
+  private runSerializedWrite<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.writeQueue.then(fn, fn);
+    this.writeQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  beginTurn(turnId: string): number {
+    const startSeq = ++this.nextMutationSeq;
+    const order = ++this.turnSeqCounter;
+    this.turnOrderMap.set(turnId, order);
+    this.turnCheckpointMap.set(startSeq, turnId);
+    return startSeq;
+  }
+
+  bindCallToTurn(callId: string, turnId: string): void {
+    if (!callId || !turnId) return;
+    this.callTurnMap.set(callId, turnId);
+    if (this.callTurnMap.size > 200) {
+      const oldest = this.callTurnMap.keys().next().value;
+      if (oldest !== undefined) this.callTurnMap.delete(oldest);
+    }
+  }
+
+  private resolveCallTurnId(callId: string, execContext?: ToolExecutionContext): string | undefined {
+    const mapped = this.callTurnMap.get(callId);
+    if (mapped) this.callTurnMap.delete(callId);
+    return execContext?.turnId ?? mapped;
+  }
 
   private pushUndo(
     entry:
-      | Omit<Extract<ExcelUndoSnapshot, { kind?: 'range' }>, 'seq' | 'docId'>
-      | Omit<Extract<ExcelUndoSnapshot, { kind: 'visibility' }>, 'seq' | 'docId'>
-      | Omit<Extract<ExcelUndoSnapshot, { kind: 'crop-com' }>, 'seq' | 'docId'>,
+      | Omit<Extract<ExcelUndoSnapshot, { kind?: 'range' }>, 'seq' | 'docId' | 'turnId' | 'turnOrder'>
+      | Omit<Extract<ExcelUndoSnapshot, { kind: 'visibility' }>, 'seq' | 'docId' | 'turnId' | 'turnOrder'>
+      | Omit<Extract<ExcelUndoSnapshot, { kind: 'crop-com' }>, 'seq' | 'docId' | 'turnId' | 'turnOrder'>
+      | Omit<Extract<ExcelUndoSnapshot, { kind: 'non-restorable' }>, 'seq' | 'docId' | 'turnId' | 'turnOrder'>,
+    turnId?: string,
   ): number {
     const seq = ++this.nextMutationSeq;
+    const turnOrder = turnId ? this.turnOrderMap.get(turnId) : undefined;
     this.undoStack.push({
       ...entry,
       seq,
       docId: getOfficeDocumentFileName(),
+      ...(turnId ? { turnId } : {}),
+      ...(turnOrder !== undefined ? { turnOrder } : {}),
     } as ExcelUndoSnapshot);
-    if (this.undoStack.length > 20) this.undoStack.shift();
+    if (this.undoStack.length > 20) {
+      const evicted = this.undoStack.shift();
+      if (evicted) {
+        this.evictedMutations.push({
+          seq: evicted.seq,
+          label: evicted.label,
+          turnId: evicted.turnId,
+          turnOrder: evicted.turnOrder,
+        });
+        if (this.evictedMutations.length > 200) {
+          this.evictedMutations.shift();
+        }
+      }
+    }
     return seq;
   }
 
@@ -661,7 +822,15 @@ export class ExcelHostAdapter implements HostAdapter {
 
   getUndoState(): UndoCapability {
     const top = this.undoStack[this.undoStack.length - 1];
-    return top ? { canUndo: true, label: `回退 ${top.label}` } : { canUndo: false };
+    if (!top) return { canUndo: false };
+    if (top.kind === 'non-restorable') {
+      return {
+        canUndo: false,
+        blockedReason: top.reason,
+        label: `不可自动撤销：${top.label}`,
+      };
+    }
+    return { canUndo: true, label: `回退 ${top.label}` };
   }
 
   getUndoDepth(): number {
@@ -672,31 +841,124 @@ export class ExcelHostAdapter implements HostAdapter {
     return this.nextMutationSeq;
   }
 
-  getTurnUndoSummary(sinceSequence: number): {
+  private matchesTurnRollback(
+    item: { seq: number; turnId?: string; turnOrder?: number },
+    sinceSequence: number,
+    ownerTurnId?: string,
+    ownerOrder?: number,
+  ): boolean {
+    if (item.seq <= sinceSequence) return false;
+    if (ownerTurnId && ownerOrder !== undefined && item.turnOrder !== undefined) {
+      return item.turnOrder >= ownerOrder;
+    }
+    if (ownerTurnId && item.turnId) {
+      return item.turnId === ownerTurnId;
+    }
+    return true;
+  }
+
+  getTurnUndoSummary(
+    sinceSequence: number,
+    turnId?: string,
+  ): {
     count: number;
     restorableCount: number;
     nonRestorableLabels: string[];
   } {
-    const matching = this.undoStack.filter((item) => item.seq > sinceSequence);
+    const ownerTurnId = turnId || this.turnCheckpointMap.get(sinceSequence);
+    const ownerOrder = ownerTurnId ? this.turnOrderMap.get(ownerTurnId) : undefined;
+    const matching = this.undoStack.filter((item) =>
+      this.matchesTurnRollback(item, sinceSequence, ownerTurnId, ownerOrder),
+    );
+    const evicted = this.evictedMutations.filter((item) =>
+      this.matchesTurnRollback(item, sinceSequence, ownerTurnId, ownerOrder),
+    );
+    const nonRestorableInStack = matching
+      .filter((item) => item.kind === 'non-restorable')
+      .map((item) => item.label);
+    const evictedLabels = evicted.map((item) => `${item.label}（快照超出上限已淘汰）`);
     return {
-      count: matching.length,
-      restorableCount: matching.length,
-      nonRestorableLabels: [],
+      count: matching.length + evicted.length,
+      restorableCount: matching.length - nonRestorableInStack.length,
+      nonRestorableLabels: [...nonRestorableInStack, ...evictedLabels],
     };
   }
 
-  async undoSinceSequence(sinceSequence: number): Promise<{
+  async undoSinceSequence(
+    sinceSequence: number,
+    turnId?: string,
+  ): Promise<{
     ok: boolean;
     undoneCount: number;
     message: string;
     restoredItems?: string[];
     unrestoredItems?: string[];
   }> {
-    let targetDepth = this.undoStack.length;
-    while (targetDepth > 0 && this.undoStack[targetDepth - 1]!.seq > sinceSequence) {
-      targetDepth -= 1;
+    const ownerTurnId = turnId || this.turnCheckpointMap.get(sinceSequence);
+    const ownerOrder = ownerTurnId ? this.turnOrderMap.get(ownerTurnId) : undefined;
+
+    const targetSeqs = this.undoStack
+      .filter((item) => this.matchesTurnRollback(item, sinceSequence, ownerTurnId, ownerOrder))
+      .map((item) => item.seq);
+
+    const evictedInTurn = this.evictedMutations.filter((item) =>
+      this.matchesTurnRollback(item, sinceSequence, ownerTurnId, ownerOrder),
+    );
+
+    let undoneCount = 0;
+    const restoredItems: string[] = [];
+    const unrestoredItems: string[] = [];
+
+    for (let i = targetSeqs.length - 1; i >= 0; i -= 1) {
+      const targetSeq = targetSeqs[i]!;
+      const idx = this.undoStack.findIndex((item) => item.seq === targetSeq);
+      if (idx < 0) continue;
+      const snap = this.undoStack[idx]!;
+      if (snap.kind === 'non-restorable') {
+        this.undoStack.splice(idx, 1);
+        unrestoredItems.push(`${snap.label}（${snap.reason}）`);
+        continue;
+      }
+      const res = await this.undoEntryAtIndex(idx);
+      if (!res.ok) {
+        unrestoredItems.push(`${snap.label}（${res.message}）`);
+        return {
+          ok: false,
+          undoneCount,
+          restoredItems,
+          unrestoredItems,
+          message: `已回退 ${undoneCount} 步，后续回退失败（原快照已保留，可重试）：${res.message}`,
+        };
+      }
+      restoredItems.push(snap.label);
+      undoneCount += 1;
     }
-    return this.undoToDepth(targetDepth);
+
+    if (evictedInTurn.length > 0) {
+      for (const ev of evictedInTurn) {
+        unrestoredItems.push(`${ev.label}（快照超出 20 步上限已淘汰，未能完全恢复至本轮初始值）`);
+      }
+    }
+
+    if (unrestoredItems.length > 0) {
+      const restoredPart =
+        restoredItems.length > 0 ? `已回退 ${restoredItems.length} 步` : '已回退 0 步';
+      return {
+        ok: false,
+        undoneCount,
+        restoredItems,
+        unrestoredItems,
+        message: `回滚未完整恢复：${restoredPart}；以下 ${unrestoredItems.length} 项未能自动恢复：${unrestoredItems.slice(0, 5).join('；')}`,
+      };
+    }
+
+    return {
+      ok: true,
+      undoneCount,
+      restoredItems,
+      unrestoredItems: [],
+      message: undoneCount > 0 ? `已回滚本轮 ${undoneCount} 步修改` : '无可回滚记录',
+    };
   }
 
   async undoToDepth(
@@ -711,20 +973,36 @@ export class ExcelHostAdapter implements HostAdapter {
     const safeTarget = Math.max(0, Math.floor(targetDepth));
     let undoneCount = 0;
     const restoredItems: string[] = [];
+    const unrestoredItems: string[] = [];
     while (this.undoStack.length > safeTarget) {
-      const topLabel = this.undoStack[this.undoStack.length - 1]?.label || '修改';
-      const res = await this.undoLastMutation();
+      const top = this.undoStack[this.undoStack.length - 1]!;
+      if (top.kind === 'non-restorable') {
+        this.undoStack.pop();
+        unrestoredItems.push(`${top.label}（${top.reason}）`);
+        continue;
+      }
+      const res = await this.undoEntryAtIndex(this.undoStack.length - 1);
       if (!res.ok) {
+        unrestoredItems.push(`${top.label}（${res.message}）`);
         return {
           ok: false,
           undoneCount,
           restoredItems,
-          unrestoredItems: [topLabel],
+          unrestoredItems,
           message: `已回退 ${undoneCount} 步，后续回退失败（原快照已保留，可重试）：${res.message}`,
         };
       }
-      restoredItems.push(topLabel);
+      restoredItems.push(top.label);
       undoneCount += 1;
+    }
+    if (unrestoredItems.length > 0) {
+      return {
+        ok: false,
+        undoneCount,
+        restoredItems,
+        unrestoredItems,
+        message: `回滚未完整恢复：已回退 ${undoneCount} 步；不可自动恢复：${unrestoredItems.join('；')}`,
+      };
     }
     return {
       ok: true,
@@ -736,10 +1014,23 @@ export class ExcelHostAdapter implements HostAdapter {
   }
 
   async undoLastMutation(): Promise<{ ok: boolean; message: string }> {
-    // Peek first; only pop after restore and sync succeed so transient host-busy errors can be retried!
-    const snap = this.undoStack[this.undoStack.length - 1];
+    if (this.undoStack.length === 0) {
+      return { ok: false, message: '暂无可回退的 AI 写入记录' };
+    }
+    return this.undoEntryAtIndex(this.undoStack.length - 1);
+  }
+
+  private async undoEntryAtIndex(idx: number): Promise<{ ok: boolean; message: string }> {
+    // Peek first; only remove after restore and sync succeed so transient host-busy errors can be retried!
+    const snap = this.undoStack[idx];
     if (!snap) {
       return { ok: false, message: '暂无可回退的 AI 写入记录' };
+    }
+    if (snap.kind === 'non-restorable') {
+      return {
+        ok: false,
+        message: `无法自动撤销「${snap.label}」：${snap.reason}`,
+      };
     }
     if (snap.kind === 'crop-com') {
       const res = await cropOfficeImageComApi({
@@ -753,22 +1044,30 @@ export class ExcelHostAdapter implements HostAdapter {
       if (!res.ok) {
         return { ok: false, message: `回退裁剪失败：${res.error || 'COM 恢复失败'}` };
       }
-      this.undoStack.pop();
+      this.undoStack.splice(idx, 1);
       return { ok: true, message: `已回退 ${snap.label}` };
     }
     if (snap.kind === 'visibility') {
+      if (snap.mixedUnknown || snap.previousSegments.length === 0) {
+        return {
+          ok: false,
+          message: `无法自动撤销「${snap.label}」：原始区域包含混合隐藏状态且未能读取逐行原始值，请使用 Excel 原生 Ctrl+Z`,
+        };
+      }
       try {
         await Excel.run(async (context) => {
-          const ws = context.workbook.worksheets.getItem(snap.sheetName);
-          const range = ws.getRange(snap.address);
-          if (snap.target === 'row') {
-            range.rowHidden = snap.previousHidden;
-          } else {
-            range.columnHidden = snap.previousHidden;
+          const ws = await resolveWorksheetForUndo(context, snap.sheetId, snap.sheetName);
+          for (const seg of snap.previousSegments) {
+            const segRange = ws.getRange(seg.address);
+            if (snap.target === 'row') {
+              segRange.rowHidden = seg.hidden;
+            } else {
+              segRange.columnHidden = seg.hidden;
+            }
           }
           await context.sync();
         });
-        this.undoStack.pop();
+        this.undoStack.splice(idx, 1);
         return { ok: true, message: `已回退 ${snap.label}` };
       } catch (err) {
         return {
@@ -778,9 +1077,25 @@ export class ExcelHostAdapter implements HostAdapter {
       }
     }
     try {
-      await Excel.run(async (context) => {
-        const ws = context.workbook.worksheets.getItem(snap.sheetName);
+      const outcome = await Excel.run(async (context) => {
+        const ws = await resolveWorksheetForUndo(context, snap.sheetId, snap.sheetName);
+        ws.load('name');
         const range = ws.getRange(snap.address);
+
+        // Verify current cell values match what AI wrote before restoring (prevents overwriting manual edits or wrong renamed sheet!)
+        if (Array.isArray(snap.writtenFormulas) && snap.writtenFormulas.length > 0) {
+          range.load('formulas');
+          await context.sync();
+          const cmp = matricesEqualForUndo(snap.writtenFormulas, range.formulas);
+          if (!cmp.equal) {
+            return {
+              ok: false as const,
+              conflict: true,
+              message: `检测到撤销冲突：${ws.name}!${snap.address} 当前内容与 AI 写入结果不一致（${cmp.mismatchDetail || '可能已被手工修改或工作表已变更'}），已保留当前数据未覆盖。`,
+            };
+          }
+        }
+
         // Restore numberFormat BEFORE formulas so text-formatted cells keep exact string values
         if (Array.isArray(snap.previousNumberFormat) && snap.previousNumberFormat.length > 0) {
           range.numberFormat = snap.previousNumberFormat;
@@ -800,9 +1115,13 @@ export class ExcelHostAdapter implements HostAdapter {
           }
         }
         await context.sync();
+        return { ok: true as const, resolvedName: ws.name || snap.sheetName };
       });
-      this.undoStack.pop();
-      return { ok: true, message: `已回退 ${snap.sheetName}!${snap.address} 到修改前状态` };
+      if (!outcome.ok) {
+        return { ok: false, message: outcome.message };
+      }
+      this.undoStack.splice(idx, 1);
+      return { ok: true, message: `已回退 ${outcome.resolvedName}!${snap.address} 到修改前状态` };
     } catch (err) {
       return {
         ok: false,
@@ -1169,6 +1488,263 @@ export class ExcelHostAdapter implements HostAdapter {
     return EXCEL_TOOLS;
   }
 
+  validateToolCall(
+    call: ToolCallRequest,
+  ):
+    | { ok: true; normalizedCall?: ToolCallRequest; preview?: string }
+    | { ok: false; error: string } {
+    const a = call.args || {};
+
+    if (call.name === 'excel_write_range') {
+      const startCell = String(a.startCell ?? '').trim();
+      if (!startCell) {
+        return { ok: false, error: 'startCell 不能为空' };
+      }
+      const conflict = checkSheetNameConflict(
+        typeof a.sheetName === 'string' ? a.sheetName : undefined,
+        startCell,
+      );
+      if (conflict) return { ok: false, error: conflict };
+
+      const parsedStart = parseSheetAndRange(startCell);
+      const topLeft = parsedStart.rangeAddress.split(':')[0] || '';
+      const coords = parseA1CellCoords(topLeft);
+      if (!coords) {
+        return { ok: false, error: `无效的起始单元格地址「${startCell}」` };
+      }
+
+      const rawData = a.data;
+      if (!Array.isArray(rawData) || rawData.length === 0) {
+        return { ok: false, error: 'data 必须为非空二维数组' };
+      }
+      if (!Array.isArray(rawData[0]) || rawData[0].length === 0) {
+        return { ok: false, error: 'data 每行必须为非空数组' };
+      }
+      const expectedCols = rawData[0].length;
+      for (let i = 0; i < rawData.length; i += 1) {
+        const row = rawData[i];
+        if (!Array.isArray(row) || row.length !== expectedCols) {
+          return {
+            ok: false,
+            error: `data 必须为等宽矩形二维数组（第 1 行 ${expectedCols} 列，第 ${i + 1} 行 ${Array.isArray(row) ? row.length : 1} 列）；为防止补空覆盖相邻单元格已阻止写入，稀疏修改请分次指定单元格坐标。`,
+          };
+        }
+      }
+      if (coords.row + rawData.length - 1 > EXCEL_MAX_ROW) {
+        return { ok: false, error: `写入区域超出 Excel 最大行号限制（${EXCEL_MAX_ROW}）` };
+      }
+      if (coords.col + expectedCols - 1 > EXCEL_MAX_COL) {
+        return { ok: false, error: `写入区域超出 Excel 最大列号限制（XFD / ${EXCEL_MAX_COL}）` };
+      }
+    }
+
+    if (call.name === 'excel_modify_rows_cols') {
+      const target = a.target === 'column' ? 'column' : a.target === 'row' ? 'row' : null;
+      if (!target) {
+        return { ok: false, error: 'target 必须是 row 或 column' };
+      }
+      const action = String(a.action || '');
+      if (!['insert', 'delete', 'hide', 'unhide'].includes(action)) {
+        return { ok: false, error: `不支持的 action: ${action}` };
+      }
+      const countRaw = a.count === undefined ? 1 : a.count;
+      if (typeof countRaw !== 'number' || !Number.isSafeInteger(countRaw) || countRaw < 1 || countRaw > 100) {
+        return {
+          ok: false,
+          error: `无效的行列数量 count=${String(countRaw)}（必须为 1 到 100 的整数，不能为 0 或小数）`,
+        };
+      }
+      const rawStart = String(a.start ?? '').trim();
+      if (!rawStart) {
+        return { ok: false, error: '缺少必填参数 start' };
+      }
+      if (target === 'row') {
+        if (!/^[1-9][0-9]*$/.test(rawStart)) {
+          return {
+            ok: false,
+            error: `无效的起始行号「${rawStart}」（必须为 >= 1 的正整数，不可为小数或 0）`,
+          };
+        }
+        const startRow = Number(rawStart);
+        if (!Number.isSafeInteger(startRow) || startRow + countRaw - 1 > EXCEL_MAX_ROW) {
+          return { ok: false, error: `行范围超出 Excel 最大行号限制（${EXCEL_MAX_ROW}）` };
+        }
+      } else {
+        let startCol: number;
+        if (/^[A-Za-z]{1,3}$/.test(rawStart)) {
+          startCol = letterToColOneBased(rawStart);
+        } else if (/^[1-9][0-9]*$/.test(rawStart)) {
+          startCol = Number(rawStart);
+        } else {
+          return {
+            ok: false,
+            error: `无效的起始列标识「${rawStart}」（请传列字母如 "C" 或 >= 1 的正整数列号）`,
+          };
+        }
+        if (!Number.isSafeInteger(startCol) || startCol < 1 || startCol + countRaw - 1 > EXCEL_MAX_COL) {
+          return { ok: false, error: `列范围超出 Excel 最大列号限制（XFD / ${EXCEL_MAX_COL}）` };
+        }
+      }
+    }
+
+    if (
+      call.name === 'excel_format_range' ||
+      call.name === 'excel_add_conditional_format' ||
+      call.name === 'excel_sort_filter'
+    ) {
+      const conflict = checkSheetNameConflict(
+        typeof a.sheetName === 'string' ? a.sheetName : undefined,
+        typeof a.address === 'string' ? a.address : undefined,
+      );
+      if (conflict) return { ok: false, error: conflict };
+    }
+
+    return { ok: true };
+  }
+
+  async captureTargetLock(call?: ToolCallRequest): Promise<HostTargetLock | null> {
+    if (typeof Excel === 'undefined' || !Excel?.run) {
+      return null;
+    }
+    const a = call?.args || {};
+    const explicitFromSheetArg =
+      typeof a.sheetName === 'string' && a.sheetName.trim() ? a.sheetName.trim() : undefined;
+    const addrStr =
+      typeof a.startCell === 'string'
+        ? a.startCell
+        : typeof a.address === 'string'
+          ? a.address
+          : undefined;
+    const parsedAddr = addrStr ? parseSheetAndRange(addrStr) : { sheetName: undefined };
+    const explicitSheet = explicitFromSheetArg || parsedAddr.sheetName;
+    const docKey = getOfficeDocumentFileName() || 'workbook';
+
+    try {
+      const info = await Excel.run(async (context) => {
+        if (call?.name === 'excel_manage_sheet') {
+          const active = context.workbook.worksheets.getActiveWorksheet();
+          active.load('id,name');
+          await context.sync();
+          return {
+            sheetName: explicitSheet || active.name,
+            sheetId: !explicitSheet && typeof active.id === 'string' && active.id ? active.id : undefined,
+            activeName: active.name,
+            explicit: Boolean(explicitSheet),
+          };
+        }
+        const ws = explicitSheet
+          ? context.workbook.worksheets.getItem(explicitSheet)
+          : context.workbook.worksheets.getActiveWorksheet();
+        ws.load('id,name');
+        await context.sync();
+        return {
+          sheetName: ws.name,
+          sheetId: typeof ws.id === 'string' && ws.id ? ws.id : undefined,
+          activeName: ws.name,
+          explicit: Boolean(explicitSheet),
+        };
+      });
+
+      const canFreezeSheet =
+        !info.explicit &&
+        call?.name !== undefined &&
+        [
+          'excel_write_range',
+          'excel_modify_rows_cols',
+          'excel_format_range',
+          'excel_add_conditional_format',
+          'excel_sort_filter',
+        ].includes(call.name);
+
+      return {
+        targetId: `${docKey}::${info.sheetId || info.sheetName}`,
+        label: info.sheetName,
+        ...(canFreezeSheet ? { frozenArgs: { sheetName: info.sheetName } } : {}),
+        meta: {
+          docKey,
+          sheetName: info.sheetName,
+          sheetId: info.sheetId,
+          explicit: info.explicit,
+        },
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async verifyTargetLock(
+    lock: HostTargetLock,
+    call?: ToolCallRequest,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const meta = lock.meta || {};
+    const expectedDocKey = typeof meta.docKey === 'string' ? meta.docKey : '';
+    const currentDocKey = getOfficeDocumentFileName() || 'workbook';
+    if (expectedDocKey && currentDocKey !== expectedDocKey) {
+      return {
+        ok: false,
+        reason: `审批期间目标工作簿已从「${expectedDocKey}」切换为「${currentDocKey}」`,
+      };
+    }
+    if (typeof Excel === 'undefined' || !Excel?.run) {
+      return { ok: false, reason: 'Excel 宿主不可用' };
+    }
+    const isExplicit = Boolean(meta.explicit);
+    const expectedSheetName = typeof meta.sheetName === 'string' ? meta.sheetName : lock.label || '';
+    const expectedSheetId = typeof meta.sheetId === 'string' ? meta.sheetId : undefined;
+
+    if (call?.name === 'excel_manage_sheet') {
+      return { ok: true };
+    }
+
+    return Excel.run(async (context) => {
+      if (!isExplicit) {
+        const active = context.workbook.worksheets.getActiveWorksheet();
+        active.load('id,name');
+        await context.sync();
+        const curId = typeof active.id === 'string' && active.id ? active.id : undefined;
+        if (expectedSheetId && curId && curId !== expectedSheetId) {
+          return {
+            ok: false as const,
+            reason: `审批期间活动工作表已从「${expectedSheetName}」切换为「${active.name}」`,
+          };
+        }
+        if (expectedSheetName && active.name !== expectedSheetName) {
+          return {
+            ok: false as const,
+            reason: `审批期间活动工作表已从「${expectedSheetName}」切换为「${active.name}」`,
+          };
+        }
+        return { ok: true as const };
+      }
+
+      if (expectedSheetName) {
+        const ws = context.workbook.worksheets.getItem(expectedSheetName);
+        ws.load('id,name');
+        await context.sync();
+        const curId = typeof ws.id === 'string' && ws.id ? ws.id : undefined;
+        if (expectedSheetId && curId && curId !== expectedSheetId) {
+          return {
+            ok: false as const,
+            reason: `目标工作表「${expectedSheetName}」在审批期间已被重命名或替换为其他工作表`,
+          };
+        }
+      }
+      return { ok: true as const };
+    });
+  }
+
+  async prepareActionPreview(
+    call: ToolCallRequest,
+    targetLock?: HostTargetLock | null,
+  ): Promise<string | null> {
+    const base = this.describeActionPreview(call);
+    const lockedSheet = targetLock?.label;
+    if (lockedSheet && !base.includes(lockedSheet)) {
+      return `[${lockedSheet}] ${base}`;
+    }
+    return base;
+  }
+
   describeActionPreview(call: ToolCallRequest): string {
     const a = call.args;
     switch (call.name) {
@@ -1223,7 +1799,11 @@ export class ExcelHostAdapter implements HostAdapter {
     }
   }
 
-  async executeTool(call: ToolCallRequest): Promise<ToolCallResult> {
+  async executeTool(
+    call: ToolCallRequest,
+    execContext?: ToolExecutionContext,
+  ): Promise<ToolCallResult> {
+    const turnId = this.resolveCallTurnId(call.id, execContext);
     try {
       switch (call.name) {
         case 'excel_get_workbook_overview':
@@ -1235,25 +1815,25 @@ export class ExcelHostAdapter implements HostAdapter {
         case 'excel_trace_dependencies':
           return await this.execTraceDependencies(call);
         case 'excel_write_range':
-          return await this.execWriteRange(call);
+          return await this.runSerializedWrite(() => this.execWriteRange(call, turnId));
         case 'excel_format_range':
-          return await this.execFormatRange(call);
+          return await this.runSerializedWrite(() => this.execFormatRange(call));
         case 'excel_add_conditional_format':
-          return await this.execConditionalFormat(call);
+          return await this.runSerializedWrite(() => this.execConditionalFormat(call));
         case 'excel_manage_sheet':
-          return await this.execManageSheet(call);
+          return await this.runSerializedWrite(() => this.execManageSheet(call, turnId));
         case 'excel_create_chart':
-          return await this.execCreateChart(call);
+          return await this.runSerializedWrite(() => this.execCreateChart(call));
         case 'excel_create_pivot_table':
-          return await this.execCreatePivotTable(call);
+          return await this.runSerializedWrite(() => this.execCreatePivotTable(call));
         case 'excel_crop_image':
-          return await this.execCropImage(call);
+          return await this.runSerializedWrite(() => this.execCropImage(call, turnId));
         case 'excel_find_cells':
           return await this.execFindCells(call);
         case 'excel_modify_rows_cols':
-          return await this.execModifyRowsCols(call);
+          return await this.runSerializedWrite(() => this.execModifyRowsCols(call, turnId));
         case 'excel_sort_filter':
-          return await this.execSortFilter(call);
+          return await this.runSerializedWrite(() => this.execSortFilter(call));
         default:
           return {
             callId: call.id,
@@ -1551,25 +2131,19 @@ export class ExcelHostAdapter implements HostAdapter {
     };
   }
 
-  private async execWriteRange(call: ToolCallRequest): Promise<ToolCallResult> {
-    const sheetName = call.args.sheetName ? String(call.args.sheetName) : undefined;
+  private async execWriteRange(call: ToolCallRequest, turnId?: string): Promise<ToolCallResult> {
+    const validation = this.validateToolCall(call);
+    if (!validation.ok) {
+      return { callId: call.id, name: call.name, ok: false, error: validation.error };
+    }
+    const sheetName = call.args.sheetName ? String(call.args.sheetName).trim() : undefined;
     const startCell = String(call.args.startCell || '').trim();
-    const rawData = call.args.data;
+    const rawData = call.args.data as unknown[][];
     const numberFormat = call.args.numberFormat ? String(call.args.numberFormat) : undefined;
     const autoFitColumns = call.args.autoFitColumns !== false;
 
-    if (!startCell) {
-      return { callId: call.id, name: call.name, ok: false, error: 'startCell 不能为空' };
-    }
-    if (!Array.isArray(rawData) || rawData.length === 0) {
-      return { callId: call.id, name: call.name, ok: false, error: 'data 必须为非空二维数组' };
-    }
-
-    const rows = rawData.map((r) => (Array.isArray(r) ? r : [r]));
-    const maxCols = Math.max(...rows.map((r) => r.length));
-    if (maxCols === 0) {
-      return { callId: call.id, name: call.name, ok: false, error: 'data 行内容为空' };
-    }
+    const rows = rawData;
+    const maxCols = rows[0]!.length;
 
     const isTextFormat = numberFormat?.trim() === '@';
     const textMask: boolean[][] = [];
@@ -1581,10 +2155,6 @@ export class ExcelHostAdapter implements HostAdapter {
         rowValues.push(coerced.value);
         rowMask.push(coerced.preserveText);
       }
-      while (rowValues.length < maxCols) {
-        rowValues.push('');
-        rowMask.push(isTextFormat);
-      }
       textMask.push(rowMask);
       return rowValues;
     });
@@ -1595,12 +2165,14 @@ export class ExcelHostAdapter implements HostAdapter {
 
     const audit = await Excel.run(async (context) => {
       const ws = getWorksheet(context, resolvedSheetName);
-      ws.load('name');
+      ws.load('id,name');
       const target = ws
         .getRange(topLeftCell)
         .getResizedRange(normalizedMatrix.length - 1, maxCols - 1);
       target.load('address,rowIndex,columnIndex,formulas,numberFormat');
       await context.sync();
+
+      const sheetId = typeof ws.id === 'string' && ws.id ? ws.id : undefined;
 
       // Snapshot previous formulas, number formats, and affected column widths before mutating
       const previousFormulas = Array.isArray(target.formulas)
@@ -1672,35 +2244,58 @@ export class ExcelHostAdapter implements HostAdapter {
       context.application.calculate(Excel.CalculationType.recalculate);
       await context.sync();
 
-      // Push undo snapshot only after write sync succeeded
-      this.pushUndo({
-        kind: 'range',
-        sheetName: ws.name,
-        address: pureAddr,
-        previousFormulas,
-        previousNumberFormat,
-        previousColumnWidths,
-        label: `${ws.name}!${pureAddr}`,
-      });
+      // Push undo snapshot right after write commit succeeds, recording expected writtenFormulas
+      const writtenFormulasSnapshot = normalizedMatrix.map((row) => [...row]);
+      const undoSeq = this.pushUndo(
+        {
+          kind: 'range',
+          sheetName: ws.name,
+          sheetId,
+          address: pureAddr,
+          previousFormulas,
+          writtenFormulas: writtenFormulasSnapshot,
+          previousNumberFormat,
+          previousColumnWidths,
+          label: `${ws.name}!${pureAddr}`,
+        },
+        turnId,
+      );
 
-      // Post-write formula error audit
-      target.load('values,formulas');
-      await context.sync();
-
+      // Post-write formula error audit is isolated from the committed write so a read timeout
+      // NEVER reports a committed write as failed!
       const formulaErrors: Array<{ cell: string; error: string; formula: string }> = [];
-      for (let r = 0; r < target.values.length; r++) {
-        const vRow = target.values[r] || [];
-        const fRow = target.formulas[r] || [];
-        for (let c = 0; c < vRow.length; c++) {
-          if (isExcelErrorValue(vRow[c])) {
-            const addr = `${colIndexToLetter(target.columnIndex + c)}${target.rowIndex + r + 1}`;
-            formulaErrors.push({
-              cell: addr,
-              error: String(vRow[c]),
-              formula: String(fRow[c] ?? ''),
-            });
+      let evaluatedPreview: unknown[][] = [];
+      let verificationStatus: 'verified' | 'pending_verification' = 'verified';
+      let verificationError: string | undefined;
+
+      try {
+        target.load('values,formulas');
+        await context.sync();
+        // Refine writtenFormulas from Excel's actual stored formulas if readable
+        if (Array.isArray(target.formulas) && target.formulas.length === normalizedMatrix.length) {
+          const entry = this.undoStack.find((item) => item.seq === undoSeq);
+          if (entry && (!entry.kind || entry.kind === 'range')) {
+            entry.writtenFormulas = target.formulas.map((row) => [...row]);
           }
         }
+        for (let r = 0; r < target.values.length; r++) {
+          const vRow = target.values[r] || [];
+          const fRow = target.formulas[r] || [];
+          for (let c = 0; c < vRow.length; c++) {
+            if (isExcelErrorValue(vRow[c])) {
+              const addr = `${colIndexToLetter(target.columnIndex + c)}${target.rowIndex + r + 1}`;
+              formulaErrors.push({
+                cell: addr,
+                error: String(vRow[c]),
+                formula: String(fRow[c] ?? ''),
+              });
+            }
+          }
+        }
+        evaluatedPreview = target.values.slice(0, 10);
+      } catch (auditErr) {
+        verificationStatus = 'pending_verification';
+        verificationError = auditErr instanceof Error ? auditErr.message : String(auditErr);
       }
 
       return {
@@ -1708,15 +2303,20 @@ export class ExcelHostAdapter implements HostAdapter {
         writtenAddress: target.address,
         rows: normalizedMatrix.length,
         cols: maxCols,
+        mutationCommitted: true,
+        verificationStatus,
+        ...(verificationError ? { verificationError } : {}),
         formulaErrors,
-        evaluatedPreview: target.values.slice(0, 10),
+        evaluatedPreview,
       };
     });
 
     const summary =
-      audit.formulaErrors.length > 0
-        ? `已写入 ${audit.writtenAddress}，但检测到 ${audit.formulaErrors.length} 处公式错误需修复`
-        : `已写入 ${audit.writtenAddress}（公式审计通过，0 错误）`;
+      audit.verificationStatus === 'pending_verification'
+        ? `已写入 ${audit.writtenAddress}（已写入待核验：${audit.verificationError || '后续读取失败'}）`
+        : audit.formulaErrors.length > 0
+          ? `已写入 ${audit.writtenAddress}，但检测到 ${audit.formulaErrors.length} 处公式错误需修复`
+          : `已写入 ${audit.writtenAddress}（公式审计通过，0 错误）`;
 
     return {
       callId: call.id,
@@ -1831,7 +2431,7 @@ export class ExcelHostAdapter implements HostAdapter {
     };
   }
 
-  private async execManageSheet(call: ToolCallRequest): Promise<ToolCallResult> {
+  private async execManageSheet(call: ToolCallRequest, turnId?: string): Promise<ToolCallResult> {
     const action = String(call.args.action || '');
     const sheetName = call.args.sheetName ? String(call.args.sheetName) : undefined;
     const newName = call.args.newName ? String(call.args.newName) : undefined;
@@ -1871,6 +2471,18 @@ export class ExcelHostAdapter implements HostAdapter {
       }
       throw new Error(`不支持的 action: ${action}`);
     });
+
+    if (action !== 'activate_sheet') {
+      this.pushUndo(
+        {
+          kind: 'non-restorable',
+          opName: 'excel_manage_sheet',
+          label: `工作表操作 (${action} ${String(newName || sheetName || '')})`,
+          reason: '工作表结构操作不可由插件自动撤销，请使用 Excel 原生 Ctrl+Z',
+        },
+        turnId,
+      );
+    }
 
     return {
       callId: call.id,
@@ -2095,137 +2707,197 @@ export class ExcelHostAdapter implements HostAdapter {
     };
   }
 
-  private async execModifyRowsCols(call: ToolCallRequest): Promise<ToolCallResult> {
-    const target = call.args.target === 'column' ? 'column' : call.args.target === 'row' ? 'row' : null;
-    if (!target) {
-      return { callId: call.id, name: call.name, ok: false, error: 'target 必须是 row 或 column' };
+  private async execModifyRowsCols(call: ToolCallRequest, turnId?: string): Promise<ToolCallResult> {
+    const validation = this.validateToolCall(call);
+    if (!validation.ok) {
+      return { callId: call.id, name: call.name, ok: false, error: validation.error };
     }
+    const target = call.args.target === 'column' ? 'column' : 'row';
     const action = String(call.args.action || '');
-    if (!['insert', 'delete', 'hide', 'unhide'].includes(action)) {
-      return { callId: call.id, name: call.name, ok: false, error: `不支持的 action: ${action}` };
-    }
     const rawStart = String(call.args.start ?? '').trim();
-    if (!rawStart) {
-      return { callId: call.id, name: call.name, ok: false, error: '缺少必填参数 start' };
-    }
-    const count = Math.max(1, Math.min(100, Math.floor(Number(call.args.count ?? 1))));
-    const sheetName = call.args.sheetName ? String(call.args.sheetName) : undefined;
+    const count = call.args.count === undefined ? 1 : Number(call.args.count);
+    const sheetName = call.args.sheetName ? String(call.args.sheetName).trim() : undefined;
 
     const parseColZeroBased = (token: string): number => {
-      if (/^[A-Za-z]+$/.test(token)) {
-        let acc = 0;
-        for (const ch of token.toUpperCase()) {
-          acc = acc * 26 + (ch.charCodeAt(0) - 64);
-        }
-        return acc - 1;
+      if (/^[A-Za-z]{1,3}$/.test(token)) {
+        return letterToColOneBased(token) - 1;
       }
-      const n = Math.floor(Number(token));
-      if (!Number.isFinite(n) || n < 1) {
-        throw new Error(`无效的列标识「${token}」，请传列字母（如 "C"）或 1-based 列号`);
-      }
-      return n - 1;
+      return Number(token) - 1;
     };
 
     const result = await Excel.run(async (context) => {
       const ws = getWorksheet(context, sheetName);
-      ws.load('name');
+      ws.load('id,name');
       let rangeAddress: string;
+      let unitAddresses: string[] = [];
       if (target === 'row') {
-        const startRow = Math.floor(Number(rawStart));
-        if (!Number.isFinite(startRow) || startRow < 1) {
-          throw new Error(`无效的起始行号「${rawStart}」，请传 >= 1 的整数`);
-        }
+        const startRow = Number(rawStart);
         rangeAddress = `${startRow}:${startRow + count - 1}`;
+        for (let r = startRow; r < startRow + count; r += 1) {
+          unitAddresses.push(`${r}:${r}`);
+        }
       } else {
         const startCol0 = parseColZeroBased(rawStart);
         rangeAddress = `${colIndexToLetter(startCol0)}:${colIndexToLetter(startCol0 + count - 1)}`;
+        for (let c = startCol0; c < startCol0 + count; c += 1) {
+          const letter = colIndexToLetter(c);
+          unitAddresses.push(`${letter}:${letter}`);
+        }
       }
       const range = ws.getRange(rangeAddress);
       await context.sync();
 
-      let formulaErrors: Array<{ cell: string; error: string; formula: string }> = [];
+      const sheetId = typeof ws.id === 'string' && ws.id ? ws.id : undefined;
+      const formulaErrors: Array<{ cell: string; error: string; formula: string }> = [];
+      let verificationStatus: 'verified' | 'pending_verification' = 'verified';
+      let verificationError: string | undefined;
 
       if (action === 'insert') {
         range.insert(
           target === 'row' ? Excel.InsertShiftDirection.down : Excel.InsertShiftDirection.right,
         );
         await context.sync();
+        this.pushUndo(
+          {
+            kind: 'non-restorable',
+            opName: 'excel_modify_rows_cols',
+            label: `${ws.name} 插入${target === 'row' ? '行' : '列'} ${rangeAddress}`,
+            reason: '插入行列操作不可由插件自动回退，请使用 Excel 原生 Ctrl+Z',
+          },
+          turnId,
+        );
       } else if (action === 'delete') {
         range.delete(
           target === 'row' ? Excel.DeleteShiftDirection.up : Excel.DeleteShiftDirection.left,
         );
         context.workbook.application.calculate(Excel.CalculationType.recalculate);
         await context.sync();
-        // Post-delete formula error audit
-        const used = ws.getUsedRangeOrNullObject(true);
-        used.load('isNullObject,rowIndex,columnIndex,rowCount,columnCount');
-        await context.sync();
-        if (!used.isNullObject) {
-          const rCount = Math.min(used.rowCount, 500);
-          const cCount = Math.min(used.columnCount, 50);
-          const scan =
-            rCount < used.rowCount || cCount < used.columnCount
-              ? used.getCell(0, 0).getResizedRange(rCount - 1, cCount - 1)
-              : used;
-          scan.load('values,formulas');
+        this.pushUndo(
+          {
+            kind: 'non-restorable',
+            opName: 'excel_modify_rows_cols',
+            label: `${ws.name} 删除${target === 'row' ? '行' : '列'} ${rangeAddress}`,
+            reason: '删除行列操作不可由插件自动恢复，请使用 Excel 原生 Ctrl+Z',
+          },
+          turnId,
+        );
+        // Post-delete formula error audit isolated from committed delete
+        try {
+          const used = ws.getUsedRangeOrNullObject(true);
+          used.load('isNullObject,rowIndex,columnIndex,rowCount,columnCount');
           await context.sync();
-          for (let r = 0; r < scan.values.length; r++) {
-            const vr = scan.values[r] || [];
-            const fr = scan.formulas[r] || [];
-            for (let c = 0; c < vr.length; c++) {
-              if (isExcelErrorValue(vr[c])) {
-                formulaErrors.push({
-                  cell: `${colIndexToLetter(used.columnIndex + c)}${used.rowIndex + r + 1}`,
-                  error: String(vr[c]),
-                  formula: String(fr[c] ?? ''),
-                });
+          if (!used.isNullObject) {
+            const rCount = Math.min(used.rowCount, 500);
+            const cCount = Math.min(used.columnCount, 50);
+            const scan =
+              rCount < used.rowCount || cCount < used.columnCount
+                ? used.getCell(0, 0).getResizedRange(rCount - 1, cCount - 1)
+                : used;
+            scan.load('values,formulas');
+            await context.sync();
+            for (let r = 0; r < scan.values.length; r++) {
+              const vr = scan.values[r] || [];
+              const fr = scan.formulas[r] || [];
+              for (let c = 0; c < vr.length; c++) {
+                if (isExcelErrorValue(vr[c])) {
+                  formulaErrors.push({
+                    cell: `${colIndexToLetter(used.columnIndex + c)}${used.rowIndex + r + 1}`,
+                    error: String(vr[c]),
+                    formula: String(fr[c] ?? ''),
+                  });
+                }
               }
             }
           }
+        } catch (auditErr) {
+          verificationStatus = 'pending_verification';
+          verificationError = auditErr instanceof Error ? auditErr.message : String(auditErr);
         }
       } else {
         const shouldHide = action === 'hide';
-        if (target === 'row') {
-          range.load('rowHidden');
-          await context.sync();
-          const prevHidden = Boolean(range.rowHidden);
-          range.rowHidden = shouldHide;
-          await context.sync();
-          this.pushUndo({
-            kind: 'visibility',
-            sheetName: ws.name,
-            address: rangeAddress,
-            target: 'row',
-            previousHidden: prevHidden,
-            label: `${ws.name} 第 ${rangeAddress} 行显示状态`,
-          });
-        } else {
-          range.load('columnHidden');
-          await context.sync();
-          const prevHidden = Boolean(range.columnHidden);
-          range.columnHidden = shouldHide;
-          await context.sync();
-          this.pushUndo({
-            kind: 'visibility',
-            sheetName: ws.name,
-            address: rangeAddress,
-            target: 'column',
-            previousHidden: prevHidden,
-            label: `${ws.name} 第 ${rangeAddress} 列显示状态`,
-          });
+        const propName = target === 'row' ? 'rowHidden' : 'columnHidden';
+        // Always probe each row/column individually in a single batched sync (count <= 100),
+        // because real Excel can return either null OR the first row/column's boolean on a mixed multi-row range!
+        const unitRanges = unitAddresses.map((addr) => {
+          const ur = ws.getRange(addr);
+          ur.load(propName);
+          return { addr, ur };
+        });
+        await context.sync();
+
+        const previousSegments: ExcelVisibilitySegment[] = [];
+        let mixedUnknown = false;
+        const unitStates: Array<{ addr: string; hidden: boolean }> = [];
+        for (const item of unitRanges) {
+          const v = target === 'row' ? item.ur.rowHidden : item.ur.columnHidden;
+          if (typeof v !== 'boolean') {
+            mixedUnknown = true;
+            break;
+          }
+          unitStates.push({ addr: item.addr, hidden: v });
         }
+
+        if (!mixedUnknown && unitStates.length > 0) {
+          // Merge adjacent rows/columns sharing the same boolean state into contiguous segments
+          let segStart = unitStates[0]!.addr.split(':')[0]!;
+          let segEnd = segStart;
+          let segHidden = unitStates[0]!.hidden;
+          for (let i = 1; i < unitStates.length; i += 1) {
+            const cur = unitStates[i]!;
+            const token = cur.addr.split(':')[0]!;
+            if (cur.hidden === segHidden) {
+              segEnd = token;
+            } else {
+              previousSegments.push({ address: `${segStart}:${segEnd}`, hidden: segHidden });
+              segStart = token;
+              segEnd = token;
+              segHidden = cur.hidden;
+            }
+          }
+          previousSegments.push({ address: `${segStart}:${segEnd}`, hidden: segHidden });
+        }
+
+        if (target === 'row') {
+          range.rowHidden = shouldHide;
+        } else {
+          range.columnHidden = shouldHide;
+        }
+        await context.sync();
+
+        this.pushUndo(
+          {
+            kind: 'visibility',
+            sheetName: ws.name,
+            sheetId,
+            address: rangeAddress,
+            target,
+            previousSegments,
+            appliedHidden: shouldHide,
+            ...(mixedUnknown ? { mixedUnknown: true } : {}),
+            label: `${ws.name} 第 ${rangeAddress} ${target === 'row' ? '行' : '列'}显示状态`,
+          },
+          turnId,
+        );
       }
 
-      return { sheetName: ws.name, rangeAddress, formulaErrors: formulaErrors.slice(0, 30) };
+      return {
+        sheetName: ws.name,
+        rangeAddress,
+        formulaErrors: formulaErrors.slice(0, 30),
+        verificationStatus,
+        ...(verificationError ? { verificationError } : {}),
+      };
     });
 
     const targetLabel = target === 'row' ? '行' : '列';
     const actionLabel =
       action === 'insert' ? '插入' : action === 'delete' ? '删除' : action === 'hide' ? '隐藏' : '取消隐藏';
     const errHint =
-      result.formulaErrors.length > 0
-        ? `（检测到 ${result.formulaErrors.length} 个公式错误，请及时修复）`
-        : '';
+      result.verificationStatus === 'pending_verification'
+        ? `（已生效，后续核验读取失败待核验：${result.verificationError}）`
+        : result.formulaErrors.length > 0
+          ? `（检测到 ${result.formulaErrors.length} 个公式错误，请及时修复）`
+          : '';
     return {
       callId: call.id,
       name: call.name,
@@ -2237,6 +2909,9 @@ export class ExcelHostAdapter implements HostAdapter {
         action,
         rangeAddress: result.rangeAddress,
         count,
+        mutationCommitted: true,
+        verificationStatus: result.verificationStatus,
+        ...(result.verificationError ? { verificationError: result.verificationError } : {}),
         formulaErrors: result.formulaErrors,
       },
     };
@@ -2420,7 +3095,7 @@ export class ExcelHostAdapter implements HostAdapter {
     };
   }
 
-  private async execCropImage(call: ToolCallRequest): Promise<ToolCallResult> {
+  private async execCropImage(call: ToolCallRequest, turnId?: string): Promise<ToolCallResult> {
     const fileName = getOfficeDocumentFileName();
     let sheetName =
       typeof call.args.sheetName === 'string' && call.args.sheetName.trim()
@@ -2579,15 +3254,18 @@ export class ExcelHostAdapter implements HostAdapter {
     }
 
     const label = `裁剪 Excel 图片 (${res.shapeName || shapeName || shapeId})`;
-    this.pushUndo({
-      kind: 'crop-com',
-      sheetName,
-      shapeId: res.shapeId || shapeId,
-      shapeName: res.shapeName || shapeName,
-      fileName,
-      previousCrop: res.previousCrop,
-      label,
-    });
+    this.pushUndo(
+      {
+        kind: 'crop-com',
+        sheetName,
+        shapeId: res.shapeId || shapeId,
+        shapeName: res.shapeName || shapeName,
+        fileName,
+        previousCrop: res.previousCrop,
+        label,
+      },
+      turnId,
+    );
 
     const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
     return {

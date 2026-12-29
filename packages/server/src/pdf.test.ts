@@ -1942,3 +1942,153 @@ test('Stage 10 safety: save failure aborts without mutating/reopening, concurren
   assert.equal(emptyTrans.ok, false);
   assert.equal(fs.existsSync(fakeOut), false);
 });
+
+test('Stage 11 edge hardening: expectedDocVersion lock guard, unique xref annot IDs, ambiguous ID rejection, and bilingual alignment', async (t) => {
+  const probe = await probePdfEngine();
+  if (!probe.ok) {
+    t.skip(`PyMuPDF not available: ${probe.error}`);
+    return;
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-pdf-s11-'));
+  const backupDir = path.join(tmpDir, 'backups');
+  const prevBackupDir = process.env.GEMINI_OFFICE_PDF_BACKUP_DIR;
+  process.env.GEMINI_OFFICE_PDF_BACKUP_DIR = backupDir;
+  const pdfPath = path.join(tmpDir, 'edge.pdf');
+  const otherPath = path.join(tmpDir, 'other.pdf');
+  const pythonExe = process.platform === 'win32' ? 'python' : 'python3';
+
+  t.after(() => {
+    __setAcrobatReloadHooksForTests(null);
+    if (prevBackupDir === undefined) delete process.env.GEMINI_OFFICE_PDF_BACKUP_DIR;
+    else process.env.GEMINI_OFFICE_PDF_BACKUP_DIR = prevBackupDir;
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  });
+
+  execFileSync(
+    pythonExe,
+    [
+      '-c',
+      `
+import fitz, sys
+d = fitz.open()
+for i in range(3):
+  p = d.new_page(width=400, height=500)
+  p.insert_text((40, 80), f"PAGE {i+1}")
+  a = p.add_text_annot((100, 150), f"Sticky {i+1}", icon="Note")
+  a.set_info(title=f"User{i+1}")
+  a.update()
+d.save(sys.argv[1])
+d.save(sys.argv[2])
+d.close()
+`,
+      pdfPath,
+      otherPath,
+    ],
+    { windowsHide: true },
+  );
+
+  __setAcrobatReloadHooksForTests({
+    saveAndClose: async () => ({ ok: true, wasOpen: false }),
+    reopen: async () => ({ ok: true, page: 1 }),
+  });
+
+  // 1) Server-side file lock rejects stale expectedDocVersion without modifying file
+  const staleRes = await managePdfPages({
+    filePath: pdfPath,
+    action: 'rotate',
+    pages: [1],
+    angle: 90,
+    expectedDocVersion: '0:0',
+  });
+  assert.equal(staleRes.ok, false);
+  assert.match(String(staleRes.error || ''), /版本/);
+
+  // 2) Ambiguous manual ID "Note" rejects with 0 deletions and returns candidate xref IDs
+  const ambigRes = await runPdfWorker<{
+    ok: boolean;
+    ambiguous?: boolean;
+    deletedCount?: number;
+    ambiguousMatches?: Array<{ candidates: Array<{ id: string }> }>;
+  }>({
+    command: 'delete_annotations',
+    filePath: pdfPath,
+    annotIds: ['Note'],
+  });
+  assert.equal(ambigRes.ok, false);
+  assert.equal(ambigRes.ambiguous, true);
+  assert.equal(ambigRes.deletedCount, 0);
+  assert.equal(ambigRes.ambiguousMatches?.[0]?.candidates.length, 3);
+
+  // 3) read_annotations assigns unique xref IDs; deleting 1st leaves 2nd & 3rd untouched
+  const readRes = await runPdfWorker<{
+    ok: boolean;
+    annotations: Array<{ id: string; content: string }>;
+  }>({
+    command: 'read_annotations',
+    filePath: pdfPath,
+  });
+  assert.equal(readRes.ok, true);
+  assert.equal(readRes.annotations.length, 3);
+  assert.equal(new Set(readRes.annotations.map((a) => a.id)).size, 3);
+  const delOne = await runPdfWorker<{ ok: boolean; deletedCount: number }>({
+    command: 'delete_annotations',
+    filePath: pdfPath,
+    annotIds: [readRes.annotations[0]!.id],
+  });
+  assert.equal(delOne.ok, true);
+  assert.equal(delOne.deletedCount, 1);
+  const afterDel = await runPdfWorker<{
+    ok: boolean;
+    annotations: Array<{ content: string }>;
+  }>({ command: 'read_annotations', filePath: pdfPath });
+  assert.deepEqual(
+    afterDel.annotations.map((a) => a.content),
+    ['Sticky 2', 'Sticky 3'],
+  );
+
+  // 4) Cross-file snapshot restore is rejected when expectedFilePath differs
+  const rotOk = await managePdfPages({
+    filePath: pdfPath,
+    action: 'rotate',
+    pages: [1],
+    angle: 90,
+  });
+  assert.equal(rotOk.ok, true);
+  const crossRestore = await restorePdfSnapshot(String(rotOk.snapshotId), {
+    backupCurrent: true,
+    expectedFilePath: otherPath,
+  });
+  assert.equal(crossRestore.ok, false);
+  assert.match(String(crossRestore.error || ''), /归属不符/);
+
+  // 5) Bilingual output preserves original page 2 + pending placeholder when page 2 translation is missing
+  const biOut = path.join(tmpDir, 'bilingual_partial.pdf');
+  const biRes = await runPdfWorker<{ ok: boolean; outputPath?: string }>({
+    command: 'translate_apply',
+    filePath: pdfPath,
+    outputPath: biOut,
+    mode: 'bilingual',
+    pages: [1, 2, 3],
+    blocks: [
+      { id: 'b1', page: 1, bbox: [35, 65, 160, 95], text: 'PAGE 1', fontSize: 11 },
+      { id: 'b2', page: 2, bbox: [35, 65, 160, 95], text: 'PAGE 2', fontSize: 11 },
+      { id: 'b3', page: 3, bbox: [35, 65, 160, 95], text: 'PAGE 3', fontSize: 11 },
+    ],
+    translations: { b1: 'TRANS 1', b3: 'TRANS 3' },
+  });
+  assert.equal(biRes.ok, true);
+  const biTexts = JSON.parse(
+    execFileSync(
+      pythonExe,
+      ['-c', 'import fitz,sys,json; d=fitz.open(sys.argv[1]); print(json.dumps([p.get_text().strip() for p in d]))', biOut],
+      { encoding: 'utf8', windowsHide: true },
+    ),
+  ) as string[];
+  assert.equal(biTexts.length, 6);
+  assert.ok(biTexts[2]!.includes('PAGE 2'));
+  assert.match(biTexts[3]!, /待补译|Translation Pending/);
+});

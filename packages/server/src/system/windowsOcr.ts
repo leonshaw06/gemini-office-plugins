@@ -12,12 +12,16 @@ export interface OcrPageResult {
   file: string;
   lines: OcrLineBox[];
   error?: string;
+  errorCode?: string;
 }
 
 export interface WindowsOcrBatchResult {
   ok: boolean;
   language?: string;
   pages?: OcrPageResult[];
+  failedCount?: number;
+  partialFailure?: boolean;
+  warning?: string;
   error?: string;
 }
 
@@ -134,7 +138,9 @@ foreach ($filePath in @($req.files)) {
     }
     $pagesOut += @{ file = $fp; lines = @($linesOut) }
   } catch {
-    $pagesOut += @{ file = $fp; lines = @(); error = $_.Exception.Message }
+    $hr = ''
+    try { $hr = ('0x{0:X8}' -f $_.Exception.HResult) } catch {}
+    $pagesOut += @{ file = $fp; lines = @(); error = $_.Exception.Message; errorCode = $hr }
   } finally {
     if ($null -ne $bmp -and ($bmp -is [System.IDisposable])) { try { $bmp.Dispose() } catch {} }
     if ($null -ne $stream -and ($stream -is [System.IDisposable])) { try { $stream.Dispose() } catch {} }
@@ -200,6 +206,7 @@ export async function ocrImagesWindows(
   const pages: OcrPageResult[] = rawPages.map((p) => ({
     file: String(p.file || ''),
     error: p.error ? String(p.error) : undefined,
+    errorCode: p.errorCode ? String(p.errorCode) : undefined,
     lines: (Array.isArray(p.lines) ? p.lines : []).map((ln) => ({
       text: cleanOcrText(ln.text),
       x: Number(ln.x || 0),
@@ -209,9 +216,33 @@ export async function ocrImagesWindows(
     })).filter((ln) => ln.text.length > 0),
   }));
 
+  const failedPages = pages.filter((p) => Boolean(p.error));
+  if (pages.length > 0 && failedPages.length === pages.length) {
+    const firstErr = failedPages[0]!;
+    const codeHint = firstErr.errorCode ? ` (${firstErr.errorCode})` : '';
+    return {
+      ok: false,
+      language: res.data.language,
+      pages,
+      failedCount: failedPages.length,
+      error: `Windows OCR 全部 ${pages.length} 页读取失败：${firstErr.error}${codeHint}`,
+    };
+  }
+
+  const partialFailure = failedPages.length > 0;
   return {
     ok: true,
     language: res.data.language,
     pages,
+    failedCount: failedPages.length,
+    ...(partialFailure
+      ? {
+          partialFailure: true,
+          warning: `Windows OCR 部分页面读取失败（${failedPages.length}/${pages.length} 页）：${failedPages
+            .map((p) => `${p.file}: ${p.error}${p.errorCode ? ` (${p.errorCode})` : ''}`)
+            .slice(0, 3)
+            .join('；')}`,
+        }
+      : {}),
   };
 }

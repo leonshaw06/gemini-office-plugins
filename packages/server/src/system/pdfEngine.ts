@@ -158,13 +158,30 @@ export function getPinnedPdf(): string | null {
   return pinnedPdfPath;
 }
 
-function getPdfFileVersion(filePath: string): string | undefined {
+export function getPdfFileVersion(filePath: string): string | undefined {
   try {
     const stat = fs.statSync(filePath);
     return `${stat.size}:${Math.floor(stat.mtimeMs)}`;
   } catch {
     return undefined;
   }
+}
+
+export function checkExpectedPdfVersion(
+  filePath: string,
+  expectedDocVersion?: string,
+): { ok: true } | { ok: false; error: string } {
+  if (!expectedDocVersion || !expectedDocVersion.trim()) {
+    return { ok: true };
+  }
+  const current = getPdfFileVersion(filePath);
+  if (current && current !== expectedDocVersion.trim()) {
+    return {
+      ok: false,
+      error: `目标 PDF 文件在加锁写入前内容版本已变化（期望 ${expectedDocVersion}，当前 ${current}），已中止写入以防覆盖最新修改。`,
+    };
+  }
+  return { ok: true };
 }
 
 export async function getActivePdfDocWithPin(): Promise<
@@ -694,6 +711,7 @@ export async function addPdfAnnotations(req: {
   filePath?: string;
   annotations: PdfAnnotationInput[];
   author?: string;
+  expectedDocVersion?: string;
 }): Promise<Record<string, unknown>> {
   const resolved = await resolveActiveOrExplicitPdfPath(req.filePath);
   if (!resolved.ok) return { ok: false, error: resolved.error };
@@ -714,6 +732,11 @@ export async function addPdfAnnotations(req: {
         reloaded: false,
         error: savedBefore.error || '无法保存 Acrobat 中未保存的手工修改，已中止批注写入。',
       };
+    }
+
+    const verCheck = checkExpectedPdfVersion(resolved.filePath, req.expectedDocVersion);
+    if (!verCheck.ok) {
+      return { ok: false, reloaded: false, versionMismatch: true, error: verCheck.error };
     }
 
     const plan = await runPdfWorker<{
@@ -824,12 +847,17 @@ export async function deletePdfAnnotations(req: {
   annotIds?: string[];
   page?: number;
   author?: string;
+  expectedDocVersion?: string;
 }): Promise<Record<string, unknown>> {
   const resolved = await resolveActiveOrExplicitPdfPath(req.filePath);
   if (!resolved.ok) return { ok: false, error: resolved.error };
 
   let snapshotId: string | undefined;
   const res = await withAcrobatReloadLock(resolved.filePath, async () => {
+    const verCheck = checkExpectedPdfVersion(resolved.filePath, req.expectedDocVersion);
+    if (!verCheck.ok) {
+      return { ok: false, versionMismatch: true, error: verCheck.error };
+    }
     const snap = createPdfBackupSnapshot(resolved.filePath, '删除 PDF 批注前备份');
     snapshotId = snap.snapshotId;
     try {
@@ -854,18 +882,23 @@ export async function deletePdfAnnotations(req: {
   if (res.ok === false || Number(res.deletedCount || 0) === 0) {
     return { ...res, filePath: resolved.filePath };
   }
-  return { ...res, snapshotId, filePath: resolved.filePath };
+  return { ...res, snapshotId, filePath: resolved.filePath, docVersion: getPdfFileVersion(resolved.filePath) };
 }
 
 export async function editPdfBodyText(req: {
   filePath?: string;
   edits: PdfBodyTextEditInput[];
+  expectedDocVersion?: string;
 }): Promise<Record<string, unknown>> {
   const resolved = await resolveActiveOrExplicitPdfPath(req.filePath);
   if (!resolved.ok) return { ok: false, error: resolved.error };
 
   let snapshotId: string | undefined;
   const res = await withAcrobatReloadLock(resolved.filePath, async () => {
+    const verCheck = checkExpectedPdfVersion(resolved.filePath, req.expectedDocVersion);
+    if (!verCheck.ok) {
+      return { ok: false, versionMismatch: true, error: verCheck.error };
+    }
     const snap = createPdfBackupSnapshot(
       resolved.filePath,
       `直接修改 ${req.edits.length} 处 PDF 正文前备份`,
@@ -894,7 +927,7 @@ export async function editPdfBodyText(req: {
   if (res.ok === false) {
     return { ...res, filePath: resolved.filePath };
   }
-  return { ...res, snapshotId, filePath: resolved.filePath };
+  return { ...res, snapshotId, filePath: resolved.filePath, docVersion: getPdfFileVersion(resolved.filePath) };
 }
 
 export async function renderPdfPage(req: {
@@ -941,12 +974,17 @@ export async function insertPdfImage(req: {
   imageBase64: string;
   mimeType?: string;
   rect?: [number, number, number, number];
+  expectedDocVersion?: string;
 }): Promise<Record<string, unknown>> {
   const resolved = await resolveActiveOrExplicitPdfPath(req.filePath);
   if (!resolved.ok) return { ok: false, error: resolved.error };
 
   let snapshotId: string | undefined;
   const res = await withAcrobatReloadLock(resolved.filePath, async () => {
+    const verCheck = checkExpectedPdfVersion(resolved.filePath, req.expectedDocVersion);
+    if (!verCheck.ok) {
+      return { ok: false, versionMismatch: true, error: verCheck.error };
+    }
     const snap = createPdfBackupSnapshot(resolved.filePath, '插入图片到 PDF 前备份');
     snapshotId = snap.snapshotId;
     try {
@@ -973,7 +1011,7 @@ export async function insertPdfImage(req: {
   if (res.ok === false) {
     return { ...res, filePath: resolved.filePath };
   }
-  return { ...res, snapshotId, filePath: resolved.filePath };
+  return { ...res, snapshotId, filePath: resolved.filePath, docVersion: getPdfFileVersion(resolved.filePath) };
 }
 
 export type PdfManagePagesAction =
@@ -1003,6 +1041,7 @@ export async function managePdfPages(req: {
   outputDir?: string;
   margins?: { top?: number; right?: number; bottom?: number; left?: number };
   labels?: Array<{ startpage: number; prefix?: string; style?: string; firstpagenum?: number }>;
+  expectedDocVersion?: string;
 }): Promise<Record<string, unknown>> {
   const resolved = await resolveActiveOrExplicitPdfPath(req.filePath);
   if (!resolved.ok) return { ok: false, error: resolved.error };
@@ -1039,6 +1078,10 @@ export async function managePdfPages(req: {
 
   let snapshotId: string | undefined;
   const res = await withAcrobatReloadLock(resolved.filePath, async () => {
+    const verCheck = checkExpectedPdfVersion(resolved.filePath, req.expectedDocVersion);
+    if (!verCheck.ok) {
+      return { ok: false, versionMismatch: true, error: verCheck.error };
+    }
     const snap = createPdfBackupSnapshot(
       resolved.filePath,
       `PDF 页面操作 (${req.action}) 前备份`,
@@ -1060,7 +1103,7 @@ export async function managePdfPages(req: {
   if (res.ok === false) {
     return { ...res, filePath: resolved.filePath };
   }
-  return { ...res, snapshotId, filePath: resolved.filePath };
+  return { ...res, snapshotId, filePath: resolved.filePath, docVersion: getPdfFileVersion(resolved.filePath) };
 }
 
 export async function extractPdfSelection(req: {
@@ -1111,6 +1154,7 @@ export async function undoPdfAnnotations(req: {
   removedCount?: number;
   saved?: boolean;
   filePath?: string;
+  backupSnapshotId?: string;
   description?: string;
   reopenedPage?: number;
   liveError?: string;
@@ -1120,6 +1164,9 @@ export async function undoPdfAnnotations(req: {
   const snap = getPdfBackupSnapshot(req.snapshotId);
   if (!snap) {
     return { ok: false, error: `未找到快照或快照已过期：${req.snapshotId}` };
+  }
+  if (req.filePath && normalizePdfCacheKey(req.filePath) !== normalizePdfCacheKey(snap.filePath)) {
+    return { ok: false, error: '目标文件与快照归属不符，已阻止跨文件撤销。' };
   }
   await flushPendingReopens(snap.filePath);
   const cleanIds = Array.isArray(req.annotIds)
@@ -1145,10 +1192,31 @@ export async function undoPdfAnnotations(req: {
       };
     }
     if (live.notOpen) {
+      // Back up current disk state before restoring snapshot so later manual edits are never lost
+      let backupSnapshotId: string | undefined;
+      if (fs.existsSync(snap.filePath)) {
+        try {
+          const curSnap = createPdfBackupSnapshot(
+            snap.filePath,
+            '撤销批注前自动备份当前版本',
+            [req.snapshotId],
+          );
+          backupSnapshotId = curSnap.snapshotId;
+        } catch (err) {
+          return {
+            done: true as const,
+            payload: {
+              ok: false,
+              filePath: snap.filePath,
+              error: `撤销前自动备份当前版本失败，已中止：${err instanceof Error ? err.message : String(err)}`,
+            },
+          };
+        }
+      }
       const restored = await restorePdfBackupFile(req.snapshotId);
       return {
         done: true as const,
-        payload: { ...restored, reloaded: false },
+        payload: { ...restored, reloaded: false, ...(backupSnapshotId ? { backupSnapshotId } : {}) },
       };
     }
     return { done: false as const, liveError: live.error };
@@ -1159,13 +1227,16 @@ export async function undoPdfAnnotations(req: {
   }
 
   // Fallback runs after mutex is released so restorePdfSnapshot won't deadlock
-  const fallback = await restorePdfSnapshot(req.snapshotId);
+  const fallback = await restorePdfSnapshot(req.snapshotId, {
+    backupCurrent: true,
+    expectedFilePath: req.filePath,
+  });
   return { ...fallback, liveError: outcome.liveError };
 }
 
 export async function restorePdfSnapshot(
   snapshotId: string,
-  opts?: { backupCurrent?: boolean },
+  opts?: { backupCurrent?: boolean; expectedFilePath?: string },
 ): Promise<{
   ok: boolean;
   filePath?: string;
@@ -1180,6 +1251,16 @@ export async function restorePdfSnapshot(
   if (!snap) {
     return { ok: false, error: `未找到快照或快照已过期：${snapshotId}` };
   }
+  if (
+    opts?.expectedFilePath &&
+    opts.expectedFilePath.trim() &&
+    normalizePdfCacheKey(opts.expectedFilePath) !== normalizePdfCacheKey(snap.filePath)
+  ) {
+    return {
+      ok: false,
+      error: `目标文件与快照归属不符（当前目标与快照所属「${path.basename(snap.filePath)}」不一致），已阻止跨文件恢复。`,
+    };
+  }
   await flushPendingReopens(snap.filePath);
   let backupSnapshotId: string | undefined;
   try {
@@ -1188,7 +1269,11 @@ export async function restorePdfSnapshot(
       async () => {
         if (opts?.backupCurrent && fs.existsSync(snap.filePath)) {
           try {
-            const curSnap = createPdfBackupSnapshot(snap.filePath, '恢复快照前自动备份当前版本');
+            const curSnap = createPdfBackupSnapshot(
+              snap.filePath,
+              '恢复快照前自动备份当前版本',
+              [snapshotId],
+            );
             backupSnapshotId = curSnap.snapshotId;
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
